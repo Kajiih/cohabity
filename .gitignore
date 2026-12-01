@@ -1,0 +1,8 @@
+# Jujutsu state directory
+.jj/
+
+# Local scratch scripts and temporary outputs
+scratch/
+
+# OS metadata
+.DS_Store
