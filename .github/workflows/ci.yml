@@ -8,19 +8,18 @@ on:
 
 permissions: {}
 
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ci:
-    uses: Kajiih/CrabForge/.github/workflows/rust-ci.yml@v0.1.0
+    uses: Kajiih/CrabForge/.github/workflows/rust-ci.yml@v0.3.0
     permissions:
       contents: read
     with:
       bin_name: "cohabity"
       python_wheel: true
       check_musl: true
-      check_publish: false
+      check_publish: true
       check_omnicoach: true

@@ -104,7 +104,7 @@ Run `cohabity --help` for full flag syntax, or see [docs/spec.md](docs/spec.md#3
 
 ## Platform Support & Packaging
 
-`cohabity` targets POSIX **Linux** (`x86_64`, `aarch64`) and **macOS** (`aarch64`, `x86_64`) (Windows is out of scope per `NG8`):
+`cohabity` targets POSIX **Linux** (`x86_64`, `aarch64`) and **Apple Silicon macOS** (`aarch64`); Intel macOS and Windows are not release targets (`NG8`):
 
 - **Native binaries:** Static Linux `musl` and macOS executables (`cargo build --release --locked` or release archives).
 - **Python `cp310-abi3` wheels (`requires-python >= 3.10`):** Packages the same Rust CLI as a PEP 384 Stable-ABI extension (`_cohabity.abi3.so`) for endpoints where binary allowlisting permits execution through an allowlisted Python interpreter.

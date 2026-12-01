@@ -40,11 +40,11 @@ Declarative configuration splits into three ownership tiers ([ownership tiers vi
 | **NG5: Unstructured text, INI, or shell RC line patching** | Line-oriented files lack deterministic tree semantics; partial ownership requires structured key/sequence models. |
 | **NG6: Silent drift overwrite or silent drift suppression** | Unacknowledged local drift must halt convergence (`exit 1`) until promoted upstream or explicitly reset. |
 | **NG7: Multi-host remote orchestration / SSH fleet sync** | One invocation reconciles one local `--home` directory; fleet tools run `cohabity` per host. |
-| **NG8: Windows ACL / reparse-point parity in v1** | Target v1 deployment environments are POSIX Linux (`x86_64`, `aarch64`) and macOS (`aarch64`, `x86_64`). |
+| **NG8: Windows ACL / reparse-point parity in v1** | Target v1 deployment environments are POSIX Linux (`x86_64`, `aarch64`) and Apple Silicon macOS (`aarch64`). |
 
 ### Host and Deployment Constraints
 
-- **Target platforms:** Linux (`x86_64`, `aarch64`) and macOS (`aarch64`, `x86_64`).
+- **Target platforms:** Linux (`x86_64`, `aarch64`) and Apple Silicon macOS (`aarch64`). Intel macOS and Windows are not release targets.
 - **Zero activation-time network & runtime fragility:** Runs offline during early host activation with fast cold startup and zero runtime installs.
 - **Binary-allowlisting compatibility (e.g., macOS Santa Lockdown):** Distributed both as standalone native binaries and as a PEP 384 Stable-ABI Python wheel (`cp310-abi3`, `requires-python >= 3.10`) for allowlisted host Python runtimes.
 

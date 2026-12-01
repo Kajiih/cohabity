@@ -9,7 +9,6 @@ import fcntl
 import json
 import os
 import pathlib
-import platform
 import signal
 import subprocess
 import sys
@@ -23,9 +22,7 @@ if TYPE_CHECKING:
     from .conftest import NativeRunner, Outcome, Venv, WheelArchive
 
 MAX_WHEEL_BYTES = 15 * 1024 * 1024
-EXTENSION_ENTRIES = frozenset(
-    {"cohabity/_cohabity.abi3.so", "cohabity/_cohabity.pyd"}
-)
+EXTENSION_ENTRY = "cohabity/_cohabity.abi3.so"
 REQUIRED_ENTRIES = frozenset(
     {
         "cohabity/__init__.py",
@@ -89,8 +86,8 @@ def test_wheel_archive_entries_and_no_scripts(wheel_archive: WheelArchive) -> No
 
 def test_wheel_abi3_tag_and_single_extension(wheel_archive: WheelArchive) -> None:
     """Verify `.dist-info/WHEEL` declares `cp310-abi3` and packs one native extension."""
-    assert len(wheel_archive.entries & EXTENSION_ENTRIES) == 1
-    assert sum(name.endswith((".so", ".pyd")) for name in wheel_archive.entries) == 1
+    assert EXTENSION_ENTRY in wheel_archive.entries
+    assert sum(name.endswith(".so") for name in wheel_archive.entries) == 1
     assert "Tag: cp310-abi3-" in wheel_archive.wheel_metadata
 
 
@@ -106,10 +103,7 @@ def test_native_extension_exports_run_cli(installed_venv: Venv) -> None:
     assert outcome.exit_code == 0, outcome.stderr
 
 
-@pytest.mark.skipif(
-    sys.platform != "darwin" or platform.machine().lower() not in {"arm64", "aarch64"},
-    reason="Apple Silicon Mach-O signature check",
-)
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Mach-O signature check")
 def test_macos_extension_codesign(installed_venv: Venv) -> None:
     """Verify the installed `_cohabity.abi3.so` retains a valid Mach-O code signature."""
     locate = installed_venv.run(
@@ -120,7 +114,7 @@ def test_macos_extension_codesign(installed_venv: Venv) -> None:
         ]
     )
     assert locate.exit_code == 0, locate.stderr
-    installed_venv.check(["codesign", "--verify", "--strict", locate.stdout.rstrip("\r\n")])
+    installed_venv.check(["codesign", "--verify", "--strict", locate.stdout.rstrip("\n")])
 
 
 @pytest.mark.parametrize("case", CLI_CASES, ids=lambda case: "_".join(case.args))

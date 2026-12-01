@@ -18,7 +18,8 @@ Run the narrowest verification checks covering your changes, and run the full ga
 - `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked`
 - `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --document-private-items --locked`
 - `omnicoach code`
-- `uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests/wheel --wheel-dir <wheels> --sdist-dir <sdist> --reference-binary target/release/cohabity --python 3.10 --python 3.13`
+- `cargo publish --dry-run --locked`
+- `uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests/wheel --wheel-dir <wheels> --sdist-dir <sdist> --reference-binary target/release/cohabity --python 3.10 --python 3.14`
 
 ## Architecture & Component Boundaries
 
@@ -32,12 +33,13 @@ When adding a new top-level module under `src/`:
 
 ## Packaging & Security Invariants
 
-- **No post-link `strip` on macOS:** `[profile.release]` intentionally omits `strip = "symbols"` so Apple Silicon binaries and `cp310-abi3` wheels (`_cohabity.abi3.so`) keep their linker-generated ad-hoc `LC_CODE_SIGNATURE` intact (`codesign --verify --strict`). Only Linux release artifacts strip symbols explicitly in `Kajiih/CrabForge`'s reusable `rust-release.yml`.
+- **No post-link `strip` on macOS:** `[profile.release]` intentionally omits `strip = "symbols"` so Apple Silicon binaries and `cp310-abi3` wheels (`_cohabity.abi3.so`) keep their linker-generated ad-hoc `LC_CODE_SIGNATURE` intact (`codesign --verify --strict`). Only Linux release artifacts strip symbols explicitly in `Kajiih/CrabForge`'s reusable `rust-release-artifacts.yml`.
+- **Release tags match the crate version:** Bump `[workspace.package] version` in `Cargo.toml` before pushing a `v<version>` tag; the release workflow refuses to publish a tag that disagrees with it.
 - **EPIPE-safe output:** Write CLI output via unlocked `io::stdout()` / `io::stderr()` handles and treat `io::ErrorKind::BrokenPipe` as exit code `0`.
 
 ## Template Synchronization (`CrabForge`)
 
-This repository is managed by [`Kajiih/CrabForge`](https://github.com/Kajiih/CrabForge) via `.copier-answers.yml` (never edit `.copier-answers.yml` manually). To pull upstream template updates in a colocated `jj` repository:
+This repository is managed by [`Kajiih/CrabForge`](https://github.com/Kajiih/CrabForge) via `.copier-answers.yml` (never edit `.copier-answers.yml` manually). Template updates own `.github/workflows/ci.yml` and `.github/workflows/release.yml`, and Renovate leaves them alone; add repository-specific jobs in separate workflow files so updates merge cleanly. To pull upstream template updates in a colocated `jj` repository:
 
 ```bash
 jj new -m "chore: update project template"
