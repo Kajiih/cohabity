@@ -1,4 +1,4 @@
-//! Standalone Tier-2 structured configuration reconciler with 3-way drift detection
+//! Standalone Tier-2 structured configuration reconciler with 3-way drift detection.
 
 #[cfg(test)]
 #[macro_use]
@@ -17,3 +17,11 @@ macro_rules! architecture_component {
 #[doc(hidden)]
 pub mod architecture;
 pub mod cli;
+mod codec;
+mod diff;
+mod domain;
+mod engine;
+mod optic;
+mod plan;
+mod report;
+mod store;

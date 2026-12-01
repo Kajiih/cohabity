@@ -1,0 +1,250 @@
+//! Canonical structured tree representation with sound cross-format numeric equivalence.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
+const LOWER_EXACT_FLOAT_BOUND: f64 = -9_223_372_036_854_775_808.0;
+const UPPER_EXCLUSIVE_FLOAT_BOUND: f64 = 18_446_744_073_709_551_616.0;
+const INT_HASH_DISCRIMINANT: u8 = 2;
+const FLOAT_HASH_DISCRIMINANT: u8 = 3;
+
+/// Exact 64-bit integer spanning `i64::MIN..=u64::MAX` without signed/unsigned overlap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IntVal(i128);
+
+impl IntVal {
+    /// Wraps a signed 64-bit integer.
+    #[must_use]
+    pub const fn from_i64(value: i64) -> Self {
+        Self(value as i128)
+    }
+
+    /// Wraps an unsigned 64-bit integer.
+    #[must_use]
+    pub const fn from_u64(value: u64) -> Self {
+        Self(value as i128)
+    }
+
+    /// Returns the underlying integer inside `i64::MIN..=u64::MAX`.
+    #[must_use]
+    pub const fn as_i128(self) -> i128 {
+        self.0
+    }
+}
+
+impl fmt::Display for IntVal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+/// Finite IEEE-754 double-precision float with `-0.0` canonicalized to `+0.0`.
+#[derive(Debug, Clone, Copy)]
+pub struct FiniteF64(f64);
+
+impl FiniteF64 {
+    /// Constructs a [`FiniteF64`], rejecting `NaN` and `±Infinity` and normalizing `-0.0`.
+    #[must_use]
+    pub fn new(raw: f64) -> Option<Self> {
+        if !raw.is_finite() {
+            return None;
+        }
+        let canonical = if raw == 0.0 { 0.0 } else { raw };
+        Some(Self(canonical))
+    }
+
+    /// Returns the finite canonical `f64` value.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+
+    /// Converts whole finite floats strictly inside `[-2^63, 2^64)` into an exact `i128`.
+    #[must_use]
+    pub fn to_exact_i128(self) -> Option<i128> {
+        if self.0.fract() == 0.0
+            && (LOWER_EXACT_FLOAT_BOUND..UPPER_EXCLUSIVE_FLOAT_BOUND).contains(&self.0)
+        {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "value is pre-checked as integral within [-2^63, 2^64)"
+            )]
+            Some(self.0 as i128)
+        } else {
+            None
+        }
+    }
+}
+
+impl PartialEq for FiniteF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for FiniteF64 {}
+
+impl Hash for FiniteF64 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl fmt::Display for FiniteF64 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+/// Format-agnostic structured data tree used for 3-way projection, grafting, and diffing.
+#[derive(Debug, Clone)]
+pub enum Val {
+    /// Null scalar.
+    Null,
+    /// Boolean scalar (strictly distinct from numeric scalars).
+    Bool(bool),
+    /// Exact integer inside `i64::MIN..=u64::MAX`.
+    Int(IntVal),
+    /// Canonical finite floating-point scalar.
+    Float(FiniteF64),
+    /// UTF-8 string scalar.
+    String(String),
+    /// Ordered sequence of nested values.
+    Array(Vec<Self>),
+    /// Deterministic key-sorted mapping of nested values.
+    Map(BTreeMap<String, Self>),
+}
+
+impl Val {
+    /// Computes maximum nesting depth (`1` for scalars, `1 + max(children)` for containers).
+    #[must_use]
+    pub fn nesting_depth(&self) -> usize {
+        match self {
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::String(_) => 1,
+            Self::Array(items) => 1 + items.iter().map(Self::nesting_depth).max().unwrap_or(0),
+            Self::Map(entries) => 1 + entries.values().map(Self::nesting_depth).max().unwrap_or(0),
+        }
+    }
+
+    /// Computes total value node count across the tree.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        match self {
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::String(_) => 1,
+            Self::Array(items) => 1 + items.iter().map(Self::node_count).sum::<usize>(),
+            Self::Map(entries) => 1 + entries.values().map(Self::node_count).sum::<usize>(),
+        }
+    }
+}
+
+impl PartialEq for Val {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(left), Self::Bool(right)) => left == right,
+            (Self::Int(left), Self::Int(right)) => left == right,
+            (Self::Float(left), Self::Float(right)) => left == right,
+            (Self::Int(int_val), Self::Float(float_val))
+            | (Self::Float(float_val), Self::Int(int_val)) => {
+                float_val.to_exact_i128() == Some(int_val.as_i128())
+            }
+            (Self::String(left), Self::String(right)) => left == right,
+            (Self::Array(left), Self::Array(right)) => left == right,
+            (Self::Map(left), Self::Map(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Val {}
+
+impl Hash for Val {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Null => 0u8.hash(state),
+            Self::Bool(value) => {
+                1u8.hash(state);
+                value.hash(state);
+            }
+            Self::Int(value) => {
+                INT_HASH_DISCRIMINANT.hash(state);
+                value.as_i128().hash(state);
+            }
+            Self::Float(value) => {
+                if let Some(exact) = value.to_exact_i128() {
+                    INT_HASH_DISCRIMINANT.hash(state);
+                    exact.hash(state);
+                } else {
+                    FLOAT_HASH_DISCRIMINANT.hash(state);
+                    value.hash(state);
+                }
+            }
+            Self::String(value) => {
+                4u8.hash(state);
+                value.hash(state);
+            }
+            Self::Array(items) => {
+                5u8.hash(state);
+                items.hash(state);
+            }
+            Self::Map(entries) => {
+                6u8.hash(state);
+                entries.hash(state);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use super::*;
+
+    fn hash_of(val: &Val) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        val.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn zero_integer_equals_negative_zero_float_and_not_false() {
+        let int_zero = Val::Int(IntVal::from_i64(0));
+        let float_neg_zero = Val::Float(FiniteF64::new(-0.0).unwrap());
+        let bool_false = Val::Bool(false);
+
+        assert_eq!(int_zero, float_neg_zero);
+        assert_eq!(hash_of(&int_zero), hash_of(&float_neg_zero));
+        assert_ne!(int_zero, bool_false);
+    }
+
+    #[test]
+    fn i64_max_boundary_does_not_alias_two_to_sixty_three() {
+        let i64_max = Val::Int(IntVal::from_i64(i64::MAX));
+        let float_2_63 = Val::Float(FiniteF64::new(9_223_372_036_854_775_808.0).unwrap());
+        let u64_2_63 = Val::Int(IntVal::from_u64(1u64 << 63));
+
+        assert_ne!(i64_max, float_2_63);
+        assert_eq!(u64_2_63, float_2_63);
+        assert_eq!(hash_of(&u64_2_63), hash_of(&float_2_63));
+    }
+
+    #[test]
+    fn i64_minimum_equals_exact_float_with_matching_hash() {
+        let lowest_signed = Val::Int(IntVal::from_i64(i64::MIN));
+        let lowest_exact = Val::Float(FiniteF64::new(LOWER_EXACT_FLOAT_BOUND).unwrap());
+
+        assert_eq!(lowest_signed, lowest_exact);
+        assert_eq!(hash_of(&lowest_signed), hash_of(&lowest_exact));
+    }
+
+    #[test]
+    fn finite_f64_rejects_non_finite_values() {
+        assert!(FiniteF64::new(f64::NAN).is_none());
+        assert!(FiniteF64::new(f64::INFINITY).is_none());
+        assert!(FiniteF64::new(f64::NEG_INFINITY).is_none());
+        assert!(FiniteF64::new(1.5).is_some());
+    }
+}

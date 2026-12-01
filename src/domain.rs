@@ -1,0 +1,22 @@
+//! Pure, serialization-free domain values, pointers, paths, manifests, and transaction types.
+
+architecture_component!(Domain);
+
+mod manifest;
+mod path;
+mod pointer;
+mod txn;
+mod value;
+
+pub use self::manifest::{BaselineRecord, Manifest, ManifestFile};
+pub use self::path::{
+    BackupSuffix, ConfigFormat, DesiredSourcePath, FileMode, RelPath, RetireSymlinkPrefix,
+    StateDirPath, StateKey, normalize_lexical_absolute, normalize_lexical_relative_dir,
+    normalize_target_selector,
+};
+pub use self::pointer::{AliasMode, GuardedPath, PointerBuilder, RuntimePath, TargetDomain};
+pub use self::txn::{
+    BackupWrite, BaselineWrite, CommitBatch, ExitCode, FileToken, InspectedTarget, TargetOp,
+    TargetToken,
+};
+pub use self::value::{FiniteF64, IntVal, Val};

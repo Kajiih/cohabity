@@ -1,0 +1,830 @@
+//! Descriptor-confined path traversal under `--home` and `<stateDir>`.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use rustix::fs::{Mode, OFlags, Stat, fstat, mkdirat, open, openat};
+
+use crate::domain::{
+    FileToken, InspectedTarget, RelPath, RetireSymlinkPrefix, normalize_lexical_absolute,
+    normalize_lexical_relative_dir,
+};
+
+use super::io::{
+    DevIno, StoreError, dup_cloexec, fchmod_fd, fsync_fd, is_dir_stat, is_regular_stat,
+    is_symlink_stat, raw_mode_bits, read_capped_regular_fd_with_stat, readlink_target_string,
+    rustix_mode, sha256_bytes, stat_dev_ino, statat_optional, verify_uid_when_root,
+};
+
+const MAX_ANCESTOR_SYMLINK_HOPS: usize = 16;
+const MAX_MKDIR_EEXIST_RETRIES: usize = 8;
+pub(super) const PRIVATE_DIR_MODE: u32 = 0o700;
+const HOME_LABEL: &str = "home";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_PRIVATE_VAR_PREFIX: &str = "/private/var";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_PRIVATE_TMP_PREFIX: &str = "/private/tmp";
+#[cfg(target_os = "macos")]
+const MACOS_VAR_SEGMENT: &str = "var";
+#[cfg(target_os = "macos")]
+const MACOS_TMP_SEGMENT: &str = "tmp";
+const STATE_EQUALS_HOME_ERROR: &str =
+    "`--state-dir` cannot point to the `--home` root directory itself";
+const STATE_COMPONENT_LABEL: &str = "`<stateDir>` component";
+
+/// Verified `--home` root file descriptor, lexical path, and canonical path for confinement checks.
+#[derive(Debug)]
+pub struct ConfinedHome {
+    dir_fd: OwnedFd,
+    raw_home: PathBuf,
+    canonical_home: PathBuf,
+    home_dev_ino: DevIno,
+}
+
+impl ConfinedHome {
+    /// Returns the normalized lexical path passed for `--home`.
+    #[must_use]
+    pub fn raw_home(&self) -> &Path {
+        &self.raw_home
+    }
+
+    /// Returns the canonicalized path of `--home`.
+    #[must_use]
+    pub fn canonical_home(&self) -> &Path {
+        &self.canonical_home
+    }
+
+    #[must_use]
+    pub(super) fn dir_fd(&self) -> BorrowedFd<'_> {
+        self.dir_fd.as_fd()
+    }
+
+    #[must_use]
+    pub(super) const fn dev_ino(&self) -> DevIno {
+        self.home_dev_ino
+    }
+}
+
+/// Classification of `<stateDir>` relative to the verified `--home` directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateDirLocation {
+    /// `<stateDir>` resides strictly beneath `--home` as a relative path.
+    UnderHome(RelPath),
+    /// `<stateDir>` resides outside `--home` at a confined absolute path.
+    External(PathBuf),
+}
+
+/// Opened shared target parent directory descriptor plus final leaf filename.
+#[derive(Debug)]
+pub(super) struct TargetParentHandle {
+    pub(super) dir_fd: Rc<OwnedFd>,
+    pub(super) leaf_name: String,
+}
+
+/// Verifies `--home` exists as a valid directory and enforces dual `lstat`/`fstat` `UID 0` safety.
+pub fn verify_home_dir(home_dir: &Path) -> Result<ConfinedHome, StoreError> {
+    if home_dir.as_os_str().is_empty() || !home_dir.is_absolute() {
+        return Err(StoreError::Fatal(format!(
+            "`--home` directory `{}` must be a non-empty absolute path",
+            home_dir.display()
+        )));
+    }
+    let raw_home = normalize_lexical_absolute(home_dir).ok_or_else(|| {
+        StoreError::Fatal(format!(
+            "`--home` directory `{}` cannot contain escaping `..` segments",
+            home_dir.display()
+        ))
+    })?;
+    let link_metadata = fs::symlink_metadata(&raw_home).map_err(|error| {
+        StoreError::Fatal(format!(
+            "cannot inspect `--home` directory `{}`: {error}",
+            home_dir.display()
+        ))
+    })?;
+    verify_uid_when_root(link_metadata.uid(), "home directory link")?;
+
+    let dir_fd = open(
+        &raw_home,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        StoreError::Fatal(format!(
+            "cannot open `--home` directory `{}`: {error}",
+            home_dir.display()
+        ))
+    })?;
+    let stat = fstat(&dir_fd).map_err(|error| {
+        StoreError::Fatal(format!(
+            "cannot stat `--home` directory `{}`: {error}",
+            home_dir.display()
+        ))
+    })?;
+    if !is_dir_stat(&stat) {
+        return Err(StoreError::Fatal(format!(
+            "`--home` `{}` is not a directory",
+            home_dir.display()
+        )));
+    }
+    verify_uid_when_root(stat.st_uid, "home directory")?;
+
+    let canonical_home = fs::canonicalize(&raw_home).map_err(|error| {
+        StoreError::Fatal(format!(
+            "cannot canonicalize `--home` `{}`: {error}",
+            home_dir.display()
+        ))
+    })?;
+
+    Ok(ConfinedHome {
+        dir_fd,
+        raw_home,
+        canonical_home,
+        home_dev_ino: stat_dev_ino(&stat),
+    })
+}
+
+/// Classifies `<stateDir>` lexically without dereferencing symlinks and forbids `stateDir == --home`.
+pub fn classify_state_dir(
+    home: &ConfinedHome,
+    state_dir: &Path,
+) -> Result<StateDirLocation, StoreError> {
+    if !state_dir.is_absolute() {
+        let rel_path = normalize_lexical_relative_state_dir(state_dir)?;
+        return Ok(StateDirLocation::UnderHome(rel_path));
+    }
+
+    let lexical_state = normalize_lexical_absolute(state_dir).ok_or_else(|| {
+        StoreError::Fatal(format!(
+            "`<stateDir>` `{}` is invalid or escapes `/`",
+            state_dir.display()
+        ))
+    })?;
+    let macos_normalized = {
+        #[cfg(target_os = "macos")]
+        {
+            let macos_prefixes = detect_verified_macos_root_prefixes()?;
+            normalize_macos_root_prefix(&lexical_state, macos_prefixes)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            lexical_state.clone()
+        }
+    };
+
+    if lexical_state == home.raw_home
+        || lexical_state == home.canonical_home
+        || macos_normalized == home.raw_home
+        || macos_normalized == home.canonical_home
+    {
+        return Err(StoreError::Fatal(STATE_EQUALS_HOME_ERROR.to_owned()));
+    }
+
+    if let Some(rel_tail) = strip_home_prefix(&lexical_state, &home.raw_home, &home.canonical_home)
+        .or_else(|| strip_home_prefix(&macos_normalized, &home.raw_home, &home.canonical_home))
+    {
+        if rel_tail.as_os_str().is_empty() {
+            return Err(StoreError::Fatal(STATE_EQUALS_HOME_ERROR.to_owned()));
+        }
+        let rel_text = rel_tail.to_str().ok_or_else(|| {
+            StoreError::Fatal("`<stateDir>` relative path must be valid UTF-8".to_owned())
+        })?;
+        let rel_path = RelPath::parse(rel_text)
+            .map_err(|error| StoreError::Fatal(format!("invalid `<stateDir>`: {error}")))?;
+        return Ok(StateDirLocation::UnderHome(rel_path));
+    }
+
+    Ok(StateDirLocation::External(lexical_state))
+}
+
+/// Inspects a live target beneath `home` using `O_NOFOLLOW` ancestor/leaf confinement.
+pub fn inspect_target_in_home(
+    home: &ConfinedHome,
+    rel_path: &RelPath,
+    retire_prefixes: &[RetireSymlinkPrefix],
+) -> Result<InspectedTarget, StoreError> {
+    let Some(parent) = traverse_existing_target_parent(home, rel_path)? else {
+        return Ok(InspectedTarget::Missing);
+    };
+    let label = rel_path.as_str();
+    let Some(stat) = statat_optional(parent.dir_fd.as_ref(), &parent.leaf_name, label)? else {
+        return Ok(InspectedTarget::Missing);
+    };
+    verify_uid_when_root(stat.st_uid, label)?;
+
+    if is_symlink_stat(&stat) {
+        let link_target = readlink_target_string(parent.dir_fd.as_fd(), &parent.leaf_name, label)?;
+        let matches = retire_prefixes
+            .iter()
+            .any(|prefix| prefix.matches_target(&link_target));
+        if !matches {
+            return Err(StoreError::Fatal(format!(
+                "refusing disallowed leaf symlink at `{label}`"
+            )));
+        }
+        return Ok(InspectedTarget::RetireSymlink { link_target });
+    }
+
+    if !is_regular_stat(&stat) {
+        return Err(StoreError::Fatal(format!(
+            "refusing non-regular file at `{label}`"
+        )));
+    }
+
+    let file_fd = openat(
+        parent.dir_fd.as_ref(),
+        &parent.leaf_name,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| StoreError::Fatal(format!("cannot open `{label}`: {error}")))?;
+    let open_stat = fstat(&file_fd)
+        .map_err(|error| StoreError::Fatal(format!("cannot fstat `{label}`: {error}")))?;
+    if !is_regular_stat(&open_stat) {
+        return Err(StoreError::Fatal(format!(
+            "refusing non-regular file at `{label}`"
+        )));
+    }
+    verify_uid_when_root(open_stat.st_uid, label)?;
+    let raw_mode = raw_mode_bits(&open_stat);
+    let DevIno { dev, ino } = stat_dev_ino(&open_stat);
+    let bytes = read_capped_regular_fd_with_stat(file_fd, &open_stat, label)?;
+    let sha256 = sha256_bytes(&bytes);
+
+    Ok(InspectedTarget::Regular {
+        bytes,
+        raw_mode,
+        token: FileToken { dev, ino, sha256 },
+    })
+}
+
+/// Traverses parent directories in read-only mode (returns `None` when any ancestor is absent).
+pub(super) fn traverse_existing_target_parent(
+    home: &ConfinedHome,
+    rel_path: &RelPath,
+) -> Result<Option<TargetParentHandle>, StoreError> {
+    let split = rel_path.split_parent_and_leaf();
+    let Some(parent_rel) = split.parent else {
+        let dir_fd = dup_cloexec(home.dir_fd(), HOME_LABEL)?;
+        return Ok(Some(TargetParentHandle {
+            dir_fd: Rc::new(dir_fd),
+            leaf_name: split.leaf.to_owned(),
+        }));
+    };
+
+    let Some(dir_fd) = walk_home_relative_dirs(home, parent_rel, None)? else {
+        return Ok(None);
+    };
+    Ok(Some(TargetParentHandle {
+        dir_fd: Rc::new(dir_fd),
+        leaf_name: split.leaf.to_owned(),
+    }))
+}
+
+/// Opens or creates target parent directories beneath `--home`, chmodding only newly created ones.
+pub(super) fn ensure_target_parent(
+    home: &ConfinedHome,
+    rel_path: &RelPath,
+    new_dir_mode: u32,
+) -> Result<TargetParentHandle, StoreError> {
+    let split = rel_path.split_parent_and_leaf();
+    let Some(parent_rel) = split.parent else {
+        let dir_fd = dup_cloexec(home.dir_fd(), HOME_LABEL)?;
+        return Ok(TargetParentHandle {
+            dir_fd: Rc::new(dir_fd),
+            leaf_name: split.leaf.to_owned(),
+        });
+    };
+
+    let dir_fd = walk_home_relative_dirs(home, parent_rel, Some(new_dir_mode))?
+        .ok_or_else(|| StoreError::Fatal(format!("missing parent for `{}`", rel_path.as_str())))?;
+    Ok(TargetParentHandle {
+        dir_fd: Rc::new(dir_fd),
+        leaf_name: split.leaf.to_owned(),
+    })
+}
+
+/// Opens an existing `<stateDir>` read-only (`None` on `ENOENT`, failing on `ELOOP`/non-dir/UID).
+pub(super) fn open_existing_state_dir_read_only(
+    home: &ConfinedHome,
+    location: &StateDirLocation,
+) -> Result<Option<OwnedFd>, StoreError> {
+    match location {
+        StateDirLocation::UnderHome(rel_state) => {
+            walk_strict_nofollow_segments(home.dir_fd(), rel_state.as_str(), None, false)
+        }
+        StateDirLocation::External(abs_state) => {
+            walk_external_state_dir(abs_state, None, false, home.dev_ino())
+        }
+    }
+}
+
+/// Opens or creates `<stateDir>` with strict `O_NOFOLLOW` confinement and `0700` permissions.
+pub(super) fn ensure_confined_state_dir(
+    home: &ConfinedHome,
+    location: &StateDirLocation,
+) -> Result<OwnedFd, StoreError> {
+    let dir_fd = match location {
+        StateDirLocation::UnderHome(rel_state) => walk_strict_nofollow_segments(
+            home.dir_fd(),
+            rel_state.as_str(),
+            Some(PRIVATE_DIR_MODE),
+            true,
+        )?
+        .ok_or_else(|| StoreError::Fatal("failed to create `<stateDir>`".to_owned()))?,
+        StateDirLocation::External(abs_state) => {
+            walk_external_state_dir(abs_state, Some(PRIVATE_DIR_MODE), true, home.dev_ino())?
+                .ok_or_else(|| {
+                    StoreError::Fatal("failed to create external `<stateDir>`".to_owned())
+                })?
+        }
+    };
+    let stat = fstat(&dir_fd)
+        .map_err(|error| StoreError::Fatal(format!("cannot stat `<stateDir>`: {error}")))?;
+    if stat_dev_ino(&stat) == home.dev_ino() {
+        return Err(StoreError::Fatal(
+            "`<stateDir>` resolves to the `--home` directory itself".to_owned(),
+        ));
+    }
+    Ok(dir_fd)
+}
+
+/// Opens a confined directory descriptor without following symlinks.
+pub(super) fn openat_confined_dir(
+    parent_fd: BorrowedFd<'_>,
+    segment: &str,
+) -> Result<OwnedFd, StoreError> {
+    openat(
+        parent_fd,
+        segment,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        StoreError::Fatal(format!(
+            "cannot open directory `{segment}` without following symlinks: {error}"
+        ))
+    })
+}
+
+/// Opens an existing non-symlink directory segment enforcing dual `lstat`/`fstat` `UID 0` safety.
+pub(super) fn open_existing_state_segment(
+    parent_fd: BorrowedFd<'_>,
+    segment: &str,
+    stat: &Stat,
+    label: &str,
+    enforce_mode: bool,
+) -> Result<OwnedFd, StoreError> {
+    if is_symlink_stat(stat) {
+        return Err(StoreError::Fatal(format!(
+            "refusing symlink along {label} (`{segment}`)"
+        )));
+    }
+    if !is_dir_stat(stat) {
+        return Err(StoreError::Fatal(format!(
+            "{label} (`{segment}`) is not a directory"
+        )));
+    }
+    verify_uid_when_root(stat.st_uid, label)?;
+    let existing_fd = openat_confined_dir(parent_fd, segment)?;
+    let opened_stat = fstat(&existing_fd)
+        .map_err(|error| StoreError::Fatal(format!("cannot fstat {label}: {error}")))?;
+    if !is_dir_stat(&opened_stat) {
+        return Err(StoreError::Fatal(format!(
+            "{label} (`{segment}`) is not a directory"
+        )));
+    }
+    verify_uid_when_root(opened_stat.st_uid, label)?;
+    if enforce_mode {
+        fchmod_fd(existing_fd.as_fd(), PRIVATE_DIR_MODE, segment)?;
+    }
+    Ok(existing_fd)
+}
+
+fn walk_home_relative_dirs(
+    home: &ConfinedHome,
+    parent_rel: &str,
+    create_dir_mode: Option<u32>,
+) -> Result<Option<OwnedFd>, StoreError> {
+    let mut current_fd = dup_cloexec(home.dir_fd(), HOME_LABEL)?;
+    let mut pending: VecDeque<String> = parent_rel.split('/').map(str::to_owned).collect();
+    let mut hop_count = 0usize;
+    let mut mkdir_retries = 0usize;
+
+    while let Some(segment) = pending.pop_front() {
+        let Some(stat) = statat_optional(&current_fd, &segment, &segment)? else {
+            let Some(new_mode) = create_dir_mode else {
+                return Ok(None);
+            };
+            match mkdirat(&current_fd, &segment, rustix_mode(new_mode)) {
+                Ok(()) => {
+                    mkdir_retries = 0;
+                    let child_fd = openat_confined_dir(current_fd.as_fd(), &segment)?;
+                    fchmod_fd(child_fd.as_fd(), new_mode, &segment)?;
+                    fsync_fd(current_fd.as_fd(), "parent directory")?;
+                    current_fd = child_fd;
+                    continue;
+                }
+                Err(rustix::io::Errno::EXIST) if mkdir_retries < MAX_MKDIR_EEXIST_RETRIES => {
+                    mkdir_retries += 1;
+                    pending.push_front(segment);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(StoreError::Fatal(format!(
+                        "cannot create parent directory `{segment}`: {error}"
+                    )));
+                }
+            }
+        };
+        mkdir_retries = 0;
+
+        if is_symlink_stat(&stat) {
+            hop_count = hop_count.saturating_add(1);
+            if hop_count > MAX_ANCESTOR_SYMLINK_HOPS {
+                return Err(StoreError::Fatal(format!(
+                    "ancestor symlink depth exceeds maximum {MAX_ANCESTOR_SYMLINK_HOPS} hops"
+                )));
+            }
+            verify_uid_when_root(stat.st_uid, &format!("ancestor symlink `{segment}`"))?;
+            let target = readlink_target_string(current_fd.as_fd(), &segment, &segment)?;
+            if target.starts_with('/') || target.is_empty() {
+                return Err(StoreError::Fatal(format!(
+                    "ancestor symlink `{segment}` points to disallowed path"
+                )));
+            }
+            let mut replacement = Vec::new();
+            for part in target.split('/') {
+                if part.is_empty() || part == "." {
+                    continue;
+                }
+                if part == ".." {
+                    return Err(StoreError::Fatal(format!(
+                        "ancestor symlink `{segment}` contains forbidden `..` segment"
+                    )));
+                }
+                replacement.push(part.to_owned());
+            }
+            for item in replacement.into_iter().rev() {
+                pending.push_front(item);
+            }
+            continue;
+        }
+
+        if !is_dir_stat(&stat) {
+            return Err(StoreError::Fatal(format!(
+                "path component `{segment}` is not a directory"
+            )));
+        }
+        verify_uid_when_root(stat.st_uid, &format!("directory `{segment}`"))?;
+        let child_fd = openat_confined_dir(current_fd.as_fd(), &segment)?;
+        let opened_stat = fstat(&child_fd)
+            .map_err(|error| StoreError::Fatal(format!("cannot fstat `{segment}`: {error}")))?;
+        verify_uid_when_root(opened_stat.st_uid, &format!("directory `{segment}`"))?;
+        current_fd = child_fd;
+    }
+
+    Ok(Some(current_fd))
+}
+
+fn walk_external_state_dir(
+    abs_state: &Path,
+    create_dir_mode: Option<u32>,
+    enforce_final_mode: bool,
+    home_dev_ino: DevIno,
+) -> Result<Option<OwnedFd>, StoreError> {
+    let root_fd = open(
+        Path::new("/"),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| StoreError::Fatal(format!("cannot open `/` for `<stateDir>`: {error}")))?;
+
+    let mut segments = Vec::new();
+    for component in abs_state.components() {
+        match component {
+            Component::Normal(component_name) => {
+                let text = component_name.to_str().ok_or_else(|| {
+                    StoreError::Fatal("`<stateDir>` contains non-UTF-8 path component".to_owned())
+                })?;
+                segments.push(text);
+            }
+            Component::RootDir => {}
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(StoreError::Fatal(format!(
+                    "`<stateDir>` `{}` contains forbidden path component",
+                    abs_state.display()
+                )));
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        return Err(StoreError::Fatal(
+            "`<stateDir>` cannot point to `/`".to_owned(),
+        ));
+    }
+
+    let step = maybe_step_macos_root_symlink(&root_fd, &segments)?;
+    let remaining = if step.skipped_first {
+        &segments[1..]
+    } else {
+        &segments[..]
+    };
+    if remaining.is_empty() {
+        return Err(StoreError::Fatal(
+            "`<stateDir>` cannot point directly to a system root directory".to_owned(),
+        ));
+    }
+
+    let rel_joined = remaining.join("/");
+    let dir_fd = walk_strict_nofollow_segments(
+        step.dir_fd.as_fd(),
+        &rel_joined,
+        create_dir_mode,
+        enforce_final_mode,
+    )?;
+    if let Some(ref opened) = dir_fd {
+        let stat = fstat(opened)
+            .map_err(|error| StoreError::Fatal(format!("cannot fstat `<stateDir>`: {error}")))?;
+        if stat_dev_ino(&stat) == home_dev_ino {
+            return Err(StoreError::Fatal(
+                "`<stateDir>` resolves to the `--home` directory".to_owned(),
+            ));
+        }
+    }
+    Ok(dir_fd)
+}
+
+struct MacosRootStep {
+    dir_fd: OwnedFd,
+    skipped_first: bool,
+}
+
+fn maybe_step_macos_root_symlink(
+    root_fd: &OwnedFd,
+    segments: &[&str],
+) -> Result<MacosRootStep, StoreError> {
+    #[cfg(target_os = "macos")]
+    if let Some(&first) = segments.first()
+        && is_verified_macos_root_symlink(root_fd.as_fd(), first)?
+    {
+        let private_fd = openat_confined_dir(root_fd.as_fd(), "private")?;
+        let target_fd = openat_confined_dir(private_fd.as_fd(), first)?;
+        return Ok(MacosRootStep {
+            dir_fd: target_fd,
+            skipped_first: true,
+        });
+    }
+    let _ = segments;
+    let dir_fd = dup_cloexec(root_fd.as_fd(), "/")?;
+    Ok(MacosRootStep {
+        dir_fd,
+        skipped_first: false,
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy)]
+struct VerifiedMacosRootPrefixes {
+    var_is_private: bool,
+    tmp_is_private: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn detect_verified_macos_root_prefixes() -> Result<VerifiedMacosRootPrefixes, StoreError> {
+    let root_fd = open(
+        Path::new("/"),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| StoreError::Fatal(format!("cannot open `/`: {error}")))?;
+    let var_is_private = is_verified_macos_root_symlink(root_fd.as_fd(), MACOS_VAR_SEGMENT)?;
+    let tmp_is_private = is_verified_macos_root_symlink(root_fd.as_fd(), MACOS_TMP_SEGMENT)?;
+    Ok(VerifiedMacosRootPrefixes {
+        var_is_private,
+        tmp_is_private,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn is_verified_macos_root_symlink(
+    root_fd: BorrowedFd<'_>,
+    segment: &str,
+) -> Result<bool, StoreError> {
+    if segment != MACOS_VAR_SEGMENT && segment != MACOS_TMP_SEGMENT {
+        return Ok(false);
+    }
+    let Some(stat) = statat_optional(root_fd, segment, segment)? else {
+        return Ok(false);
+    };
+    if !is_symlink_stat(&stat) {
+        return Ok(false);
+    }
+    if stat.st_uid != 0 {
+        return Err(StoreError::Fatal(format!(
+            "macOS root symlink `/{segment}` is not owned by UID 0"
+        )));
+    }
+    let target = readlink_target_string(root_fd, segment, segment)?;
+    let expected = format!("private/{segment}");
+    if target != expected {
+        return Err(StoreError::Fatal(format!(
+            "macOS root symlink `/{segment}` points to unexpected target `{target}`"
+        )));
+    }
+    Ok(true)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn normalize_macos_root_prefix(lexical_abs: &Path, prefixes: VerifiedMacosRootPrefixes) -> PathBuf {
+    for (enabled, alias, canonical) in [
+        (prefixes.var_is_private, "/var", MACOS_PRIVATE_VAR_PREFIX),
+        (prefixes.tmp_is_private, "/tmp", MACOS_PRIVATE_TMP_PREFIX),
+    ] {
+        if enabled && let Ok(rest) = lexical_abs.strip_prefix(alias) {
+            return if rest.as_os_str().is_empty() {
+                PathBuf::from(canonical)
+            } else {
+                Path::new(canonical).join(rest)
+            };
+        }
+    }
+    lexical_abs.to_path_buf()
+}
+
+fn walk_strict_nofollow_segments(
+    start_fd: BorrowedFd<'_>,
+    rel_segments: &str,
+    create_dir_mode: Option<u32>,
+    enforce_final_mode: bool,
+) -> Result<Option<OwnedFd>, StoreError> {
+    let parts: Vec<&str> = rel_segments
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err(StoreError::Fatal(
+            "`<stateDir>` path must contain at least one directory segment".to_owned(),
+        ));
+    }
+
+    let mut current_fd = dup_cloexec(start_fd, "<stateDir>")?;
+    let mut index = 0usize;
+    let mut mkdir_retries = 0usize;
+
+    while index < parts.len() {
+        let segment = parts[index];
+        let is_last = index + 1 == parts.len();
+        let next_fd = match statat_optional(&current_fd, segment, segment)? {
+            None => {
+                let Some(dir_mode) = create_dir_mode else {
+                    return Ok(None);
+                };
+                match mkdirat(&current_fd, segment, rustix_mode(dir_mode)) {
+                    Ok(()) => {
+                        let created_fd = openat_confined_dir(current_fd.as_fd(), segment)?;
+                        fchmod_fd(created_fd.as_fd(), dir_mode, segment)?;
+                        fsync_fd(current_fd.as_fd(), "state parent directory")?;
+                        created_fd
+                    }
+                    Err(rustix::io::Errno::EXIST) if mkdir_retries < MAX_MKDIR_EEXIST_RETRIES => {
+                        mkdir_retries += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(StoreError::Fatal(format!(
+                            "cannot create directory `{segment}`: {error}"
+                        )));
+                    }
+                }
+            }
+            Some(stat) => open_existing_state_segment(
+                current_fd.as_fd(),
+                segment,
+                &stat,
+                STATE_COMPONENT_LABEL,
+                is_last && enforce_final_mode,
+            )?,
+        };
+        current_fd = next_fd;
+        mkdir_retries = 0;
+        index += 1;
+    }
+
+    Ok(Some(current_fd))
+}
+
+fn strip_home_prefix<'path>(
+    lexical_state: &'path Path,
+    raw_home: &Path,
+    canonical_home: &Path,
+) -> Option<&'path Path> {
+    lexical_state
+        .strip_prefix(raw_home)
+        .ok()
+        .or_else(|| lexical_state.strip_prefix(canonical_home).ok())
+}
+
+fn normalize_lexical_relative_state_dir(state_dir: &Path) -> Result<RelPath, StoreError> {
+    if state_dir.as_os_str().is_empty() {
+        return Err(StoreError::Fatal(
+            "`--state-dir` must not be empty".to_owned(),
+        ));
+    }
+    normalize_lexical_relative_dir(state_dir).map_err(|error| {
+        if state_dir
+            .components()
+            .all(|component| matches!(component, Component::CurDir))
+        {
+            StoreError::Fatal(STATE_EQUALS_HOME_ERROR.to_owned())
+        } else {
+            StoreError::Fatal(format!("invalid `<stateDir>`: {error}"))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::symlink;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn macos_root_alias_normalization_maps_verified_var_and_tmp_only() {
+        let var_state = Path::new("/var/folders/x/state");
+        assert_eq!(
+            normalize_macos_root_prefix(
+                var_state,
+                VerifiedMacosRootPrefixes {
+                    var_is_private: true,
+                    tmp_is_private: false,
+                },
+            ),
+            PathBuf::from("/private/var/folders/x/state")
+        );
+        assert_eq!(
+            normalize_macos_root_prefix(
+                Path::new("/tmp/home/state"),
+                VerifiedMacosRootPrefixes {
+                    var_is_private: false,
+                    tmp_is_private: true,
+                },
+            ),
+            PathBuf::from("/private/tmp/home/state")
+        );
+        assert_eq!(
+            normalize_macos_root_prefix(
+                var_state,
+                VerifiedMacosRootPrefixes {
+                    var_is_private: false,
+                    tmp_is_private: true,
+                },
+            ),
+            var_state
+        );
+        assert_eq!(
+            normalize_macos_root_prefix(
+                Path::new("/varia/state"),
+                VerifiedMacosRootPrefixes {
+                    var_is_private: true,
+                    tmp_is_private: true,
+                },
+            ),
+            PathBuf::from("/varia/state")
+        );
+    }
+
+    #[test]
+    fn external_state_dir_fails_closed_on_non_utf8_segments() {
+        let dir = tempdir().unwrap();
+        let home_dir = dir.path().join("home");
+        fs::create_dir(&home_dir).unwrap();
+        let confined = verify_home_dir(&home_dir).unwrap();
+        let bad_segment = OsStr::from_bytes(b"bad-\xff-segment");
+        let non_utf8_path = dir.path().join(bad_segment);
+
+        assert!(walk_external_state_dir(&non_utf8_path, None, false, confined.dev_ino()).is_err());
+    }
+
+    #[test]
+    fn classify_state_dir_rejects_trailing_slash_home_symlink_and_state_equals_home() {
+        let dir = tempdir().unwrap();
+        let real_home = dir.path().join("real_home");
+        fs::create_dir(&real_home).unwrap();
+        let home_link = dir.path().join("home_link");
+        symlink(&real_home, &home_link).unwrap();
+        let with_trailing_slash = PathBuf::from(format!("{}/", home_link.display()));
+
+        let confined = verify_home_dir(&with_trailing_slash).unwrap();
+        assert_eq!(confined.raw_home(), home_link);
+        assert!(classify_state_dir(&confined, &confined.canonical_home().join(".")).is_err());
+    }
+}

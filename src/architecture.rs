@@ -1,10 +1,10 @@
-//! Architectural component catalog and Directed Acyclic Graph (DAG) contract.
+//! Architectural component catalog and compile-time topological DAG assertions.
 //!
-//! Defines [`ArchitectureComponent`] and compile-time topological acyclicity assertions across
-//! the declared catalog. `tests/architecture_conformance.rs` verifies root declarations and
-//! top-level module parity, the narrowed `pub` surface of `src/lib.rs`, and the
-//! `crates/cohabity-py` -> `cohabity::cli` boundary, while intra-crate component edges and
-//! external crate ownership document the structural contract checked via `omnicoach graph`.
+//! Defines [`ArchitectureComponent`] and compile-time assertions verifying that every
+//! declared component and submodule dependency appears before its dependent.
+//! `tests/architecture_conformance.rs` validates root declarations, top-level module parity,
+//! the narrowed `pub` surface of `src/lib.rs`, and the `crates/cohabity-py` boundary, while
+//! `omnicoach code` checks actual source imports and external crate ownership against this catalog.
 
 architecture_component!(Architecture);
 
@@ -103,10 +103,54 @@ macro_rules! define_architecture {
 define_architecture! {
     /// Architectural component catalog and compile-time DAG assertions (`architecture`).
     Architecture => [] (owns_external: ["strum"]),
+    /// Pure serialization-free domain values, pointers, paths, manifest, and transaction contracts (`domain`).
+    Domain => [] (owns_external: ["thiserror"]) (modules: {
+        value    => [],
+        pointer  => [],
+        path     => [],
+        manifest => [value, pointer, path],
+        txn      => [path],
+    }),
+    /// Compiled bidirectional `OwnershipOptic` trie for projection and grafting (`optic`).
+    Optic => [Domain] (owns_external: ["thiserror"]) (modules: {
+        trie    => [],
+        project => [trie],
+        graft   => [trie],
+    }),
+    /// Structural Myers tree diffing with deterministic RFC 6901 pointer output (`diff`).
+    Diff => [Domain] (owns_external: ["similar"]),
+    /// Format syntax adapters and schema validators isolated from domain logic (`codec`).
+    Codec => [Domain] (owns_external: ["serde", "serde_json"]) (modules: {
+        seed     => [],
+        json     => [seed],
+        manifest => [json],
+        baseline => [seed, json],
+    }),
+    /// Capability-split POSIX descriptor store (`ReadOnlyStore` and `LockedTxnStore`) (`store`).
+    Store => [Domain] (owns_external: ["rustix", "sha2", "thiserror"]) (modules: {
+        io          => [],
+        confinement => [io],
+        staging     => [io, confinement],
+        baselines   => [io, confinement, staging],
+    }),
+    /// Pure 3-way reconciliation planner (`plan`).
+    Plan => [Domain, Optic, Codec, Diff] (modules: {
+        model  => [],
+        batch  => [model],
+        active => [model, batch],
+    }),
+    /// Imperative shell bridging POSIX storage, format codecs, and planning (`engine`).
+    Engine => [Domain, Codec, Plan, Store],
+    /// Plain-text, structured JSON, and EPIPE-safe stream reporting (`report`).
+    Report => [Domain, Diff, Codec, Plan] (owns_external: ["serde", "serde_json"]) (modules: {
+        io    => [],
+        plain => [],
+        json  => [],
+    }),
     /// Command-line interface parsing and EPIPE-safe dispatch (`cli`).
-    Cli          => [] (owns_external: ["clap"]),
+    Cli => [Domain, Plan, Engine, Report] (owns_external: ["clap"]),
     /// Thin binary executable entrypoint (`src/bin/cohabity.rs`).
-    Bin          => [Cli],
+    Bin => [Cli],
 }
 
 impl ArchitectureComponent {

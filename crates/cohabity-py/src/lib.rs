@@ -19,6 +19,9 @@ fn run_cli(py: Python<'_>, args: Vec<OsString>) -> PyResult<u8> {
     let mut pending_signal_error: Option<PyErr> = None;
     let exit_code = py.detach(|| {
         cohabity::cli::run_from_args_with_interrupt(args, || {
+            if pending_signal_error.is_some() {
+                return true;
+            }
             Python::attach(|attached_py| match attached_py.check_signals() {
                 Ok(()) => false,
                 Err(error) => {
