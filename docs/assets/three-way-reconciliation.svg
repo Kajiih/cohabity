@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 500" width="1080" height="500" role="img" aria-labelledby="title desc">
+  <title id="title">Three-way comparison separates clean upstream updates from unacknowledged local drift</title>
+  <desc id="desc">Four-outcome matrix comparing Base, Live, and Desired projections across clean no-op, clean upstream convergence, fail-closed drift halt, and explicit reset with 0600 backup.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#10b981"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="1078" height="498" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="32" y="40" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a" text-anchor="start">Three-way comparison separates clean updates from unacknowledged local drift</text>
+  <text x="32" y="62" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#475569" text-anchor="start">Every check and apply compares three guarded projections: Base (last applied), P_L (Live on disk), and P_D (Desired source).</text>
+  <rect x="32" y="86" width="496" height="184" rx="10" fill="#ffffff" stroke="#10b981" stroke-width="1.8"/>
+  <rect x="33" y="87" width="494" height="46" rx="9" fill="#ecfdf5" stroke="none" stroke-width="0"/>
+  <text x="48" y="108" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#047857" text-anchor="start">1. Already Converged</text>
+  <text x="48" y="125" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">P_L == P_D</text>
+  <rect x="350" y="97" width="164" height="24" rx="12.0" fill="#d1fae5" stroke="#10b981" stroke-width="1.2"/>
+  <text x="432.0" y="112.85" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#047857" text-anchor="middle">exit 0  •  0 bytes written</text>
+  <rect x="48.0" y="146" width="149.33333333333334" height="52" rx="7" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.1"/>
+  <text x="58.0" y="165" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Base</text>
+  <text x="58.0" y="185" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">theme = dark</text>
+  <rect x="205.33333333333334" y="146" width="149.33333333333334" height="52" rx="7" fill="#ecfdf5" stroke="#10b981" stroke-width="1.1"/>
+  <text x="215.33333333333334" y="165" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Live</text>
+  <text x="215.33333333333334" y="185" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">theme = dark</text>
+  <rect x="362.6666666666667" y="146" width="149.33333333333334" height="52" rx="7" fill="#ecfdf5" stroke="#10b981" stroke-width="1.1"/>
+  <text x="372.6666666666667" y="165" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Desired</text>
+  <text x="372.6666666666667" y="185" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">theme = dark</text>
+  <text x="48" y="226" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#0f172a" text-anchor="start">Zero target writes (inode &amp; mtime preserved).</text>
+  <text x="48" y="246" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">Fixes mode via chmod only if permissions drifted; self-heals stale Base.</text>
+  <rect x="552" y="86" width="496" height="184" rx="10" fill="#ffffff" stroke="#3b82f6" stroke-width="1.8"/>
+  <rect x="553" y="87" width="494" height="46" rx="9" fill="#eff6ff" stroke="none" stroke-width="0"/>
+  <text x="568" y="108" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#1d4ed8" text-anchor="start">2. Clean Upstream Update</text>
+  <text x="568" y="125" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">P_L == Base  and  P_L ≠ P_D</text>
+  <rect x="870" y="97" width="164" height="24" rx="12.0" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="952.0" y="112.85" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#1d4ed8" text-anchor="middle">exit 0  •  auto-converge</text>
+  <rect x="568.0" y="146" width="149.33333333333334" height="52" rx="7" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.1"/>
+  <text x="578.0" y="165" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Base</text>
+  <text x="578.0" y="185" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">theme = dark</text>
+  <rect x="725.3333333333334" y="146" width="149.33333333333334" height="52" rx="7" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.1"/>
+  <text x="735.3333333333334" y="165" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Live</text>
+  <text x="735.3333333333334" y="185" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">theme = dark</text>
+  <rect x="882.6666666666667" y="146" width="149.33333333333334" height="52" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.1"/>
+  <text x="892.6666666666667" y="165" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Desired</text>
+  <text x="892.6666666666667" y="185" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">theme = nord</text>
+  <text x="568" y="226" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#0f172a" text-anchor="start">apply writes Graft(Desired, Live) atomically.</text>
+  <text x="568" y="246" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">No local edit occurred, so upstream change lands safely with no backup.</text>
+  <rect x="32" y="290" width="496" height="184" rx="10" fill="#ffffff" stroke="#e11d48" stroke-width="1.8"/>
+  <rect x="33" y="291" width="494" height="46" rx="9" fill="#fff1f2" stroke="none" stroke-width="0"/>
+  <text x="48" y="312" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#be123c" text-anchor="start">3. Local Drift or Parse Error</text>
+  <text x="48" y="329" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">P_L ≠ Base  and  P_L ≠ P_D</text>
+  <rect x="350" y="301" width="164" height="24" rx="12.0" fill="#ffe4e6" stroke="#e11d48" stroke-width="1.2"/>
+  <text x="432.0" y="316.85" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#be123c" text-anchor="middle">exit 1  •  0 target writes</text>
+  <rect x="48.0" y="350" width="149.33333333333334" height="52" rx="7" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.1"/>
+  <text x="58.0" y="369" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Base</text>
+  <text x="58.0" y="389" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">theme = dark</text>
+  <rect x="205.33333333333334" y="350" width="149.33333333333334" height="52" rx="7" fill="#fff1f2" stroke="#e11d48" stroke-width="1.1"/>
+  <text x="215.33333333333334" y="369" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Live</text>
+  <text x="215.33333333333334" y="389" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">theme = light</text>
+  <rect x="362.6666666666667" y="350" width="149.33333333333334" height="52" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.1"/>
+  <text x="372.6666666666667" y="369" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Desired</text>
+  <text x="372.6666666666667" y="389" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">theme = nord</text>
+  <text x="48" y="430" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#0f172a" text-anchor="start">Preflight halts entire batch before any write.</text>
+  <text x="48" y="450" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">Prints RFC 6901 diff + remediation hint. Promote upstream or run reset.</text>
+  <rect x="552" y="290" width="496" height="184" rx="10" fill="#ffffff" stroke="#d97706" stroke-width="1.8"/>
+  <rect x="553" y="291" width="494" height="46" rx="9" fill="#fffbeb" stroke="none" stroke-width="0"/>
+  <text x="568" y="312" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#b45309" text-anchor="start">4. Explicit Reset</text>
+  <text x="568" y="329" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">cohabity reset &lt;target | --all&gt;</text>
+  <rect x="870" y="301" width="164" height="24" rx="12.0" fill="#fef3c7" stroke="#d97706" stroke-width="1.2"/>
+  <text x="952.0" y="316.85" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#b45309" text-anchor="middle">exit 0  •  0600 backup first</text>
+  <rect x="568.0" y="350" width="149.33333333333334" height="52" rx="7" fill="#fffbeb" stroke="#d97706" stroke-width="1.1"/>
+  <text x="578.0" y="369" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Backup</text>
+  <text x="578.0" y="389" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">*.cohabity-old</text>
+  <rect x="725.3333333333334" y="350" width="149.33333333333334" height="52" rx="7" fill="#ecfdf5" stroke="#10b981" stroke-width="1.1"/>
+  <text x="735.3333333333334" y="369" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Target</text>
+  <text x="735.3333333333334" y="389" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">Graft(D, L) written</text>
+  <rect x="882.6666666666667" y="350" width="149.33333333333334" height="52" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.1"/>
+  <text x="892.6666666666667" y="369" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Base</text>
+  <text x="892.6666666666667" y="389" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">updated to P_D</text>
+  <text x="568" y="430" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#0f172a" text-anchor="start">Saves raw live bytes (0600) only on real drift.</text>
+  <text x="568" y="450" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">Re-running reset on a clean target never overwrites an older backup.</text>
+</svg>

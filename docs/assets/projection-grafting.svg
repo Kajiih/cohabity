@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 616" width="1180" height="616" role="img" aria-labelledby="title desc">
+  <title id="title">Projection strips unguarded siblings and runtime holes; grafting updates only guarded keys</title>
+  <desc id="desc">Diagram showing how cohabity projects Desired and Live trees to compare only guarded keys, then grafts updated guarded keys onto Live while preserving runtime holes and unguarded sibling subtrees.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#10b981"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="1178" height="614" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="32" y="40" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a" text-anchor="start">Projection strips runtime holes &amp; siblings; grafting updates only guarded keys</text>
+  <text x="32" y="62" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Target: ~/.config/agent-cli/config.json   |   guardedPaths: ["/userSettings"]   |   runtimePaths: ["/userSettings/localHostname"]</text>
+  <rect x="32" y="78" width="165" height="24" rx="12.0" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="114.5" y="93.85" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#1d4ed8" text-anchor="middle">Guarded (declarative)</text>
+  <rect x="209" y="78" width="185" height="24" rx="12.0" fill="#fffbeb" stroke="#d97706" stroke-width="1.2"/>
+  <text x="301.5" y="93.85" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#b45309" text-anchor="middle">Runtime hole (app-owned)</text>
+  <rect x="406" y="78" width="215" height="24" rx="12.0" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="513.5" y="93.85" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155" text-anchor="middle">Unguarded sibling (untouched)</text>
+  <rect x="633" y="78" width="195" height="24" rx="12.0" fill="#ecfdf5" stroke="#10b981" stroke-width="1.2"/>
+  <text x="730.5" y="93.85" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#047857" text-anchor="middle">Converged output (Graft)</text>
+  <rect x="32" y="122" width="384" height="174" rx="10" fill="#ffffff" stroke="#3b82f6" stroke-width="1.8"/>
+  <text x="46" y="146" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#1d4ed8" text-anchor="start">Desired  (declarative source)</text>
+  <text x="46" y="164" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="start">Immutable upstream template</text>
+  <rect x="44" y="176" width="360" height="28" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.0"/>
+  <text x="54" y="194.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/userSettings/theme: "nord"</text>
+  <rect x="337.2" y="180.5" width="60.800000000000004" height="19" rx="9.5" fill="#dbeafe" stroke="none" stroke-width="0"/>
+  <text x="367.59999999999997" y="194.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#1d4ed8" text-anchor="middle">updated</text>
+  <rect x="44" y="210" width="360" height="28" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.0"/>
+  <text x="54" y="228.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/userSettings/fontSize: 14</text>
+  <rect x="44" y="244" width="360" height="28" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.0"/>
+  <text x="54" y="262.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/userSettings/localHostname: ""</text>
+  <rect x="324.4" y="248.5" width="73.6" height="19" rx="9.5" fill="#fef3c7" stroke="none" stroke-width="0"/>
+  <text x="361.2" y="262.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#b45309" text-anchor="middle">hole seed</text>
+  <rect x="32" y="318" width="384" height="224" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.8"/>
+  <text x="46" y="342" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0f172a" text-anchor="start">Live  (current file on disk)</text>
+  <text x="46" y="360" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="start">Shared between user config &amp; running daemon</text>
+  <rect x="44" y="372" width="360" height="28" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.0"/>
+  <text x="54" y="390.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/userSettings/theme: "dark"</text>
+  <rect x="337.2" y="376.5" width="60.800000000000004" height="19" rx="9.5" fill="#dbeafe" stroke="none" stroke-width="0"/>
+  <text x="367.59999999999997" y="390.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#1d4ed8" text-anchor="middle">== Base</text>
+  <rect x="44" y="406" width="360" height="28" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.0"/>
+  <text x="54" y="424.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/userSettings/fontSize: 14</text>
+  <rect x="44" y="440" width="360" height="28" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.0"/>
+  <text x="54" y="458.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/userSettings/localHostname: "box-1"</text>
+  <rect x="324.4" y="444.5" width="73.6" height="19" rx="9.5" fill="#fef3c7" stroke="none" stroke-width="0"/>
+  <text x="361.2" y="458.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#b45309" text-anchor="middle">preserved</text>
+  <rect x="44" y="474" width="360" height="28" rx="6" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.0"/>
+  <text x="54" y="492.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/auth/oauthToken: "&lt;secret&gt;"</text>
+  <rect x="305.2" y="478.5" width="92.80000000000001" height="19" rx="9.5" fill="#e2e8f0" stroke="none" stroke-width="0"/>
+  <text x="351.6" y="492.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#334155" text-anchor="middle">never diffed</text>
+  <rect x="44" y="508" width="360" height="24" rx="6" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.0"/>
+  <text x="54" y="524.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/plugins: [...],  /sessions: [...]</text>
+  <rect x="466" y="148" width="262" height="234" rx="10" fill="#ffffff" stroke="#7c3aed" stroke-width="1.8"/>
+  <text x="480" y="172" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#5b21b6" text-anchor="start">1. Project(tree, G, R)</text>
+  <text x="480" y="191" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="start">Keep only guarded keys; strip holes</text>
+  <rect x="480" y="206" width="234" height="72" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="490" y="224" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#1d4ed8" text-anchor="start">P_D = Project(Desired)</text>
+  <text x="490" y="243" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#0f172a" text-anchor="start">theme: "nord"</text>
+  <text x="490" y="262" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#0f172a" text-anchor="start">fontSize: 14</text>
+  <rect x="480" y="290" width="234" height="76" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="490" y="308" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#5b21b6" text-anchor="start">P_L = Project(Live)</text>
+  <text x="490" y="327" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#0f172a" text-anchor="start">theme: "dark"  (== Base)</text>
+  <text x="490" y="346" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" fill="#0f172a" text-anchor="start">fontSize: 14</text>
+  <rect x="466" y="404" width="262" height="138" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.4" stroke-dasharray="5 4"/>
+  <text x="480" y="428" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#5b21b6" text-anchor="start">Zero-leakage &amp; Round-Trip</text>
+  <text x="480" y="450" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="start">• /auth &amp; /plugins never enter</text>
+  <text x="490" y="467" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="start">diffs, JSON output, or baselines.</text>
+  <text x="480" y="490" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="start">• Invariant I3:</text>
+  <text x="490" y="510" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#5b21b6" text-anchor="start">Project(Graft(D, L))</text>
+  <text x="508" y="527" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#5b21b6" text-anchor="start">== Project(D)</text>
+  <rect x="780" y="172" width="368" height="260" rx="10" fill="#ffffff" stroke="#10b981" stroke-width="2.0"/>
+  <text x="794" y="196" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#047857" text-anchor="start">2. Graft(Desired, Live, G, R)</text>
+  <text x="794" y="215" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="start">Atomically written via rename (0600)</text>
+  <rect x="792" y="230" width="344" height="28" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.0"/>
+  <text x="802" y="248.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/userSettings/theme: "nord"</text>
+  <rect x="1075.6" y="234.5" width="54.400000000000006" height="19" rx="9.5" fill="#d1fae5" stroke="none" stroke-width="0"/>
+  <text x="1102.8" y="248.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#047857" text-anchor="middle">from D</text>
+  <rect x="792" y="264" width="344" height="28" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.0"/>
+  <text x="802" y="282.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/userSettings/fontSize: 14</text>
+  <rect x="1075.6" y="268.5" width="54.400000000000006" height="19" rx="9.5" fill="#d1fae5" stroke="none" stroke-width="0"/>
+  <text x="1102.8" y="282.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#047857" text-anchor="middle">from D</text>
+  <rect x="792" y="298" width="344" height="28" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.0"/>
+  <text x="802" y="316.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/userSettings/localHostname: "box-1"</text>
+  <rect x="1075.6" y="302.5" width="54.400000000000006" height="19" rx="9.5" fill="#fef3c7" stroke="none" stroke-width="0"/>
+  <text x="1102.8" y="316.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#b45309" text-anchor="middle">from L</text>
+  <rect x="792" y="332" width="344" height="28" rx="6" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.0"/>
+  <text x="802" y="350.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/auth/oauthToken: "&lt;secret&gt;"</text>
+  <rect x="1076" y="336.5" width="54" height="19" rx="9.5" fill="#e2e8f0" stroke="none" stroke-width="0"/>
+  <text x="1103.0" y="350.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#334155" text-anchor="middle">kept</text>
+  <rect x="792" y="366" width="344" height="28" rx="6" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.0"/>
+  <text x="802" y="384.0" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">/plugins: [...], /sessions: [...]</text>
+  <rect x="1076" y="370.5" width="54" height="19" rx="9.5" fill="#e2e8f0" stroke="none" stroke-width="0"/>
+  <text x="1103.0" y="384.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#334155" text-anchor="middle">kept</text>
+  <text x="794" y="417" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#047857" text-anchor="start">Baseline records P_D only — never Live secrets.</text>
+  <path d="M 416 210 C 442 210, 440 240, 462 240" fill="none" stroke="#3b82f6" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <path d="M 416 390 C 442 390, 440 328, 462 328" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <path d="M 728 264 L 776 264" fill="none" stroke="#10b981" stroke-width="2.2" marker-end="url(#arrow-green)"/>
+  <text x="754" y="254" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#047857" text-anchor="middle">clean</text>
+  <text x="754" y="281" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">apply</text>
+  <path d="M 416 504 L 438 504 L 438 584 L 964.0 584 L 964.0 436" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arrow-slate)"/>
+  <text x="680" y="575" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#b45309" text-anchor="middle">Runtime holes + unguarded siblings carried straight from Live into Graft</text>
+</svg>

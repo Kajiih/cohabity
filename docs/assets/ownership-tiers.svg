@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 390" width="1080" height="390" role="img" aria-labelledby="title desc">
+  <title id="title">Cohabity owns Tier-2 mutable structured files between immutable store links and external orchestrators</title>
+  <desc id="desc">Three-column architectural positioning comparing Tier 1 immutable store symlinks, Tier 2 guarded mutable structured files managed by cohabity, and Tier 3 external package sets and multiplexers.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#10b981"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="1078" height="388" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="32" y="40" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a" text-anchor="start">Cohabity fills Tier 2: mutable structured files that break read-only symlinks</text>
+  <text x="32" y="62" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#475569" text-anchor="start">Declarative workstation configs fall into three ownership tiers. Keep immutable files in Tier 1 and multi-surface hooks in Tier 3.</text>
+  <rect x="32" y="84" width="324" height="278" rx="11" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <rect x="33" y="85" width="322" height="68" rx="10" fill="#f1f5f9" stroke="none" stroke-width="0"/>
+  <text x="48" y="104" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#334155" text-anchor="start">TIER 1</text>
+  <text x="48" y="125" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f172a" text-anchor="start">Immutable Store Links</text>
+  <text x="48" y="143" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Owned by Nix / Home Manager / Stow</text>
+  <text x="48" y="174" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#64748b" text-anchor="start">Best for</text>
+  <text x="48" y="193" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Shell init, tmux, gitconfig, ripgrep</text>
+  <text x="48" y="211" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Apps that only read their config</text>
+  <text x="48" y="258" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#64748b" text-anchor="start">Runtime &amp; drift semantics</text>
+  <text x="48" y="277" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• In-place writes fail at OS permissions</text>
+  <text x="48" y="295" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Atomic store switch on host rebuild</text>
+  <rect x="44" y="328" width="300" height="24" rx="6" fill="#f1f5f9" stroke="none" stroke-width="0"/>
+  <text x="194.0" y="344" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155" text-anchor="middle">Already solved by host dotfile tools</text>
+  <rect x="378" y="84" width="324" height="278" rx="11" fill="#ffffff" stroke="#3b82f6" stroke-width="2.4"/>
+  <rect x="379" y="85" width="322" height="68" rx="10" fill="#eff6ff" stroke="none" stroke-width="0"/>
+  <text x="394" y="104" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#1d4ed8" text-anchor="start">TIER 2  •  COHABITY</text>
+  <text x="394" y="125" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f172a" text-anchor="start">Guarded Mutable Files</text>
+  <text x="394" y="143" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Owned by cohabity (JSON / JSONC / TOML / YAML)</text>
+  <text x="394" y="174" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#64748b" text-anchor="start">Best for</text>
+  <text x="394" y="193" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Apps overwriting symlinks atomically</text>
+  <text x="394" y="211" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• GUI-editable settings &amp; shared daemon files</text>
+  <text x="394" y="229" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Configs mixing declarative keys + runtime state</text>
+  <text x="394" y="258" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#64748b" text-anchor="start">Runtime &amp; drift semantics</text>
+  <text x="394" y="277" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Preflights all targets before any disk write</text>
+  <text x="394" y="295" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Auto-converges clean updates; halts (exit 1) on drift</text>
+  <text x="394" y="313" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Explicit reset saves 0600 backup first</text>
+  <rect x="390" y="328" width="300" height="24" rx="6" fill="#eff6ff" stroke="none" stroke-width="0"/>
+  <text x="540.0" y="344" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#1d4ed8" text-anchor="middle">Zero hardcoded host paths; runs offline</text>
+  <rect x="724" y="84" width="324" height="278" rx="11" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+  <rect x="725" y="85" width="322" height="68" rx="10" fill="#f5f3ff" stroke="none" stroke-width="0"/>
+  <text x="740" y="104" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#5b21b6" text-anchor="start">TIER 3</text>
+  <text x="740" y="125" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f172a" text-anchor="start">Packages &amp; Multiplexers</text>
+  <text x="740" y="143" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Owned by external orchestrators &amp; CLIs</text>
+  <text x="740" y="174" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#64748b" text-anchor="start">Best for</text>
+  <text x="740" y="193" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Extension registries, Brew/Flatpak/editor plugins</text>
+  <text x="740" y="211" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Multi-surface activation wrappers</text>
+  <text x="740" y="258" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#64748b" text-anchor="start">Runtime &amp; drift semantics</text>
+  <text x="740" y="277" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Invokes cohabity status / check / apply / reset</text>
+  <text x="740" y="295" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#0f172a" text-anchor="start">• Aggregates JSON reports across surfaces</text>
+  <rect x="736" y="328" width="300" height="24" rx="6" fill="#f5f3ff" stroke="none" stroke-width="0"/>
+  <text x="886.0" y="344" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#5b21b6" text-anchor="middle">Out of scope (NG2); composes cleanly</text>
+</svg>
