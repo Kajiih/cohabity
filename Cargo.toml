@@ -1,0 +1,92 @@
+[package]
+name = "cohabity"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+readme = "README.md"
+repository.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+include = ["/LICENSE", "/README.md", "/src/**"]
+default-run = "cohabity"
+autobins = false
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-x86_64-unknown-linux-musl{ archive-suffix }"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-aarch64-unknown-linux-musl{ archive-suffix }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[workspace]
+resolver = "3"
+members = [".", "crates/cohabity-py"]
+default-members = ["."]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+description = "Standalone Tier-2 structured configuration reconciler with 3-way drift detection"
+repository = "https://github.com/Kajiih/cohabity"
+license = "MIT"
+keywords = ["cli", "rust"]
+categories = ["command-line-utilities"]
+
+[workspace.lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+cargo = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+expect_used = "deny"
+multiple_crate_versions = "allow"
+nursery = { level = "deny", priority = -1 }
+panic = "deny"
+pedantic = { level = "deny", priority = -1 }
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+[workspace.lints.rust]
+dead_code = "deny"
+missing_docs = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unsafe_code = "deny"
+unused = { level = "deny", priority = -1 }
+unused_qualifications = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
+[lib]
+name = "cohabity"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cohabity"
+path = "src/bin/cohabity.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+strum = { version = "0.28", features = ["derive"] }
+
+[dev-dependencies]
+pretty_assertions = "1.4"
+
+[lints]
+workspace = true
+
+[profile.release]
+# Preserve Mach-O linker ad-hoc LC_CODE_SIGNATURE on Apple Silicon binaries and cdylib wheels;
+# Linux standalone binaries (`strip`) and Linux manylinux_2_28 wheels (`maturin --strip`) strip
+# symbols explicitly in CrabForge's reusable `rust-release.yml`.
+lto = "fat"

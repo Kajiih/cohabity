@@ -1,0 +1,31 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions: {}
+
+# Never cancel a release midway: a partially published version cannot be re-uploaded.
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: Kajiih/CrabForge/.github/workflows/rust-release.yml@v0.1.0
+    # GitHub Actions validates caller permissions against the union of all nested jobs in
+    # `rust-release.yml` before evaluating `if:` guards; build jobs still request only `contents: read`.
+    permissions:
+      contents: write
+      id-token: write
+    with:
+      bin_name: "cohabity"
+      build_binaries: true
+      build_wheels: true
+      publish_github_release: true
+      publish_pypi: false
+      publish_crates_io: false

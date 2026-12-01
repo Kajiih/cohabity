@@ -1,4 +1,4 @@
-# Agent Guidelines for `cohabity`
+# Agent Guidelines
 
 ## Authoritative Interface Contract
 
@@ -6,17 +6,51 @@ The external interface, behavioral semantics, CLI flags, `manifest.json` schema,
 
 - Do not alter CLI subcommands, flag names, manifest schema fields, projection/grafting invariants (`I1`–`I3`), or exit-code contracts silently without explicit user sign-off.
 - Treat `NG1`–`NG8` in [docs/spec.md](docs/spec.md) as hard boundaries: keep `cohabity` focused strictly on Tier-2 structured files, leaving comment/whitespace formatting to upstream declarative sources (`NG3`) and multi-surface hook multiplexing to external orchestrators (`NG2`).
-
-## Next Engineering Phase
-
-Begin directly with independent **Research and Architecture Design** (`phased-engineering-workflow` Phases 2–3) against [docs/spec.md](docs/spec.md):
-
-1. Evaluate implementation language and crate/library options, internal module/layer boundaries, and test strategy (including property-based testing across `I1`–`I3`).
-2. Design format codecs (`json`, `jsonc`, `toml`, `yaml`), exact numeric/temporal canonicalization, opaque baseline persistence under `<stateDir>`, POSIX home/symlink confinement, advisory locking, concurrent external-write detection, and crash-safe atomic commits.
-3. Design dual offline distribution covering static Linux (`x86_64`, `aarch64`) and macOS (`aarch64`, `x86_64`) native binaries plus a PEP 384 Stable-ABI (`cp310-abi3` or equivalent) launcher/extension option for binary-allowlisted macOS endpoints.
-4. Have the architecture design independently reviewed against every CUJ and adversarial conformance requirement in [docs/spec.md](docs/spec.md) before writing production code.
-
-## Repository Hygiene
-
-- This is a colocated Jujutsu (`jj`) and Git repository tracking `main`. Keep commits atomic, focused, and reviewable (`jj` subcommand first before global flags).
 - Keep all repository files 100% open-source safe: never commit private hostnames, internal usernames, org-internal tools, or internal shortlinks.
+
+## Verification Scope
+
+Run the narrowest verification checks covering your changes, and run the full gate before committing:
+
+- `cargo fmt --check`
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- `cargo test --workspace --locked`
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked`
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --document-private-items --locked`
+- `omnicoach code`
+- `uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests/wheel --wheel-dir <wheels> --sdist-dir <sdist> --reference-binary target/release/cohabity --python 3.10 --python 3.13`
+
+## Architecture & Component Boundaries
+
+`cohabity` enforces compile-time acyclicity across the declared component catalog in `src/architecture.rs` and verifies root declarations and top-level module parity, the narrowed `src/lib.rs` public surface (`architecture`, `cli`, and `architecture_component!`), and the `crates/cohabity-py` -> `cohabity::cli` boundary in `tests/architecture_conformance.rs`. Intra-crate component edges and `owns_external` crate ownership document the structural contract checked during review via `omnicoach graph`.
+
+When adding a new top-level module under `src/`:
+
+1. Declare the component in topological order inside `define_architecture!` in `src/architecture.rs` (including its `owns_external` dependencies).
+2. Add `architecture_component!(<Variant>);` at the top of `src/<module>.rs`.
+3. Keep domain modules `pub(crate)` unless intentionally exposed on the public crate surface.
+
+## Packaging & Security Invariants
+
+- **No post-link `strip` on macOS:** `[profile.release]` intentionally omits `strip = "symbols"` so Apple Silicon binaries and `cp310-abi3` wheels (`_cohabity.abi3.so`) keep their linker-generated ad-hoc `LC_CODE_SIGNATURE` intact (`codesign --verify --strict`). Only Linux release artifacts strip symbols explicitly in `Kajiih/CrabForge`'s reusable `rust-release.yml`.
+- **EPIPE-safe output:** Write CLI output via unlocked `io::stdout()` / `io::stderr()` handles and treat `io::ErrorKind::BrokenPipe` as exit code `0`.
+
+## Template Synchronization (`CrabForge`)
+
+This repository is managed by [`Kajiih/CrabForge`](https://github.com/Kajiih/CrabForge) via `.copier-answers.yml` (never edit `.copier-answers.yml` manually). To pull upstream template updates in a colocated `jj` repository:
+
+```bash
+jj new -m "chore: update project template"
+jj git export
+uvx --from 'copier>=9.4,<10' copier update --defaults --skip-answered
+jj status
+```
+
+## Structural Navigation
+
+Use `omnicoach graph` before broad file exploration:
+
+- `omnicoach graph <file>` for intra-file call hierarchy and helper clusters.
+- `omnicoach graph <dir>` for component and module maps.
+- `omnicoach graph find <pattern>` to locate symbols across the repository.
+- `omnicoach graph slice <symbol>...` for cross-module callers, callees, and signatures.

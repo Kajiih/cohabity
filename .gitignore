@@ -1,8 +1,12 @@
+/target
+/dist
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.venv/
+
 # Jujutsu state directory
 .jj/
 
 # Local scratch scripts and temporary outputs
 scratch/
-
-# OS metadata
-.DS_Store

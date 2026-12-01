@@ -1,0 +1,14 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_commit: v0.1.0
+_src_path: gh:Kajiih/CrabForge
+author_name: Julian Paquerot
+description: Standalone Tier-2 structured configuration reconciler with 3-way drift
+    detection
+github_owner: Kajiih
+github_repo: cohabity
+license: MIT
+package_name: cohabity
+project_type: cli
+publish_crates_io: false
+publish_pypi: false
+python_wheel: true

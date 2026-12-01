@@ -1,0 +1,12 @@
+# Domain proper nouns and technical identifiers valid in rustdoc prose without backticks.
+doc-valid-idents = [
+    "..",
+    "GitHub",
+    "PyO3",
+    "macOS",
+]
+
+# In tests, panicking is the expected failure mechanism.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
