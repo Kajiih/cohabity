@@ -1,4 +1,4 @@
-//! Atomic staging, RAII temporary-file cleanup, `0600` backups, and tight per-target CAS commits.
+//! Two-phase atomic staging, RAII temp cleanup, `0600` backups, and tight per-target CAS commits.
 
 use std::fs::File;
 use std::io::Write as _;
@@ -93,8 +93,16 @@ fn open_exclusive_temp_fd(
     dir_fd: BorrowedFd<'_>,
     label: &str,
 ) -> Result<ExclusiveTempFd, StoreError> {
+    open_exclusive_temp_fd_with_namer(dir_fd, label, || next_temp_filename(COHABITY_TMP_PREFIX))
+}
+
+fn open_exclusive_temp_fd_with_namer(
+    dir_fd: BorrowedFd<'_>,
+    label: &str,
+    mut next_name: impl FnMut() -> String,
+) -> Result<ExclusiveTempFd, StoreError> {
     for _ in 0..MAX_TEMP_EEXIST_RETRIES {
-        let temp_name = next_temp_filename(COHABITY_TMP_PREFIX);
+        let temp_name = next_name();
         match openat(
             dir_fd,
             &temp_name,
@@ -115,7 +123,7 @@ fn open_exclusive_temp_fd(
     )))
 }
 
-/// Executes read-only CAS/slot preflight, missing `Create` parent creation, tight CAS commits, and `fsync`.
+/// Runs read-only CAS preflight, Phase-A temp/backup staging, interrupt check, and Phase-B CAS commits.
 pub(super) fn stage_and_commit_target_ops(
     home: &ConfinedHome,
     ops: &[TargetOp],
@@ -125,12 +133,57 @@ pub(super) fn stage_and_commit_target_ops(
     if ops.is_empty() {
         return Ok(());
     }
+
+    let staged_ops = stage_all_ops(home, ops, forbidden_state_dirs, should_interrupt)?;
     if should_interrupt() {
         return Err(StoreError::Interrupted);
     }
 
+    for staged in staged_ops {
+        commit_staged_op(staged)?;
+    }
+
+    Ok(())
+}
+
+struct StagedOp<'op> {
+    parent: TargetParentHandle,
+    label: &'op str,
+    kind: StagedKind<'op>,
+}
+
+enum StagedKind<'op> {
+    Create {
+        guard: TempFileGuard,
+    },
+    RetireSymlink {
+        expected_link: &'op str,
+        guard: TempFileGuard,
+    },
+    ReplaceRegular {
+        expected: &'op FileToken,
+        backup: Option<StagedBackup>,
+        guard: TempFileGuard,
+    },
+    ChmodRegular {
+        expected: &'op FileToken,
+        mode_bits: u32,
+    },
+}
+
+struct StagedBackup {
+    leaf_name: String,
+    guard: TempFileGuard,
+}
+
+fn stage_all_ops<'op>(
+    home: &ConfinedHome,
+    ops: &'op [TargetOp],
+    forbidden_state_dirs: &[DevIno],
+    should_interrupt: &mut dyn FnMut() -> bool,
+) -> Result<Vec<StagedOp<'op>>, StoreError> {
     let preflight = preflight_target_ops(home, ops, forbidden_state_dirs, should_interrupt)?;
-    let mut resolved = Vec::with_capacity(preflight.len());
+    let mut staged_ops = Vec::with_capacity(preflight.len());
     for (op, maybe_parent) in preflight {
         if should_interrupt() {
             return Err(StoreError::Interrupted);
@@ -148,18 +201,9 @@ pub(super) fn stage_and_commit_target_ops(
             )?;
             created
         };
-        resolved.push((op, parent));
+        staged_ops.push(stage_single_op(parent, op)?);
     }
-
-    if should_interrupt() {
-        return Err(StoreError::Interrupted);
-    }
-
-    for (op, parent) in &resolved {
-        commit_single_target_op(parent, op)?;
-    }
-
-    Ok(())
+    Ok(staged_ops)
 }
 
 fn preflight_target_ops<'op>(
@@ -242,6 +286,84 @@ fn verify_not_in_state_dir(
     Ok(())
 }
 
+fn stage_single_op(parent: TargetParentHandle, op: &TargetOp) -> Result<StagedOp<'_>, StoreError> {
+    let label = op.rel_path().as_str();
+    let kind = match op {
+        TargetOp::Create {
+            mode,
+            content_bytes,
+            ..
+        } => {
+            let guard = write_staged_temp_file(
+                Rc::clone(&parent.dir_fd),
+                content_bytes,
+                mode.bits(),
+                label,
+            )?;
+            StagedKind::Create { guard }
+        }
+        TargetOp::RetireSymlink {
+            expected_link,
+            mode,
+            content_bytes,
+            ..
+        } => {
+            let guard = write_staged_temp_file(
+                Rc::clone(&parent.dir_fd),
+                content_bytes,
+                mode.bits(),
+                label,
+            )?;
+            StagedKind::RetireSymlink {
+                expected_link,
+                guard,
+            }
+        }
+        TargetOp::ReplaceRegular {
+            expected,
+            backup,
+            mode,
+            content_bytes,
+            ..
+        } => {
+            let staged_backup = if let Some(backup_write) = backup {
+                let leaf_name = backup_write.suffix.backup_leaf(&parent.leaf_name);
+                ensure_safe_backup_slot(parent.dir_fd.as_fd(), &leaf_name, label)?;
+                let guard = write_staged_temp_file(
+                    Rc::clone(&parent.dir_fd),
+                    &backup_write.content_bytes,
+                    PRIVATE_FILE_MODE,
+                    &leaf_name,
+                )?;
+                Some(StagedBackup { leaf_name, guard })
+            } else {
+                None
+            };
+            let guard = write_staged_temp_file(
+                Rc::clone(&parent.dir_fd),
+                content_bytes,
+                mode.bits(),
+                label,
+            )?;
+            StagedKind::ReplaceRegular {
+                expected,
+                backup: staged_backup,
+                guard,
+            }
+        }
+        TargetOp::ChmodRegular { expected, mode, .. } => StagedKind::ChmodRegular {
+            expected,
+            mode_bits: mode.bits(),
+        },
+    };
+
+    Ok(StagedOp {
+        parent,
+        label,
+        kind,
+    })
+}
+
 const fn create_dir_mode(op: &TargetOp) -> u32 {
     match op {
         TargetOp::Create { mode, .. }
@@ -251,39 +373,31 @@ const fn create_dir_mode(op: &TargetOp) -> u32 {
     }
 }
 
-fn commit_single_target_op(parent: &TargetParentHandle, op: &TargetOp) -> Result<(), StoreError> {
-    let label = op.rel_path().as_str();
-    match op {
-        TargetOp::Create {
-            mode,
-            content_bytes,
-            ..
-        } => commit_create(parent, label, mode.bits(), content_bytes),
-        TargetOp::RetireSymlink {
+fn commit_staged_op(staged: StagedOp<'_>) -> Result<(), StoreError> {
+    let StagedOp {
+        parent,
+        label,
+        kind,
+    } = staged;
+    match kind {
+        StagedKind::Create { guard } => commit_create(&parent, label, guard),
+        StagedKind::RetireSymlink {
             expected_link,
-            mode,
-            content_bytes,
-            ..
-        } => commit_retire_symlink(parent, label, expected_link, mode.bits(), content_bytes),
-        TargetOp::ReplaceRegular {
+            guard,
+        } => commit_retire_symlink(&parent, label, expected_link, guard),
+        StagedKind::ReplaceRegular {
             expected,
             backup,
-            mode,
-            content_bytes,
-            ..
-        } => commit_replace_regular(
-            parent,
-            label,
+            guard,
+        } => commit_replace_regular(&parent, label, expected, backup, guard),
+        StagedKind::ChmodRegular {
             expected,
-            backup.as_ref(),
-            mode.bits(),
-            content_bytes,
-        ),
-        TargetOp::ChmodRegular { expected, mode, .. } => commit_chmod_regular(
+            mode_bits,
+        } => commit_chmod_regular(
             parent.dir_fd.as_fd(),
             &parent.leaf_name,
             expected,
-            mode.bits(),
+            mode_bits,
             label,
         ),
     }
@@ -292,11 +406,8 @@ fn commit_single_target_op(parent: &TargetParentHandle, op: &TargetOp) -> Result
 fn commit_create(
     parent: &TargetParentHandle,
     label: &str,
-    mode_bits: u32,
-    content_bytes: &[u8],
+    mut guard: TempFileGuard,
 ) -> Result<(), StoreError> {
-    let mut guard =
-        write_staged_temp_file(Rc::clone(&parent.dir_fd), content_bytes, mode_bits, label)?;
     verify_target_token_in_dir(
         parent.dir_fd.as_fd(),
         &parent.leaf_name,
@@ -328,11 +439,8 @@ fn commit_retire_symlink(
     parent: &TargetParentHandle,
     label: &str,
     expected_link: &str,
-    mode_bits: u32,
-    content_bytes: &[u8],
+    mut guard: TempFileGuard,
 ) -> Result<(), StoreError> {
-    let mut guard =
-        write_staged_temp_file(Rc::clone(&parent.dir_fd), content_bytes, mode_bits, label)?;
     let expected = TargetToken::Symlink {
         link_target: expected_link.to_owned(),
     };
@@ -352,26 +460,12 @@ fn commit_replace_regular(
     parent: &TargetParentHandle,
     label: &str,
     expected: &FileToken,
-    backup: Option<&crate::domain::BackupWrite>,
-    mode_bits: u32,
-    content_bytes: &[u8],
+    backup: Option<StagedBackup>,
+    mut guard: TempFileGuard,
 ) -> Result<(), StoreError> {
     let expected_token = TargetToken::Regular(expected.clone());
-    verify_target_token_in_dir(
-        parent.dir_fd.as_fd(),
-        &parent.leaf_name,
-        &expected_token,
-        label,
-    )?;
-    if let Some(backup_write) = backup {
-        let backup_leaf = backup_write.suffix.backup_leaf(&parent.leaf_name);
-        ensure_safe_backup_slot(parent.dir_fd.as_fd(), &backup_leaf, label)?;
-        let mut backup_guard = write_staged_temp_file(
-            Rc::clone(&parent.dir_fd),
-            &backup_write.content_bytes,
-            PRIVATE_FILE_MODE,
-            &backup_leaf,
-        )?;
+    if let Some(mut staged_backup) = backup {
+        ensure_safe_backup_slot(parent.dir_fd.as_fd(), &staged_backup.leaf_name, label)?;
         verify_target_token_in_dir(
             parent.dir_fd.as_fd(),
             &parent.leaf_name,
@@ -380,19 +474,20 @@ fn commit_replace_regular(
         )?;
         renameat(
             parent.dir_fd.as_ref(),
-            backup_guard.temp_name(),
+            staged_backup.guard.temp_name(),
             parent.dir_fd.as_ref(),
-            &backup_leaf,
+            &staged_backup.leaf_name,
         )
         .map_err(|error| {
-            StoreError::Fatal(format!("cannot write backup `{backup_leaf}`: {error}"))
+            StoreError::Fatal(format!(
+                "cannot write backup `{}`: {error}",
+                staged_backup.leaf_name
+            ))
         })?;
-        backup_guard.disarm();
-        fsync_fd(parent.dir_fd.as_fd(), &backup_leaf)?;
+        staged_backup.guard.disarm();
+        fsync_fd(parent.dir_fd.as_fd(), &staged_backup.leaf_name)?;
     }
 
-    let mut temp_guard =
-        write_staged_temp_file(Rc::clone(&parent.dir_fd), content_bytes, mode_bits, label)?;
     verify_target_token_in_dir(
         parent.dir_fd.as_fd(),
         &parent.leaf_name,
@@ -401,12 +496,12 @@ fn commit_replace_regular(
     )?;
     renameat(
         parent.dir_fd.as_ref(),
-        temp_guard.temp_name(),
+        guard.temp_name(),
         parent.dir_fd.as_ref(),
         &parent.leaf_name,
     )
     .map_err(|error| StoreError::Fatal(format!("cannot atomically replace `{label}`: {error}")))?;
-    temp_guard.disarm();
+    guard.disarm();
     fsync_fd(parent.dir_fd.as_fd(), label)
 }
 
@@ -585,4 +680,283 @@ fn verify_digest_matches_token(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::domain::{BackupSuffix, FileMode, InspectedTarget, RelPath};
+    use crate::store::confinement::{inspect_target_in_home, verify_home_dir};
+
+    struct TestHome {
+        _temp: tempfile::TempDir,
+        home_dir: PathBuf,
+        confined: ConfinedHome,
+    }
+
+    #[test]
+    fn phase_a_failure_on_second_op_leaves_first_target_uncreated_and_cleans_temps() {
+        let env = setup_home();
+        fs::write(env.home_dir.join("second.json"), "{\"old\":1}\n").unwrap();
+        symlink(
+            env.home_dir.join("nowhere"),
+            env.home_dir.join("second.json.cohabity-old"),
+        )
+        .unwrap();
+
+        let second_token =
+            inspect_regular_token(&env.confined, &RelPath::parse("second.json").unwrap());
+        let ops = vec![
+            TargetOp::Create {
+                rel_path: RelPath::parse("missing_dir/first.json").unwrap(),
+                mode: FileMode::from_u32(0o600).unwrap(),
+                content_bytes: b"{}\n".to_vec(),
+            },
+            TargetOp::ReplaceRegular {
+                rel_path: RelPath::parse("second.json").unwrap(),
+                expected: second_token,
+                backup: Some(crate::domain::BackupWrite {
+                    suffix: BackupSuffix::default(),
+                    content_bytes: b"{\"old\":1}\n".to_vec(),
+                }),
+                mode: FileMode::from_u32(0o600).unwrap(),
+                content_bytes: b"{\"new\":2}\n".to_vec(),
+            },
+        ];
+
+        assert!(stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).is_err());
+        assert!(!env.home_dir.join("missing_dir").exists());
+        assert!(!has_temp_leftovers(&env.home_dir));
+    }
+
+    #[test]
+    fn mid_write_external_edit_triggers_cas_failure_without_clobber() {
+        let env = setup_home();
+        let target_path = env.home_dir.join("cfg.json");
+        fs::write(&target_path, "{\"v\":1}\n").unwrap();
+
+        let rel = RelPath::parse("cfg.json").unwrap();
+        let stale_token = inspect_regular_token(&env.confined, &rel);
+        fs::write(&target_path, "{\"v\":\"external\"}\n").unwrap();
+
+        let ops = vec![TargetOp::ReplaceRegular {
+            rel_path: rel,
+            expected: stale_token,
+            backup: None,
+            mode: FileMode::from_u32(0o600).unwrap(),
+            content_bytes: b"{\"v\":2}\n".to_vec(),
+        }];
+
+        assert!(stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).is_err());
+        assert_eq!(
+            fs::read_to_string(&target_path).unwrap(),
+            "{\"v\":\"external\"}\n"
+        );
+    }
+
+    #[test]
+    fn replace_with_backup_writes_0600_backup_and_chmod_updates_mode_via_cas() {
+        let env = setup_home();
+        let replaced_path = env.home_dir.join("a.json");
+        let chmod_path = env.home_dir.join("b.json");
+        fs::write(&replaced_path, "raw-drift").unwrap();
+        fs::write(&chmod_path, "{}\n").unwrap();
+        fs::set_permissions(&chmod_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let token_a = inspect_regular_token(&env.confined, &RelPath::parse("a.json").unwrap());
+        let token_b = inspect_regular_token(&env.confined, &RelPath::parse("b.json").unwrap());
+        let ops = vec![
+            TargetOp::ReplaceRegular {
+                rel_path: RelPath::parse("a.json").unwrap(),
+                expected: token_a,
+                backup: Some(crate::domain::BackupWrite {
+                    suffix: BackupSuffix::default(),
+                    content_bytes: b"raw-drift".to_vec(),
+                }),
+                mode: FileMode::from_u32(0o644).unwrap(),
+                content_bytes: b"{\"clean\":true}\n".to_vec(),
+            },
+            TargetOp::ChmodRegular {
+                rel_path: RelPath::parse("b.json").unwrap(),
+                expected: token_b,
+                mode: FileMode::from_u32(0o600).unwrap(),
+            },
+        ];
+
+        stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).unwrap();
+        assert_eq!(
+            fs::read_to_string(env.home_dir.join("a.json.cohabity-old")).unwrap(),
+            "raw-drift"
+        );
+        assert_eq!(
+            fs::metadata(env.home_dir.join("a.json.cohabity-old"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&chmod_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_ne!(fs::metadata(&chmod_path).unwrap().ino(), 0);
+    }
+
+    #[test]
+    fn chmod_rejects_stale_content_token_via_cas() {
+        let env = setup_home();
+        let target_path = env.home_dir.join("b.json");
+        fs::write(&target_path, "{\"v\":1}\n").unwrap();
+        fs::set_permissions(&target_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let rel = RelPath::parse("b.json").unwrap();
+        let stale_token = inspect_regular_token(&env.confined, &rel);
+        fs::write(&target_path, "{\"v\":2}\n").unwrap();
+
+        let ops = vec![TargetOp::ChmodRegular {
+            rel_path: rel,
+            expected: stale_token,
+            mode: FileMode::from_u32(0o600).unwrap(),
+        }];
+
+        let outcome = stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false);
+        assert!(matches!(outcome, Err(StoreError::Fatal(_))));
+        assert_eq!(
+            fs::metadata(&target_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
+    fn interrupt_before_phase_b_aborts_with_zero_writes_and_zero_temp_leftovers() {
+        let env = setup_home();
+        let ops = vec![TargetOp::Create {
+            rel_path: RelPath::parse("created.json").unwrap(),
+            mode: FileMode::from_u32(0o600).unwrap(),
+            content_bytes: b"{}\n".to_vec(),
+        }];
+
+        let polls = AtomicUsize::new(0);
+        let result = stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || {
+            polls.fetch_add(1, Ordering::Relaxed) >= 1
+        });
+        assert_eq!(result, Err(StoreError::Interrupted));
+        assert!(!env.home_dir.join("created.json").exists());
+        assert!(!has_temp_leftovers(&env.home_dir));
+    }
+
+    #[test]
+    fn deleted_parent_cas_failure_does_not_recreate_parent_directories() {
+        let env = setup_home();
+        let sub_dir = env.home_dir.join("sub");
+        let target_path = sub_dir.join("cfg.json");
+        fs::create_dir(&sub_dir).unwrap();
+        fs::write(&target_path, "{}\n").unwrap();
+        let token = inspect_regular_token(&env.confined, &RelPath::parse("sub/cfg.json").unwrap());
+        fs::remove_dir_all(&sub_dir).unwrap();
+
+        let ops = vec![TargetOp::ReplaceRegular {
+            rel_path: RelPath::parse("sub/cfg.json").unwrap(),
+            expected: token,
+            backup: None,
+            mode: FileMode::from_u32(0o600).unwrap(),
+            content_bytes: b"{\"v\":2}\n".to_vec(),
+        }];
+
+        assert!(stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).is_err());
+        assert!(!sub_dir.exists());
+    }
+
+    #[test]
+    fn open_exclusive_temp_fd_retries_eexist_and_exhausts_at_cap() {
+        let env = setup_home();
+        let colliding = "colliding-temp";
+        fs::write(env.home_dir.join(colliding), "taken").unwrap();
+        let parent =
+            traverse_existing_target_parent(&env.confined, &RelPath::parse("target.json").unwrap())
+                .unwrap()
+                .unwrap();
+
+        let mut attempt = 0usize;
+        let recovered = open_exclusive_temp_fd_with_namer(parent.dir_fd.as_fd(), "test", || {
+            attempt += 1;
+            if attempt <= 2 {
+                colliding.to_owned()
+            } else {
+                "recovered-temp".to_owned()
+            }
+        })
+        .unwrap();
+        let exhausted = open_exclusive_temp_fd_with_namer(parent.dir_fd.as_fd(), "test", || {
+            colliding.to_owned()
+        });
+
+        assert_eq!(recovered.temp_name, "recovered-temp");
+        assert!(exhausted.is_err());
+    }
+
+    #[test]
+    fn sticky_bit_on_target_triggers_raw_mode_mismatch_and_repairs_via_chmod() {
+        let env = setup_home();
+        let target_path = env.home_dir.join("sticky.json");
+        fs::write(&target_path, "{}\n").unwrap();
+        fs::set_permissions(&target_path, fs::Permissions::from_mode(0o1600)).unwrap();
+
+        let rel = RelPath::parse("sticky.json").unwrap();
+        let InspectedTarget::Regular {
+            raw_mode, token, ..
+        } = inspect_target_in_home(&env.confined, &rel, &[]).unwrap()
+        else {
+            panic!("expected regular target");
+        };
+        let ops = vec![TargetOp::ChmodRegular {
+            rel_path: rel,
+            expected: token,
+            mode: FileMode::from_u32(0o600).unwrap(),
+        }];
+
+        stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).unwrap();
+        assert_eq!(raw_mode, 0o1600);
+        assert_eq!(
+            fs::metadata(&target_path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
+
+    fn setup_home() -> TestHome {
+        let temp = tempdir().unwrap();
+        let home_dir = temp.path().join("home");
+        fs::create_dir(&home_dir).unwrap();
+        let confined = verify_home_dir(&home_dir).unwrap();
+        TestHome {
+            _temp: temp,
+            home_dir,
+            confined,
+        }
+    }
+
+    fn inspect_regular_token(home: &ConfinedHome, rel: &RelPath) -> FileToken {
+        match inspect_target_in_home(home, rel, &[]).unwrap() {
+            InspectedTarget::Regular { token, .. } => token,
+            _ => panic!("expected regular target"),
+        }
+    }
+
+    fn has_temp_leftovers(dir: &Path) -> bool {
+        fs::read_dir(dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(COHABITY_TMP_PREFIX)
+        })
+    }
 }

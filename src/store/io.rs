@@ -131,7 +131,16 @@ pub(super) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
 
 /// Fails closed when running as effective `UID 0` against a non-root directory owner.
 pub(super) fn verify_uid_when_root(owner_uid: u32, label: &str) -> Result<(), StoreError> {
-    if geteuid().is_root() && owner_uid != 0 {
+    check_root_ownership_policy(geteuid().is_root(), owner_uid, label)
+}
+
+/// Evaluates the `UID 0` ownership policy explicitly for direct unit verification.
+pub(super) fn check_root_ownership_policy(
+    is_effective_root: bool,
+    owner_uid: u32,
+    label: &str,
+) -> Result<(), StoreError> {
+    if is_effective_root && owner_uid != 0 {
         return Err(StoreError::Fatal(format!(
             "refusing to operate as root on non-root-owned {label} (owner UID {owner_uid}); drop privileges first (for example `sudo -u \"$USER\" -H ...`)"
         )));
@@ -252,5 +261,45 @@ pub(super) fn statat_optional(
         Ok(stat) => Ok(Some(stat)),
         Err(rustix::io::Errno::NOENT) => Ok(None),
         Err(error) => Err(StoreError::Fatal(format!("cannot stat `{label}`: {error}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn read_external_text_accepts_store_symlink_and_rejects_oversized_file() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("store-file.json");
+        let link = dir.path().join("external-link.json");
+        let big = dir.path().join("too-big.json");
+        fs::write(&target, "{\"ok\":true}\n").unwrap();
+        symlink(&target, &link).unwrap();
+        fs::write(&big, vec![b'a'; MAX_FILE_BYTES + 1]).unwrap();
+
+        assert_eq!(read_external_text(&link).unwrap(), "{\"ok\":true}\n");
+        assert!(read_external_text(&big).is_err());
+    }
+
+    #[test]
+    fn read_external_text_rejects_fifo_without_blocking() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("pipe.json");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+        assert!(read_external_text(&fifo).is_err());
+    }
+
+    #[test]
+    fn root_ownership_policy_refuses_non_root_uid_only_when_effective_root() {
+        assert!(check_root_ownership_policy(true, 1000, "home").is_err());
+        assert!(check_root_ownership_policy(true, 0, "home").is_ok());
+        assert!(check_root_ownership_policy(false, 1000, "home").is_ok());
     }
 }

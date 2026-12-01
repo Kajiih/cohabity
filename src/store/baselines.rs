@@ -388,3 +388,213 @@ fn handle_tmp_baseline_entry(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::domain::BaselineWrite;
+    use crate::store::confinement::{classify_state_dir, verify_home_dir};
+
+    struct TestWorkspace {
+        root: tempfile::TempDir,
+        home_dir: PathBuf,
+        state_dir: PathBuf,
+        location: StateDirLocation,
+        confined: ConfinedHome,
+    }
+
+    #[test]
+    fn read_only_store_skips_temps_and_rejects_symlinked_baseline() {
+        let workspace = setup_workspace();
+        let baselines_dir = workspace.state_dir.join("baselines");
+        fs::create_dir_all(&baselines_dir).unwrap();
+        fs::write(baselines_dir.join(".cohabity-tmp-1"), "{}").unwrap();
+        fs::write(baselines_dir.join("app.json"), "{\"ok\":1}").unwrap();
+
+        let loaded = ReadOnlyStore::try_open(&workspace.confined, &workspace.location).unwrap();
+        symlink(
+            baselines_dir.join("app.json"),
+            baselines_dir.join("bad.json"),
+        )
+        .unwrap();
+
+        assert_eq!(loaded.raw_baselines().len(), 1);
+        assert!(ReadOnlyStore::try_open(&workspace.confined, &workspace.location).is_err());
+    }
+
+    #[test]
+    fn read_only_store_skips_absent_state_dir_without_creating_directories() {
+        let workspace = setup_workspace();
+        let state_dir = workspace.home_dir.join(".local/state/cohabity");
+        let location = classify_state_dir(&workspace.confined, &state_dir).unwrap();
+
+        let store = ReadOnlyStore::try_open(&workspace.confined, &location).unwrap();
+        assert!(store.raw_baselines().is_empty());
+        assert!(!workspace.home_dir.join(".local").exists());
+    }
+
+    #[test]
+    fn stores_reject_symlinked_under_home_and_external_state_dirs() {
+        let workspace = setup_workspace();
+        let real_state = workspace.root.path().join("real_state");
+        let under_home_link = workspace.home_dir.join("linked_state");
+        let external_link = workspace.root.path().join("external_linked_state");
+        fs::create_dir(&real_state).unwrap();
+        symlink(&real_state, &under_home_link).unwrap();
+        symlink(&real_state, &external_link).unwrap();
+        let under_home_loc = classify_state_dir(&workspace.confined, &under_home_link).unwrap();
+        let external_loc = classify_state_dir(&workspace.confined, &external_link).unwrap();
+
+        assert!(ReadOnlyStore::try_open(&workspace.confined, &under_home_loc).is_err());
+        assert!(ReadOnlyStore::try_open(&workspace.confined, &external_loc).is_err());
+        assert!(
+            LockedTxnStore::acquire_locked(&workspace.confined, &under_home_loc, &mut || false)
+                .is_err()
+        );
+        assert!(
+            LockedTxnStore::acquire_locked(&workspace.confined, &external_loc, &mut || false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn locked_txn_store_enforces_modes_prunes_temps_and_guards_upserts_from_removals() {
+        let workspace = setup_workspace();
+        let baselines_dir = workspace.state_dir.join("baselines");
+        fs::create_dir_all(&baselines_dir).unwrap();
+        fs::write(baselines_dir.join(".cohabity-tmp-stale"), "{}").unwrap();
+
+        let txn =
+            LockedTxnStore::acquire_locked(&workspace.confined, &workspace.location, &mut || false)
+                .unwrap();
+        let app_key = StateKey::parse("app").unwrap();
+        let batch = CommitBatch {
+            target_ops: Vec::new(),
+            baseline_upserts: vec![BaselineWrite {
+                state_key: app_key.clone(),
+                encoded_bytes: b"{\"v\":1}\n".to_vec(),
+            }],
+            baseline_removals: vec![app_key],
+        };
+        txn.commit(&workspace.confined, &batch, &mut || false)
+            .unwrap();
+
+        assert!(!baselines_dir.join(".cohabity-tmp-stale").exists());
+        assert_eq!(
+            fs::metadata(&baselines_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(baselines_dir.join("app.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read_to_string(baselines_dir.join("app.json")).unwrap(),
+            "{\"v\":1}\n"
+        );
+    }
+
+    #[test]
+    fn contended_nonblocking_lock_cancels_cleanly_on_interrupt() {
+        let workspace = setup_workspace();
+        fs::create_dir_all(&workspace.state_dir).unwrap();
+        let lock_path = workspace.state_dir.join("lock");
+
+        let ready = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let holder_ready = Arc::clone(&ready);
+        let holder_release = Arc::clone(&release);
+        let holder = std::thread::spawn(move || {
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+            holder_ready.wait();
+            holder_release.wait();
+        });
+
+        ready.wait();
+        let polls = AtomicUsize::new(0);
+        let result =
+            LockedTxnStore::acquire_locked(&workspace.confined, &workspace.location, &mut || {
+                polls.fetch_add(1, Ordering::Relaxed) >= 2
+            });
+        release.wait();
+        holder.join().unwrap();
+
+        assert!(matches!(result, Err(StoreError::Interrupted)));
+        assert!(polls.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn concurrent_cold_start_acquire_locked_handles_state_dir_creation_race() {
+        let workspace = setup_workspace();
+        let nested_state = workspace.state_dir.join("a/b/state");
+        let errors = run_parallel_acquire_locked(&workspace.home_dir, &nested_state, 4);
+
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(
+            fs::metadata(&nested_state).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    fn run_parallel_acquire_locked(
+        home_dir: &Path,
+        state_dir: &Path,
+        workers: usize,
+    ) -> Vec<String> {
+        let barrier = Arc::new(Barrier::new(workers));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let start = Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    let confined = verify_home_dir(home_dir).unwrap();
+                    let location = classify_state_dir(&confined, state_dir).unwrap();
+                    start.wait();
+                    LockedTxnStore::acquire_locked(&confined, &location, &mut || false)
+                        .err()
+                        .map(|error| error.to_string())
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().unwrap())
+                .collect()
+        })
+    }
+
+    fn setup_workspace() -> TestWorkspace {
+        let root = tempdir().unwrap();
+        let home_dir = root.path().join("home");
+        let state_dir = root.path().join("state");
+        fs::create_dir(&home_dir).unwrap();
+        let confined = verify_home_dir(&home_dir).unwrap();
+        let location = classify_state_dir(&confined, &state_dir).unwrap();
+        TestWorkspace {
+            root,
+            home_dir,
+            state_dir,
+            location,
+            confined,
+        }
+    }
+}

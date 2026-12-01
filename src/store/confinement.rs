@@ -751,11 +751,17 @@ fn normalize_lexical_relative_state_dir(state_dir: &Path) -> Result<RelPath, Sto
 mod tests {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use tempfile::tempdir;
 
     use super::*;
+
+    struct TestHome {
+        root: tempfile::TempDir,
+        home_dir: PathBuf,
+        confined: ConfinedHome,
+    }
 
     #[test]
     fn macos_root_alias_normalization_maps_verified_var_and_tmp_only() {
@@ -803,28 +809,205 @@ mod tests {
     }
 
     #[test]
-    fn external_state_dir_fails_closed_on_non_utf8_segments() {
-        let dir = tempdir().unwrap();
-        let home_dir = dir.path().join("home");
-        fs::create_dir(&home_dir).unwrap();
-        let confined = verify_home_dir(&home_dir).unwrap();
+    fn external_and_relative_state_dirs_fail_closed_on_non_utf8_segments() {
+        let env = setup_home();
         let bad_segment = OsStr::from_bytes(b"bad-\xff-segment");
-        let non_utf8_path = dir.path().join(bad_segment);
+        let non_utf8_external = env.root.path().join(bad_segment);
+        let non_utf8_relative = Path::new(bad_segment);
 
-        assert!(walk_external_state_dir(&non_utf8_path, None, false, confined.dev_ino()).is_err());
+        assert!(
+            walk_external_state_dir(&non_utf8_external, None, false, env.confined.dev_ino())
+                .is_err()
+        );
+        assert!(normalize_lexical_relative_state_dir(non_utf8_relative).is_err());
     }
 
     #[test]
     fn classify_state_dir_rejects_trailing_slash_home_symlink_and_state_equals_home() {
-        let dir = tempdir().unwrap();
-        let real_home = dir.path().join("real_home");
-        fs::create_dir(&real_home).unwrap();
-        let home_link = dir.path().join("home_link");
-        symlink(&real_home, &home_link).unwrap();
+        let env = setup_home();
+        let home_link = env.root.path().join("home_link");
+        symlink(&env.home_dir, &home_link).unwrap();
         let with_trailing_slash = PathBuf::from(format!("{}/", home_link.display()));
 
         let confined = verify_home_dir(&with_trailing_slash).unwrap();
         assert_eq!(confined.raw_home(), home_link);
         assert!(classify_state_dir(&confined, &confined.canonical_home().join(".")).is_err());
+    }
+
+    #[test]
+    fn inspect_target_accepts_relative_intra_home_symlinks_up_to_16_hops_only() {
+        let env = setup_home();
+        let deep_ok_parent = env.home_dir.join("ok");
+        let too_deep_parent = env.home_dir.join("deep");
+        fs::create_dir(&deep_ok_parent).unwrap();
+        fs::create_dir(&too_deep_parent).unwrap();
+
+        let rel_16_sub = create_symlink_hops(&deep_ok_parent, 16);
+        let rel_17_sub = create_symlink_hops(&too_deep_parent, 17);
+        let rel_16 = RelPath::parse(&format!("ok/{}", rel_16_sub.as_str())).unwrap();
+        let rel_17 = RelPath::parse(&format!("deep/{}", rel_17_sub.as_str())).unwrap();
+
+        assert!(matches!(
+            inspect_target_in_home(&env.confined, &rel_16, &[]),
+            Ok(InspectedTarget::Regular { .. })
+        ));
+        assert!(inspect_target_in_home(&env.confined, &rel_17, &[]).is_err());
+    }
+
+    #[test]
+    fn inspect_target_rejects_escaping_parent_and_disallowed_or_dotdot_leaf_symlinks() {
+        let env = setup_home();
+        let outside_dir = env.root.path().join("outside");
+        fs::create_dir(env.home_dir.join("ok")).unwrap();
+        fs::create_dir(&outside_dir).unwrap();
+        fs::write(outside_dir.join("secret.json"), "{}").unwrap();
+        symlink(&outside_dir, env.home_dir.join("abs_escape")).unwrap();
+        symlink("../outside", env.home_dir.join("dotdot_escape")).unwrap();
+        symlink(
+            "/nix/store/abc/../secret",
+            env.home_dir.join("dotdot_leaf.json"),
+        )
+        .unwrap();
+        symlink(
+            "/other/store/file.json",
+            env.home_dir.join("other_leaf.json"),
+        )
+        .unwrap();
+
+        let nix_prefix = [RetireSymlinkPrefix::parse("/nix/store/").unwrap()];
+
+        assert!(
+            inspect_target_in_home(
+                &env.confined,
+                &RelPath::parse("abs_escape/secret.json").unwrap(),
+                &nix_prefix,
+            )
+            .is_err()
+        );
+        assert!(
+            inspect_target_in_home(
+                &env.confined,
+                &RelPath::parse("dotdot_escape/secret.json").unwrap(),
+                &nix_prefix,
+            )
+            .is_err()
+        );
+        assert!(
+            inspect_target_in_home(
+                &env.confined,
+                &RelPath::parse("dotdot_leaf.json").unwrap(),
+                &nix_prefix,
+            )
+            .is_err()
+        );
+        assert!(
+            inspect_target_in_home(
+                &env.confined,
+                &RelPath::parse("other_leaf.json").unwrap(),
+                &nix_prefix,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ensure_target_parent_applies_mode_to_missing_dirs_only_and_retires_nix_leaf() {
+        let env = setup_home();
+        let pre_existing = env.home_dir.join("existing");
+        fs::create_dir_all(&pre_existing).unwrap();
+        fs::set_permissions(&pre_existing, fs::Permissions::from_mode(0o751)).unwrap();
+        symlink("/nix/store/abc/cfg.json", env.home_dir.join("store.json")).unwrap();
+
+        let nix_prefix = [RetireSymlinkPrefix::parse("/nix/store/").unwrap()];
+        let inspected = inspect_target_in_home(
+            &env.confined,
+            &RelPath::parse("store.json").unwrap(),
+            &nix_prefix,
+        )
+        .unwrap();
+        ensure_target_parent(
+            &env.confined,
+            &RelPath::parse("existing/private/a.json").unwrap(),
+            0o700,
+        )
+        .unwrap();
+        ensure_target_parent(
+            &env.confined,
+            &RelPath::parse("shared/b.json").unwrap(),
+            0o755,
+        )
+        .unwrap();
+
+        assert!(matches!(inspected, InspectedTarget::RetireSymlink { .. }));
+        assert_eq!(
+            fs::metadata(&pre_existing).unwrap().permissions().mode() & 0o777,
+            0o751
+        );
+        assert_eq!(
+            fs::metadata(pre_existing.join("private"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(env.home_dir.join("shared"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn classify_state_dir_and_openers_reject_symlinked_or_home_equal_state_dir() {
+        let env = setup_home();
+        let real_state = env.root.path().join("real_state");
+        let external_symlink_state = env.root.path().join("external_state_link");
+        let home_symlink_state = env.home_dir.join("home_state_link");
+        fs::create_dir(&real_state).unwrap();
+        symlink(&real_state, &external_symlink_state).unwrap();
+        symlink(&real_state, &home_symlink_state).unwrap();
+
+        let home_location = classify_state_dir(&env.confined, &home_symlink_state).unwrap();
+        let external_location = classify_state_dir(&env.confined, &external_symlink_state).unwrap();
+
+        assert!(classify_state_dir(&env.confined, &env.home_dir).is_err());
+        assert!(open_existing_state_dir_read_only(&env.confined, &home_location).is_err());
+        assert!(ensure_confined_state_dir(&env.confined, &home_location).is_err());
+        assert!(ensure_confined_state_dir(&env.confined, &external_location).is_err());
+    }
+
+    fn setup_home() -> TestHome {
+        let root = tempdir().unwrap();
+        let home_dir = root.path().join("home");
+        fs::create_dir(&home_dir).unwrap();
+        let confined = verify_home_dir(&home_dir).unwrap();
+        TestHome {
+            root,
+            home_dir,
+            confined,
+        }
+    }
+
+    fn create_symlink_hops(base_dir: &Path, count: usize) -> RelPath {
+        let mut cursor = base_dir.to_path_buf();
+        let mut index = 0usize;
+        while index < count {
+            let link_name = format!("hop_{index}");
+            let next_name = format!("dir_{index}");
+            fs::create_dir(cursor.join(&next_name)).unwrap();
+            symlink(&next_name, cursor.join(&link_name)).unwrap();
+            cursor = cursor.join(next_name);
+            index += 1;
+        }
+        let target_rel = (0..count)
+            .map(|hop_index| format!("hop_{hop_index}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        fs::write(cursor.join("cfg.json"), "{}\n").unwrap();
+        RelPath::parse(&format!("{target_rel}/cfg.json")).unwrap()
     }
 }
