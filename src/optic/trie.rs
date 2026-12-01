@@ -1,33 +1,24 @@
-//! Compiled `OpticNode` trie construction and `I2` desired-tree container validation.
+//! Compiled `OpticNode` trie construction, `I2` validation, and domain subsumption checking.
 
 use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use crate::domain::{AliasMode, TargetDomain, Val};
+use crate::domain::{AliasMode, PointerBuilder, RuntimeSegment, TargetDomain, Val};
+
+/// Errors produced during desired container validation (`I2`) and desired alias validation.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum OpticError {
+    /// Declarative desired configuration violates `I2` container or key requirements.
+    #[error("{0}")]
+    InvalidDesired(String),
+}
 
 /// Compiled bidirectional ownership optic built from a validated [`TargetDomain`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnershipOptic {
-    root: OpticNode,
-}
-
-impl OwnershipOptic {
-    /// Compiles a validated `(guardedPaths, runtimePaths, aliasMode)` domain into an internal trie.
-    #[must_use]
-    pub fn from_domain(domain: &TargetDomain) -> Self {
-        compile_domain(domain)
-    }
-
-    /// Validates **Invariant I2** against a parsed `Desired` tree.
-    pub fn validate_desired(&self, desired: &Val) -> Result<(), String> {
-        validate_desired_root(&self.root, desired).map_err(|error| error.to_string())
-    }
-
-    #[must_use]
-    pub(super) const fn root_node(&self) -> &OpticNode {
-        &self.root
-    }
+    pub(super) root: OpticNode,
+    pub(super) alias_mode: AliasMode,
 }
 
 /// Internal ownership trie node encapsulated strictly inside `src/optic/`.
@@ -37,23 +28,16 @@ pub(super) enum OpticNode {
     GuardedOpaque,
     /// Stripped runtime hole excluded from projections and preserved from `Live` parents.
     RuntimeHole,
-    /// Mapping node coordinating guarded defaults, nested guarded subtrees, and runtime holes.
+    /// Mapping node coordinating guarded defaults and literal child keys.
     Record {
         guarded_default: bool,
         children: BTreeMap<String, Self>,
     },
+    /// Array node applying a uniform element optic across every positional item via `*`.
+    ArrayTemplate(Box<Self>),
 }
 
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
-enum OpticError {
-    /// Declarative desired configuration violates `I2` container invariants.
-    #[error("{0}")]
-    InvalidDesired(String),
-}
-
-fn compile_domain(domain: &TargetDomain) -> OwnershipOptic {
-    let _ = domain.alias_mode();
-    let AliasMode::None = domain.alias_mode();
+pub(super) fn compile_domain(domain: &TargetDomain) -> OwnershipOptic {
     let mut root = OpticNode::Record {
         guarded_default: false,
         children: BTreeMap::new(),
@@ -66,7 +50,35 @@ fn compile_domain(domain: &TargetDomain) -> OwnershipOptic {
         insert_runtime_path(&mut root, runtime.segments());
     }
 
-    OwnershipOptic { root }
+    OwnershipOptic {
+        root,
+        alias_mode: domain.alias_mode(),
+    }
+}
+
+pub(super) fn validate_desired(root: &OpticNode, desired: &Val) -> Result<(), OpticError> {
+    match root {
+        OpticNode::GuardedOpaque => {
+            if matches!(desired, Val::Map(_) | Val::Array(_)) {
+                Ok(())
+            } else {
+                Err(OpticError::InvalidDesired(
+                    "desired root document for `\"\"` guardedPath must be a mapping or array"
+                        .to_owned(),
+                ))
+            }
+        }
+        OpticNode::Record { .. } | OpticNode::ArrayTemplate(_) => {
+            validate_desired_node(root, desired, &PointerBuilder::root())
+        }
+        OpticNode::RuntimeHole => Err(OpticError::InvalidDesired(
+            "root cannot be a runtimeHole".to_owned(),
+        )),
+    }
+}
+
+pub(super) fn subsumes(broad: &OwnershipOptic, narrow: &OwnershipOptic) -> bool {
+    broad.alias_mode == narrow.alias_mode && node_subsumes(&broad.root, &narrow.root)
 }
 
 fn insert_guarded_path(root: &mut OpticNode, segments: &[String]) {
@@ -94,132 +106,193 @@ fn insert_guarded_path(root: &mut OpticNode, segments: &[String]) {
     }
 }
 
-fn insert_runtime_path(root: &mut OpticNode, segments: &[String]) {
-    let Some((leaf_segment, parent_segments)) = segments.split_last() else {
+fn insert_runtime_path(root: &mut OpticNode, segments: &[RuntimeSegment]) {
+    if segments.is_empty() {
+        return;
+    }
+    insert_runtime_segments(root, segments);
+}
+
+fn insert_runtime_segments(node: &mut OpticNode, segments: &[RuntimeSegment]) {
+    if matches!(node, OpticNode::RuntimeHole) {
+        return;
+    }
+    let Some((head, tail)) = segments.split_first() else {
         return;
     };
 
-    let mut current = root;
-    for segment in parent_segments {
-        let Some(next) = step_runtime_parent(current, segment) else {
-            return;
-        };
-        current = next;
-    }
-
-    match current {
-        OpticNode::GuardedOpaque => {
-            let mut children = BTreeMap::new();
-            children.insert(leaf_segment.clone(), OpticNode::RuntimeHole);
-            *current = OpticNode::Record {
-                guarded_default: true,
-                children,
-            };
-        }
-        OpticNode::Record { children, .. } => {
-            children.insert(leaf_segment.clone(), OpticNode::RuntimeHole);
-        }
-        OpticNode::RuntimeHole => {}
-    }
-}
-
-fn step_runtime_parent<'node>(
-    node: &'node mut OpticNode,
-    segment: &str,
-) -> Option<&'node mut OpticNode> {
-    match node {
-        OpticNode::GuardedOpaque => {
-            let mut children = BTreeMap::new();
-            children.insert(segment.to_owned(), OpticNode::GuardedOpaque);
-            *node = OpticNode::Record {
-                guarded_default: true,
-                children,
-            };
-            let OpticNode::Record { children, .. } = node else {
-                return None;
-            };
-            children.get_mut(segment)
-        }
-        OpticNode::Record {
-            guarded_default,
-            children,
-        } => {
-            let default_state = *guarded_default;
-            Some(
-                children
-                    .entry(segment.to_owned())
-                    .or_insert_with(|| OpticNode::Record {
-                        guarded_default: default_state,
-                        children: BTreeMap::new(),
-                    }),
-            )
-        }
-        OpticNode::RuntimeHole => None,
-    }
-}
-
-fn validate_desired_root(root: &OpticNode, desired: &Val) -> Result<(), OpticError> {
-    match root {
-        OpticNode::GuardedOpaque => {
-            if matches!(desired, Val::Map(_) | Val::Array(_)) {
-                Ok(())
-            } else {
-                Err(OpticError::InvalidDesired(
-                    "desired root document for `\"\"` guardedPath must be a mapping or array"
-                        .to_owned(),
-                ))
+    match head {
+        RuntimeSegment::Wildcard => {
+            if tail.is_empty() {
+                return;
+            }
+            if matches!(node, OpticNode::GuardedOpaque) {
+                *node = OpticNode::ArrayTemplate(Box::new(OpticNode::GuardedOpaque));
+            }
+            if let OpticNode::ArrayTemplate(element) = node {
+                insert_runtime_segments(element, tail);
             }
         }
-        OpticNode::Record { .. } => validate_desired_node(root, desired, ""),
-        OpticNode::RuntimeHole => Err(OpticError::InvalidDesired(
-            "root cannot be a runtimeHole".to_owned(),
-        )),
+        RuntimeSegment::Key(key) => {
+            if matches!(node, OpticNode::GuardedOpaque) {
+                *node = OpticNode::Record {
+                    guarded_default: true,
+                    children: BTreeMap::new(),
+                };
+            }
+            if let OpticNode::Record { children, .. } = node {
+                if tail.is_empty() {
+                    children.insert(key.clone(), OpticNode::RuntimeHole);
+                    return;
+                }
+                let child = children
+                    .entry(key.clone())
+                    .or_insert(OpticNode::GuardedOpaque);
+                insert_runtime_segments(child, tail);
+            }
+        }
     }
 }
 
 fn validate_desired_node(
     optic: &OpticNode,
     desired: &Val,
-    pointer: &str,
+    pointer: &PointerBuilder,
 ) -> Result<(), OpticError> {
     match optic {
         OpticNode::GuardedOpaque | OpticNode::RuntimeHole => Ok(()),
-        OpticNode::Record { children, .. } => {
-            let Val::Map(entries) = desired else {
-                let display_pointer = if pointer.is_empty() {
-                    "<root>"
-                } else {
-                    pointer
-                };
-                return Err(OpticError::InvalidDesired(format!(
-                    "expected mapping container at `{display_pointer}`"
-                )));
+        OpticNode::ArrayTemplate(element) => {
+            let Val::Array(items) = desired else {
+                return Err(expected_container_error("array", pointer));
             };
-            for (key, child_optic) in children {
-                let child_pointer = format!("{pointer}/{key}");
-                match child_optic {
-                    OpticNode::RuntimeHole => {}
-                    OpticNode::GuardedOpaque => {
-                        if !entries.contains_key(key) {
-                            return Err(OpticError::InvalidDesired(format!(
-                                "guardedPath `{child_pointer}` is missing in desired document"
-                            )));
-                        }
-                    }
-                    OpticNode::Record {
-                        guarded_default, ..
-                    } => {
-                        if let Some(child_val) = entries.get(key) {
-                            validate_desired_node(child_optic, child_val, &child_pointer)?;
-                        } else if !*guarded_default {
-                            return Err(OpticError::InvalidDesired(format!(
-                                "guardedPath `{child_pointer}` is missing in desired document"
-                            )));
-                        }
-                    }
-                }
+            for (index, item) in items.iter().enumerate() {
+                let item_pointer = pointer.child(&index.to_string());
+                validate_desired_node(element, item, &item_pointer)?;
             }
             Ok(())
         }
+        OpticNode::Record { children, .. } => {
+            let Val::Map(entries) = desired else {
+                return Err(expected_container_error("mapping", pointer));
+            };
+            validate_desired_map(entries, children, pointer)
+        }
+    }
+}
+
+fn validate_desired_map(
+    entries: &BTreeMap<String, Val>,
+    children: &BTreeMap<String, OpticNode>,
+    pointer: &PointerBuilder,
+) -> Result<(), OpticError> {
+    for (child_key, child_optic) in children {
+        let child_pointer = pointer.child(child_key);
+        match child_optic {
+            OpticNode::RuntimeHole => {}
+            OpticNode::GuardedOpaque => {
+                if !entries.contains_key(child_key) {
+                    return Err(missing_desired_path_error(&child_pointer));
+                }
+            }
+            OpticNode::Record { .. } | OpticNode::ArrayTemplate(_) => {
+                let Some(child_val) = entries.get(child_key) else {
+                    return Err(missing_desired_path_error(&child_pointer));
+                };
+                validate_desired_node(child_optic, child_val, &child_pointer)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn missing_desired_path_error(pointer: &PointerBuilder) -> OpticError {
+    let encoded = pointer.clone().into_string();
+    OpticError::InvalidDesired(format!(
+        "required ownership container or guardedPath `{encoded}` is missing in desired document"
+    ))
+}
+
+fn expected_container_error(kind: &str, pointer: &PointerBuilder) -> OpticError {
+    let encoded = pointer.clone().into_string();
+    let display = if encoded.is_empty() {
+        "<root>"
+    } else {
+        encoded.as_str()
+    };
+    OpticError::InvalidDesired(format!("expected {kind} container at `{display}`"))
+}
+
+fn node_subsumes(broad: &OpticNode, narrow: &OpticNode) -> bool {
+    match (broad, narrow) {
+        (_, OpticNode::RuntimeHole) | (OpticNode::GuardedOpaque, _) => true,
+        (OpticNode::ArrayTemplate(broad_elem), OpticNode::ArrayTemplate(narrow_elem)) => {
+            node_subsumes(broad_elem, narrow_elem)
+        }
+        (OpticNode::RuntimeHole | OpticNode::ArrayTemplate(_), _)
+        | (_, OpticNode::ArrayTemplate(_)) => false,
+        (
+            OpticNode::Record {
+                guarded_default,
+                children,
+            },
+            OpticNode::GuardedOpaque,
+        ) => {
+            *guarded_default
+                && children
+                    .values()
+                    .all(|child| node_subsumes(child, &OpticNode::GuardedOpaque))
+        }
+        (
+            OpticNode::Record {
+                guarded_default: broad_default,
+                children: broad_children,
+            },
+            OpticNode::Record {
+                guarded_default: narrow_default,
+                children: narrow_children,
+            },
+        ) => record_subsumes(
+            *broad_default,
+            broad_children,
+            *narrow_default,
+            narrow_children,
+        ),
+    }
+}
+
+fn record_subsumes(
+    broad_default: bool,
+    broad_children: &BTreeMap<String, OpticNode>,
+    narrow_default: bool,
+    narrow_children: &BTreeMap<String, OpticNode>,
+) -> bool {
+    let broad_fallback = effective_fallback(broad_default);
+    let narrow_fallback = effective_fallback(narrow_default);
+
+    for (key, narrow_child) in narrow_children {
+        let broad_effective = broad_children.get(key).unwrap_or(broad_fallback);
+        if !node_subsumes(broad_effective, narrow_child) {
+            return false;
+        }
+    }
+
+    if !node_subsumes(broad_fallback, narrow_fallback) {
+        return false;
+    }
+
+    for (key, broad_child) in broad_children {
+        if !narrow_children.contains_key(key) && !node_subsumes(broad_child, narrow_fallback) {
+            return false;
+        }
+    }
+
+    true
+}
+
+const fn effective_fallback(guarded_default: bool) -> &'static OpticNode {
+    if guarded_default {
+        &OpticNode::GuardedOpaque
+    } else {
+        &OpticNode::RuntimeHole
     }
 }

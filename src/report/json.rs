@@ -113,6 +113,9 @@ impl<'eval> JsonFileItem<'eval> {
                 Some(message.as_str()),
                 Vec::new(),
             ),
+            FileOutcome::Drift(DriftDetail::AmbiguousAlias(_)) => {
+                (STATUS_DRIFT, Some("ambiguous_alias"), None, Vec::new())
+            }
         };
         Self {
             rel_path: eval.rel_path.as_str(),

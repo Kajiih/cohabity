@@ -50,30 +50,48 @@ pub(super) fn validate_reset_selectors(
     Ok(())
 }
 
-/// Parsed live document alongside its guarded optic projection, or a parse drift failure.
+/// Parsed live document alongside its guarded optic projection, or a parse/alias drift failure.
 pub(super) enum LiveProjection {
-    Ready { tree: Val, projection: Val },
-    Drift(DriftDetail),
+    Ready {
+        tree: Val,
+        projection: Val,
+    },
+    Drift {
+        detail: DriftDetail,
+        tree: Option<Val>,
+    },
 }
 
-/// Parses raw target UTF-8 bytes and projects the guarded subset with `optic`.
+/// Parses raw target UTF-8 bytes and projects the guarded subset using `references`.
 pub(super) fn parse_and_project_live(
     format: ConfigFormat,
     bytes: &[u8],
     optic: &OwnershipOptic,
+    references: &[&Val],
 ) -> LiveProjection {
     let Ok(live_text) = std::str::from_utf8(bytes) else {
-        return LiveProjection::Drift(DriftDetail::ParseError(
-            "live file is not valid UTF-8".to_owned(),
-        ));
+        return LiveProjection::Drift {
+            detail: DriftDetail::ParseError("live file is not valid UTF-8".to_owned()),
+            tree: None,
+        };
     };
     let live_tree = match codec::parse(format, live_text) {
         Ok(tree) => tree,
-        Err(error) => return LiveProjection::Drift(DriftDetail::ParseError(error.to_string())),
+        Err(error) => {
+            return LiveProjection::Drift {
+                detail: DriftDetail::ParseError(error.to_string()),
+                tree: None,
+            };
+        }
     };
-    let projection = optic.get(&live_tree);
-    LiveProjection::Ready {
-        tree: live_tree,
-        projection,
+    match optic.get_with_references(&live_tree, references) {
+        Ok(projection) => LiveProjection::Ready {
+            tree: live_tree,
+            projection,
+        },
+        Err(alias_conflict) => LiveProjection::Drift {
+            detail: DriftDetail::AmbiguousAlias(alias_conflict),
+            tree: Some(live_tree),
+        },
     }
 }

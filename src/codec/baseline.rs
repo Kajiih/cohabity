@@ -332,4 +332,26 @@ mod tests {
 
         assert!(decode_baseline(&wrong_key, &text).is_err());
     }
+
+    #[test]
+    fn round_trips_protojson_alias_mode_and_wildcard_runtime_paths() {
+        let record = BaselineRecord {
+            rel_path: RelPath::parse("karabiner.json").unwrap(),
+            state_key: StateKey::parse("karabiner").unwrap(),
+            format: ConfigFormat::Json,
+            domain: TargetDomain::new(
+                vec![GuardedPath::parse("").unwrap()],
+                vec![RuntimePath::parse("/profiles/*/selected").unwrap()],
+                AliasMode::Protojson,
+            )
+            .unwrap(),
+            base_projection: Val::Map(BTreeMap::new()),
+        };
+
+        let bytes = encode_baseline(&record).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let decoded = decode_baseline(&record.state_key, &text).unwrap();
+
+        assert_eq!(decoded, record);
+    }
 }

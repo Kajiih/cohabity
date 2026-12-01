@@ -346,4 +346,16 @@ mod tests {
         assert!(parse_manifest(r#"{"version": 1, "extra": 1, "files": []}"#).is_err());
         assert!(parse_manifest(r#"{"version": 1, "stateDir": null, "files": []}"#).is_err());
     }
+
+    #[test]
+    fn parses_protojson_alias_mode_and_wildcard_runtime_paths() {
+        let raw = r#"{"version": 1, "files": [{"relPath": "karabiner.json", "stateKey": "karabiner", "aliasMode": "protojson", "guardedPaths": [""], "runtimePaths": ["/profiles/*/selected"], "desiredSourcePath": "/d.json"}]}"#;
+        let parsed = parse_manifest(raw).unwrap();
+
+        assert_eq!(parsed.files()[0].domain.alias_mode(), AliasMode::Protojson);
+        assert_eq!(
+            parsed.files()[0].domain.runtime_paths()[0].as_wire_string(),
+            "/profiles/*/selected"
+        );
+    }
 }

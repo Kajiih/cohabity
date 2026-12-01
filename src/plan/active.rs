@@ -187,11 +187,30 @@ impl ActiveEvaluator<'_> {
         live: RegularLive<'_>,
     ) -> Result<FileOutcome, PlanError> {
         let file = prepared.file;
+        let compatible_base = compatible_base_projection(
+            existing_baseline,
+            file,
+            &prepared.optic,
+            &prepared.desired_projection,
+        );
+        let mut references = vec![&prepared.desired_projection];
+        if let Some(base_projection) = &compatible_base {
+            references.push(base_projection);
+        }
+
         let (live_tree, live_projection) =
-            match parse_and_project_live(file.format, live.bytes, &prepared.optic) {
+            match parse_and_project_live(file.format, live.bytes, &prepared.optic, &references) {
                 LiveProjection::Ready { tree, projection } => (tree, projection),
-                LiveProjection::Drift(detail) => {
-                    return self.handle_drift(prepared, detail, live, existing_baseline);
+                LiveProjection::Drift { detail, tree } => {
+                    return self.handle_drift(
+                        prepared,
+                        detail,
+                        RegularLive {
+                            tree: tree.as_ref(),
+                            ..live
+                        },
+                        existing_baseline,
+                    );
                 }
             };
 
@@ -216,12 +235,21 @@ impl ActiveEvaluator<'_> {
             return Ok(FileOutcome::Clean);
         }
 
-        if let Some(base_record) = existing_baseline
-            && base_record.format == file.format
-            && base_record.domain == file.domain
-            && live_projection == base_record.base_projection
-        {
-            let grafted = prepared.optic.put(&prepared.desired_tree, Some(&live_tree));
+        if compatible_base.as_ref() == Some(&live_projection) {
+            let grafted = match prepared.optic.put(&prepared.desired_tree, Some(&live_tree)) {
+                Ok(tree) => tree,
+                Err(alias_conflict) => {
+                    return self.handle_drift(
+                        prepared,
+                        DriftDetail::AmbiguousAlias(alias_conflict),
+                        RegularLive {
+                            tree: Some(&live_tree),
+                            ..live
+                        },
+                        existing_baseline,
+                    );
+                }
+            };
             let rendered_bytes = render_bytes(file.format, &grafted)?;
             self.batch.target_ops.push(TargetOp::ReplaceRegular {
                 rel_path: file.rel_path.clone(),
@@ -262,7 +290,9 @@ impl ActiveEvaluator<'_> {
         }
 
         let file = prepared.file;
-        let grafted = prepared.optic.put(&prepared.desired_tree, live.tree);
+        let grafted = prepared
+            .optic
+            .put_for_reset(&prepared.desired_tree, live.tree);
         let rendered_bytes = render_bytes(file.format, &grafted)?;
         let backup = BackupWrite {
             suffix: self.manifest.backup_suffix().clone(),
@@ -343,7 +373,9 @@ fn validate_all_desired<'manifest>(
         optic.validate_desired(&desired_tree).map_err(|error| {
             PlanError::InvalidDesired(format!("desired config `{label}` violates I2: {error}"))
         })?;
-        let desired_projection = optic.get(&desired_tree);
+        let desired_projection = optic.get(&desired_tree).map_err(|error| {
+            PlanError::InvalidDesired(format!("invalid desired config for `{label}`: {error}"))
+        })?;
         prepared.push(PreparedDesired {
             file,
             optic,
@@ -363,6 +395,28 @@ fn find_matching_baseline<'a>(
         .baselines
         .get(&file.state_key)
         .or_else(|| by_rel_path.get(&file.rel_path).copied())
+}
+
+fn compatible_base_projection(
+    existing_baseline: Option<&BaselineRecord>,
+    file: &ManifestFile,
+    target_optic: &OwnershipOptic,
+    desired_projection: &Val,
+) -> Option<Val> {
+    let base_record = existing_baseline?;
+    if base_record.format != file.format {
+        return None;
+    }
+    if base_record.domain == file.domain {
+        return Some(base_record.base_projection.clone());
+    }
+    let base_optic = OwnershipOptic::from_domain(&base_record.domain);
+    if !base_optic.subsumes(target_optic) {
+        return None;
+    }
+    target_optic
+        .get_with_references(&base_record.base_projection, &[desired_projection])
+        .ok()
 }
 
 fn render_bytes(format: ConfigFormat, tree: &Val) -> Result<Vec<u8>, PlanError> {
@@ -393,7 +447,8 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        AliasMode, BackupSuffix, DesiredSourcePath, FileMode, GuardedPath, StateKey, TargetDomain,
+        AliasMode, BackupSuffix, DesiredSourcePath, FileMode, GuardedPath, RuntimePath, StateKey,
+        TargetDomain,
     };
     use crate::plan::model::{CommandKind, ResetScope};
 
@@ -530,6 +585,276 @@ mod tests {
         };
         assert_eq!(
             report.files[0].outcome,
+            FileOutcome::Reset { backed_up: true }
+        );
+        assert_eq!(batch.target_ops.len(), 1);
+    }
+
+    fn manifest_with_domain(rel_path: &str, domain: TargetDomain) -> Manifest {
+        let entry = ManifestFile {
+            rel_path: RelPath::parse(rel_path).unwrap(),
+            state_key: StateKey::parse("app").unwrap(),
+            format: ConfigFormat::Json,
+            mode: FileMode::from_octal_str("0600").unwrap(),
+            create_if_missing: true,
+            domain,
+            desired_source_path: DesiredSourcePath::parse("/desired.json").unwrap(),
+        };
+        Manifest::new(
+            None,
+            BackupSuffix::default(),
+            vec![],
+            "cohabity reset".to_owned(),
+            vec![entry],
+        )
+        .unwrap()
+    }
+
+    fn regular_target(bytes: Vec<u8>) -> InspectedTarget {
+        InspectedTarget::Regular {
+            bytes,
+            raw_mode: 0o600,
+            token: FileToken {
+                dev: 1,
+                ino: 2,
+                sha256: [9; 32],
+            },
+        }
+    }
+
+    fn make_domain(guarded: &[&str], runtime: &[&str], mode: AliasMode) -> TargetDomain {
+        TargetDomain::new(
+            guarded
+                .iter()
+                .map(|raw| GuardedPath::parse(raw).unwrap())
+                .collect(),
+            runtime
+                .iter()
+                .map(|raw| RuntimePath::parse(raw).unwrap())
+                .collect(),
+            mode,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn partial_subtree_and_wildcard_holes_survive_clean_auto_update() {
+        let domain = make_domain(
+            &["/userSettings", "/profiles"],
+            &["/profiles/*/selected"],
+            AliasMode::None,
+        );
+        let manifest = manifest_with_domain("cfg.json", domain.clone());
+        let key = StateKey::parse("app").unwrap();
+        let optic = OwnershipOptic::from_domain(&domain);
+        let base_tree = codec::parse(
+            ConfigFormat::Json,
+            r#"{"userSettings":{"theme":"dark"},"profiles":[{"name":"base"}]}"#,
+        )
+        .unwrap();
+        let baselines = BTreeMap::from([(
+            key.clone(),
+            BaselineRecord {
+                rel_path: RelPath::parse("cfg.json").unwrap(),
+                state_key: key,
+                format: ConfigFormat::Json,
+                domain,
+                base_projection: optic.get(&base_tree).unwrap(),
+            },
+        )]);
+        let snapshot = test_snapshot(
+            "cfg.json",
+            r#"{"userSettings":{"theme":"solarized"},"profiles":[{"name":"updated"}]}"#,
+            regular_target(
+                br#"{"plugins":["a"],"profiles":[{"name":"base","selected":true}],"userSettings":{"theme":"dark"}}"#
+                    .to_vec(),
+            ),
+            baselines,
+        );
+        let request = PlanRequest {
+            command: PlanCommand::Apply { dry_run: false },
+            home_dir: PathBuf::from("/tmp/home"),
+            state_dir: PathBuf::from("/tmp/state"),
+        };
+
+        let PlanOutcome::Commit { report, batch } =
+            plan_reconciliation(&manifest, &request, &snapshot).unwrap()
+        else {
+            panic!("expected commit update");
+        };
+        let TargetOp::ReplaceRegular { content_bytes, .. } = &batch.target_ops[0] else {
+            panic!("expected ReplaceRegular");
+        };
+        let written = std::str::from_utf8(content_bytes).unwrap();
+        assert_eq!(report.files[0].outcome, FileOutcome::Update);
+        assert!(written.contains("\"plugins\""));
+        assert!(written.contains("\"selected\": true"));
+        assert!(written.contains("\"solarized\""));
+    }
+
+    #[test]
+    fn domain_narrowing_reprojects_baseline_without_false_drift() {
+        let old_domain = make_domain(&[""], &[], AliasMode::None);
+        let new_domain = make_domain(
+            &["/userSettings"],
+            &["/userSettings/cache"],
+            AliasMode::None,
+        );
+        let manifest = manifest_with_domain("cfg.json", new_domain);
+        let key = StateKey::parse("app").unwrap();
+        let old_base = codec::parse(
+            ConfigFormat::Json,
+            r#"{"userSettings":{"theme":"dark","cache":"c0"},"sibling":"v1"}"#,
+        )
+        .unwrap();
+        let baselines = BTreeMap::from([(
+            key.clone(),
+            BaselineRecord {
+                rel_path: RelPath::parse("cfg.json").unwrap(),
+                state_key: key,
+                format: ConfigFormat::Json,
+                domain: old_domain,
+                base_projection: old_base,
+            },
+        )]);
+        let snapshot = test_snapshot(
+            "cfg.json",
+            r#"{"userSettings":{"theme":"light","cache":"default"}}"#,
+            regular_target(
+                br#"{"sibling":"edited-by-user","userSettings":{"cache":"live-cache","theme":"dark"}}"#
+                    .to_vec(),
+            ),
+            baselines,
+        );
+        let request = PlanRequest {
+            command: PlanCommand::Apply { dry_run: false },
+            home_dir: PathBuf::from("/tmp/home"),
+            state_dir: PathBuf::from("/tmp/state"),
+        };
+
+        let PlanOutcome::Commit { report, batch } =
+            plan_reconciliation(&manifest, &request, &snapshot).unwrap()
+        else {
+            panic!("expected narrowed update commit");
+        };
+        let TargetOp::ReplaceRegular { content_bytes, .. } = &batch.target_ops[0] else {
+            panic!("expected ReplaceRegular");
+        };
+        let written = std::str::from_utf8(content_bytes).unwrap();
+        assert_eq!(report.files[0].outcome, FileOutcome::Update);
+        assert!(written.contains("\"edited-by-user\""));
+        assert!(written.contains("\"live-cache\""));
+    }
+
+    #[test]
+    fn domain_widening_halts_when_newly_guarded_field_differs_and_heals_when_equal() {
+        let old_domain = make_domain(&["/a"], &[], AliasMode::None);
+        let new_domain = make_domain(&["/a", "/b"], &[], AliasMode::None);
+        let manifest = manifest_with_domain("cfg.json", new_domain);
+        let key = StateKey::parse("app").unwrap();
+        let baselines = BTreeMap::from([(
+            key.clone(),
+            BaselineRecord {
+                rel_path: RelPath::parse("cfg.json").unwrap(),
+                state_key: key,
+                format: ConfigFormat::Json,
+                domain: old_domain,
+                base_projection: codec::parse(ConfigFormat::Json, r#"{"a":1}"#).unwrap(),
+            },
+        )]);
+        let request = PlanRequest {
+            command: PlanCommand::Apply { dry_run: false },
+            home_dir: PathBuf::from("/tmp/home"),
+            state_dir: PathBuf::from("/tmp/state"),
+        };
+        let diverged_snapshot = test_snapshot(
+            "cfg.json",
+            r#"{"a":1,"b":2}"#,
+            regular_target(br#"{"a":1,"b":9}"#.to_vec()),
+            baselines.clone(),
+        );
+        let matching_snapshot = test_snapshot(
+            "cfg.json",
+            r#"{"a":1,"b":2}"#,
+            regular_target(br#"{"a":1,"b":2}"#.to_vec()),
+            baselines,
+        );
+
+        let halted = plan_reconciliation(&manifest, &request, &diverged_snapshot).unwrap();
+        let healed = plan_reconciliation(&manifest, &request, &matching_snapshot).unwrap();
+        assert!(matches!(halted, PlanOutcome::HaltedDrift(_)));
+        assert!(matches!(healed, PlanOutcome::Commit { .. }));
+    }
+
+    #[test]
+    fn protojson_snake_case_converges_clean_with_zero_target_writes() {
+        let domain = make_domain(&["/userSettings"], &[], AliasMode::Protojson);
+        let manifest = manifest_with_domain("cfg.json", domain);
+        let snapshot = test_snapshot(
+            "cfg.json",
+            r#"{"userSettings":{"autoCompact":false}}"#,
+            regular_target(br#"{"userSettings":{"auto_compact":false}}"#.to_vec()),
+            BTreeMap::new(),
+        );
+        let request = PlanRequest {
+            command: PlanCommand::Apply { dry_run: false },
+            home_dir: PathBuf::from("/tmp/home"),
+            state_dir: PathBuf::from("/tmp/state"),
+        };
+
+        let PlanOutcome::Commit { report, batch } =
+            plan_reconciliation(&manifest, &request, &snapshot).unwrap()
+        else {
+            panic!("expected clean commit");
+        };
+        assert_eq!(report.files[0].outcome, FileOutcome::Clean);
+        assert_eq!(batch.target_ops, Vec::new());
+    }
+
+    #[test]
+    fn ambiguous_alias_halts_apply_and_resets_with_0600_backup() {
+        let domain = make_domain(&["/userSettings"], &[], AliasMode::Protojson);
+        let manifest = manifest_with_domain("cfg.json", domain);
+        let snapshot = test_snapshot(
+            "cfg.json",
+            r#"{"userSettings":{"autoCompact":false}}"#,
+            regular_target(
+                br#"{"userSettings":{"autoCompact":false,"auto_compact":true}}"#.to_vec(),
+            ),
+            BTreeMap::new(),
+        );
+        let apply_req = PlanRequest {
+            command: PlanCommand::Apply { dry_run: false },
+            home_dir: PathBuf::from("/tmp/home"),
+            state_dir: PathBuf::from("/tmp/state"),
+        };
+        let reset_req = PlanRequest {
+            command: PlanCommand::Reset {
+                dry_run: false,
+                scope: ResetScope::All,
+            },
+            home_dir: PathBuf::from("/tmp/home"),
+            state_dir: PathBuf::from("/tmp/state"),
+        };
+
+        let PlanOutcome::HaltedDrift(halted_report) =
+            plan_reconciliation(&manifest, &apply_req, &snapshot).unwrap()
+        else {
+            panic!("expected drift halt");
+        };
+        let PlanOutcome::Commit {
+            report: reset_report,
+            batch,
+        } = plan_reconciliation(&manifest, &reset_req, &snapshot).unwrap()
+        else {
+            panic!("expected reset commit");
+        };
+        assert!(matches!(
+            halted_report.files[0].outcome,
+            FileOutcome::Drift(DriftDetail::AmbiguousAlias(_))
+        ));
+        assert_eq!(
+            reset_report.files[0].outcome,
             FileOutcome::Reset { backed_up: true }
         );
         assert_eq!(batch.target_ops.len(), 1);

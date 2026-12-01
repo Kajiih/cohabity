@@ -10,6 +10,7 @@ use crate::plan::{CommandKind, DriftDetail, EvaluationReport, FileEvaluation, Fi
 
 const PREVIEW_CHAR_LIMIT: usize = 88;
 const TRUNCATION_SUFFIX: &str = "...";
+const ROOT_POINTER_LABEL: &str = "<root>";
 const STATUS_CLEAN: &str = "clean";
 const STATUS_DRIFT: &str = "drift";
 
@@ -129,6 +130,14 @@ fn append_drift_detail(out: &mut String, detail: &DriftDetail) {
         DriftDetail::ParseError(message) => {
             let _ = writeln!(out, "  ! parse error: {message}");
         }
+        DriftDetail::AmbiguousAlias(alias) => {
+            let location = display_pointer(&alias.pointer);
+            let _ = writeln!(
+                out,
+                "  ! ambiguous alias at {location}: both `{}` and `{}` exist",
+                alias.canonical, alias.alias
+            );
+        }
         DriftDetail::Structural(entries) => {
             for entry in entries {
                 append_diff_line(out, entry);
@@ -138,11 +147,7 @@ fn append_drift_detail(out: &mut String, detail: &DriftDetail) {
 }
 
 fn append_diff_line(out: &mut String, entry: &DiffEntry) {
-    let pointer = if entry.pointer.is_empty() {
-        "<root>"
-    } else {
-        entry.pointer.as_str()
-    };
+    let pointer = display_pointer(&entry.pointer);
     match &entry.change {
         DiffChange::Added { actual } => {
             let preview = format_preview(actual);
@@ -160,6 +165,14 @@ fn append_diff_line(out: &mut String, entry: &DiffEntry) {
                 "  ~ {pointer}: expected {expected_preview}, live has {actual_preview}"
             );
         }
+    }
+}
+
+const fn display_pointer(pointer: &str) -> &str {
+    if pointer.is_empty() {
+        ROOT_POINTER_LABEL
+    } else {
+        pointer
     }
 }
 

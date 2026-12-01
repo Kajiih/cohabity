@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use crate::diff::DiffEntry;
 use crate::domain::{
-    BaselineRecord, CommitBatch, ExitCode, FileMode, InspectedTarget, RelPath, StateKey,
+    AmbiguousAlias, BaselineRecord, CommitBatch, ExitCode, FileMode, InspectedTarget, RelPath,
+    StateKey,
 };
 
 /// Subcommand discriminator used across planning, reporting, and fatal envelopes.
@@ -170,6 +171,8 @@ pub enum DriftDetail {
     Structural(Vec<DiffEntry>),
     /// Live target file contained invalid UTF-8 or syntax errors.
     ParseError(String),
+    /// Single guarded mapping held both a canonical camelCase key and its `snake_case` alias.
+    AmbiguousAlias(AmbiguousAlias),
 }
 
 /// Outcome classified for one active manifest entry.

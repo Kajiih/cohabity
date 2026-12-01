@@ -113,9 +113,10 @@ define_architecture! {
     }),
     /// Compiled bidirectional `OwnershipOptic` trie for projection and grafting (`optic`).
     Optic => [Domain] (owns_external: ["thiserror"]) (modules: {
+        alias   => [],
         trie    => [],
-        project => [trie],
-        graft   => [trie],
+        project => [alias, trie],
+        graft   => [alias, trie],
     }),
     /// Structural Myers tree diffing with deterministic RFC 6901 pointer output (`diff`).
     Diff => [Domain] (owns_external: ["similar"]),

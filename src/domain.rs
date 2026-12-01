@@ -14,7 +14,10 @@ pub use self::path::{
     StateDirPath, StateKey, normalize_lexical_absolute, normalize_lexical_relative_dir,
     normalize_target_selector,
 };
-pub use self::pointer::{AliasMode, GuardedPath, PointerBuilder, RuntimePath, TargetDomain};
+pub use self::pointer::{
+    AliasMode, AmbiguousAlias, GuardedPath, PointerBuilder, RuntimePath, RuntimeSegment,
+    TargetDomain, protojson_camel_to_snake,
+};
 pub use self::txn::{
     BackupWrite, BaselineWrite, CommitBatch, ExitCode, FileToken, InspectedTarget, TargetOp,
     TargetToken,
