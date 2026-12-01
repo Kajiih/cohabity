@@ -219,6 +219,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "cohabity"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "jsonc-parser",
+ "pretty_assertions",
+ "proptest",
+ "rustix",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2",
+ "similar",
+ "strum",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "toml_datetime",
+]
+
+[[package]]
+name = "cohabity-py"
+version = "0.1.0"
+dependencies = [
+ "cohabity",
+ "pyo3",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -269,35 +298,6 @@ dependencies = [
  "block-buffer",
  "const-oid",
  "crypto-common",
-]
-
-[[package]]
-name = "cohabity"
-version = "0.1.0"
-dependencies = [
- "clap",
- "jsonc-parser",
- "pretty_assertions",
- "proptest",
- "rustix",
- "serde",
- "serde-saphyr",
- "serde_json",
- "sha2",
- "similar",
- "strum",
- "tempfile",
- "thiserror",
- "toml",
- "toml_datetime",
-]
-
-[[package]]
-name = "cohabity-py"
-version = "0.1.0"
-dependencies = [
- "cohabity",
- "pyo3",
 ]
 
 [[package]]
@@ -744,9 +744,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",
