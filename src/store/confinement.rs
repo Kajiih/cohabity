@@ -10,7 +10,8 @@ use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{Mode, OFlags, Stat, fstat, mkdirat, open, openat};
 
 use crate::domain::{
-    FileToken, InspectedTarget, RelPath, RetireSymlinkPrefix, normalize_lexical_absolute,
+    FileToken, InspectedTarget, OrphanLiveTarget, PhysicalTargetKey, RelPath,
+    ResolvedTargetLocation, RetireSymlinkPrefix, normalize_lexical_absolute,
     normalize_lexical_relative_dir,
 };
 
@@ -83,6 +84,24 @@ pub enum StateDirLocation {
 pub(super) struct TargetParentHandle {
     pub(super) dir_fd: Rc<OwnedFd>,
     pub(super) leaf_name: String,
+}
+
+/// Complete live inspection result and resolved physical slot for an active manifest entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedActiveEntry {
+    /// Inspected filesystem state (`Missing`, `RetireSymlink`, or `Regular`).
+    pub target: InspectedTarget,
+    /// Physical anchor identity and symlink-resolved home-relative path.
+    pub location: ResolvedTargetLocation,
+}
+
+/// Complete live inspection result and resolved physical slot for a retired whole-file orphan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedOrphanEntry {
+    /// Inspected orphan target (`AbsentOrSymlink` or `Regular`).
+    pub target: OrphanLiveTarget,
+    /// Physical anchor identity and symlink-resolved home-relative path.
+    pub location: ResolvedTargetLocation,
 }
 
 /// Verifies `--home` exists as a valid directory and enforces dual `lstat`/`fstat` `UID 0` safety.
@@ -200,18 +219,27 @@ pub fn classify_state_dir(
     Ok(StateDirLocation::External(lexical_state))
 }
 
-/// Inspects a live target beneath `home` using `O_NOFOLLOW` ancestor/leaf confinement.
+/// Inspects a live active target beneath `home` using `O_NOFOLLOW` ancestor/leaf confinement.
 pub fn inspect_target_in_home(
     home: &ConfinedHome,
     rel_path: &RelPath,
     retire_prefixes: &[RetireSymlinkPrefix],
-) -> Result<InspectedTarget, StoreError> {
-    let Some(parent) = traverse_existing_target_parent(home, rel_path)? else {
-        return Ok(InspectedTarget::Missing);
-    };
+) -> Result<InspectedActiveEntry, StoreError> {
     let label = rel_path.as_str();
+    let (parent, location) = match traverse_read_only_target(home, rel_path)? {
+        ReadOnlyParent::MissingParent(location) => {
+            return Ok(InspectedActiveEntry {
+                target: InspectedTarget::Missing,
+                location,
+            });
+        }
+        ReadOnlyParent::Found { parent, location } => (parent, location),
+    };
     let Some(stat) = statat_optional(parent.dir_fd.as_ref(), &parent.leaf_name, label)? else {
-        return Ok(InspectedTarget::Missing);
+        return Ok(InspectedActiveEntry {
+            target: InspectedTarget::Missing,
+            location,
+        });
     };
     verify_uid_when_root(stat.st_uid, label)?;
 
@@ -225,43 +253,73 @@ pub fn inspect_target_in_home(
                 "refusing disallowed leaf symlink at `{label}`"
             )));
         }
-        return Ok(InspectedTarget::RetireSymlink { link_target });
+        return Ok(InspectedActiveEntry {
+            target: InspectedTarget::RetireSymlink { link_target },
+            location,
+        });
     }
 
     if !is_regular_stat(&stat) {
-        return Err(StoreError::Fatal(format!(
-            "refusing non-regular file at `{label}`"
-        )));
+        return Err(non_regular_target_error(label));
     }
 
-    let file_fd = openat(
-        parent.dir_fd.as_ref(),
-        &parent.leaf_name,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|error| StoreError::Fatal(format!("cannot open `{label}`: {error}")))?;
-    let open_stat = fstat(&file_fd)
-        .map_err(|error| StoreError::Fatal(format!("cannot fstat `{label}`: {error}")))?;
-    if !is_regular_stat(&open_stat) {
-        return Err(StoreError::Fatal(format!(
-            "refusing non-regular file at `{label}`"
-        )));
-    }
-    verify_uid_when_root(open_stat.st_uid, label)?;
-    let raw_mode = raw_mode_bits(&open_stat);
-    let DevIno { dev, ino } = stat_dev_ino(&open_stat);
-    let bytes = read_capped_regular_fd_with_stat(file_fd, &open_stat, label)?;
-    let sha256 = sha256_bytes(&bytes);
-
-    Ok(InspectedTarget::Regular {
-        bytes,
-        raw_mode,
-        token: FileToken { dev, ino, sha256 },
+    let read = read_regular_in_dir(parent.dir_fd.as_fd(), &parent.leaf_name, label)?;
+    Ok(InspectedActiveEntry {
+        target: InspectedTarget::Regular {
+            bytes: read.bytes,
+            raw_mode: read.raw_mode,
+            token: read.token,
+        },
+        location,
     })
 }
 
-/// Traverses parent directories in read-only mode (returns `None` when any ancestor is absent).
+/// Inspects a retired whole-file orphan beneath `home`, accepting absent paths and any leaf symlink.
+pub fn inspect_orphan_target_in_home(
+    home: &ConfinedHome,
+    rel_path: &RelPath,
+) -> Result<InspectedOrphanEntry, StoreError> {
+    let label = rel_path.as_str();
+    let (parent, location) = match traverse_read_only_target(home, rel_path)? {
+        ReadOnlyParent::MissingParent(location) => {
+            return Ok(InspectedOrphanEntry {
+                target: OrphanLiveTarget::AbsentOrSymlink,
+                location,
+            });
+        }
+        ReadOnlyParent::Found { parent, location } => (parent, location),
+    };
+    let Some(stat) = statat_optional(parent.dir_fd.as_ref(), &parent.leaf_name, label)? else {
+        return Ok(InspectedOrphanEntry {
+            target: OrphanLiveTarget::AbsentOrSymlink,
+            location,
+        });
+    };
+
+    if is_symlink_stat(&stat) {
+        verify_uid_when_root(stat.st_uid, label)?;
+        return Ok(InspectedOrphanEntry {
+            target: OrphanLiveTarget::AbsentOrSymlink,
+            location,
+        });
+    }
+
+    if !is_regular_stat(&stat) {
+        return Err(non_regular_target_error(label));
+    }
+    verify_uid_when_root(stat.st_uid, label)?;
+
+    let read = read_regular_in_dir(parent.dir_fd.as_fd(), &parent.leaf_name, label)?;
+    Ok(InspectedOrphanEntry {
+        target: OrphanLiveTarget::Regular {
+            bytes: read.bytes,
+            token: read.token,
+        },
+        location,
+    })
+}
+
+/// Traverses existing parent directories in read-only mode (`None` when any ancestor is absent).
 pub(super) fn traverse_existing_target_parent(
     home: &ConfinedHome,
     rel_path: &RelPath,
@@ -275,13 +333,13 @@ pub(super) fn traverse_existing_target_parent(
         }));
     };
 
-    let Some(dir_fd) = walk_home_relative_dirs(home, parent_rel, None)? else {
-        return Ok(None);
-    };
-    Ok(Some(TargetParentHandle {
-        dir_fd: Rc::new(dir_fd),
-        leaf_name: split.leaf.to_owned(),
-    }))
+    match walk_home_relative_dirs(home, parent_rel, None)? {
+        WalkedParent::Found { dir_fd, .. } => Ok(Some(TargetParentHandle {
+            dir_fd: Rc::new(dir_fd),
+            leaf_name: split.leaf.to_owned(),
+        })),
+        WalkedParent::Missing { .. } => Ok(None),
+    }
 }
 
 /// Opens or creates target parent directories beneath `--home`, chmodding only newly created ones.
@@ -299,12 +357,16 @@ pub(super) fn ensure_target_parent(
         });
     };
 
-    let dir_fd = walk_home_relative_dirs(home, parent_rel, Some(new_dir_mode))?
-        .ok_or_else(|| StoreError::Fatal(format!("missing parent for `{}`", rel_path.as_str())))?;
-    Ok(TargetParentHandle {
-        dir_fd: Rc::new(dir_fd),
-        leaf_name: split.leaf.to_owned(),
-    })
+    match walk_home_relative_dirs(home, parent_rel, Some(new_dir_mode))? {
+        WalkedParent::Found { dir_fd, .. } => Ok(TargetParentHandle {
+            dir_fd: Rc::new(dir_fd),
+            leaf_name: split.leaf.to_owned(),
+        }),
+        WalkedParent::Missing { .. } => Err(StoreError::Fatal(format!(
+            "missing parent for `{}`",
+            rel_path.as_str()
+        ))),
+    }
 }
 
 /// Opens an existing `<stateDir>` read-only (`None` on `ENOENT`, failing on `ELOOP`/non-dir/UID).
@@ -404,20 +466,177 @@ pub(super) fn open_existing_state_segment(
     Ok(existing_fd)
 }
 
+enum ReadOnlyParent {
+    Found {
+        parent: TargetParentHandle,
+        location: ResolvedTargetLocation,
+    },
+    MissingParent(ResolvedTargetLocation),
+}
+
+fn traverse_read_only_target(
+    home: &ConfinedHome,
+    rel_path: &RelPath,
+) -> Result<ReadOnlyParent, StoreError> {
+    let split = rel_path.split_parent_and_leaf();
+    let Some(parent_rel) = split.parent else {
+        let dir_fd = Rc::new(dup_cloexec(home.dir_fd(), HOME_LABEL)?);
+        let anchor = home.dev_ino();
+        return Ok(ReadOnlyParent::Found {
+            parent: TargetParentHandle {
+                dir_fd,
+                leaf_name: split.leaf.to_owned(),
+            },
+            location: ResolvedTargetLocation {
+                physical: PhysicalTargetKey {
+                    anchor_dev: anchor.dev,
+                    anchor_ino: anchor.ino,
+                    tail: split.leaf.to_owned(),
+                },
+                resolved_rel: rel_path.clone(),
+            },
+        });
+    };
+
+    match walk_home_relative_dirs(home, parent_rel, None)? {
+        WalkedParent::Found {
+            dir_fd,
+            mut resolved_parent,
+        } => {
+            let parent_stat = fstat(&dir_fd).map_err(|error| {
+                StoreError::Fatal(format!(
+                    "cannot fstat parent directory of `{}`: {error}",
+                    rel_path.as_str()
+                ))
+            })?;
+            let anchor = stat_dev_ino(&parent_stat);
+            resolved_parent.push(split.leaf.to_owned());
+            let location = build_resolved_location(
+                anchor,
+                split.leaf.to_owned(),
+                &resolved_parent,
+                rel_path.as_str(),
+            )?;
+            Ok(ReadOnlyParent::Found {
+                parent: TargetParentHandle {
+                    dir_fd: Rc::new(dir_fd),
+                    leaf_name: split.leaf.to_owned(),
+                },
+                location,
+            })
+        }
+        WalkedParent::Missing {
+            anchor,
+            mut resolved_parent,
+            mut unwalked_segments,
+        } => {
+            unwalked_segments.push(split.leaf.to_owned());
+            let tail = unwalked_segments.join("/");
+            resolved_parent.extend(unwalked_segments);
+            let location =
+                build_resolved_location(anchor, tail, &resolved_parent, rel_path.as_str())?;
+            Ok(ReadOnlyParent::MissingParent(location))
+        }
+    }
+}
+
+fn build_resolved_location(
+    anchor: DevIno,
+    tail: String,
+    resolved_segments: &[String],
+    label: &str,
+) -> Result<ResolvedTargetLocation, StoreError> {
+    let resolved_rel = RelPath::parse(&resolved_segments.join("/")).map_err(|error| {
+        StoreError::Fatal(format!("invalid resolved path for `{label}`: {error}"))
+    })?;
+    Ok(ResolvedTargetLocation {
+        physical: PhysicalTargetKey {
+            anchor_dev: anchor.dev,
+            anchor_ino: anchor.ino,
+            tail,
+        },
+        resolved_rel,
+    })
+}
+
+enum WalkedParent {
+    Found {
+        dir_fd: OwnedFd,
+        resolved_parent: Vec<String>,
+    },
+    Missing {
+        anchor: DevIno,
+        resolved_parent: Vec<String>,
+        unwalked_segments: Vec<String>,
+    },
+}
+
+struct RegularFileRead {
+    bytes: Vec<u8>,
+    raw_mode: u32,
+    token: FileToken,
+}
+
+fn read_regular_in_dir(
+    dir_fd: BorrowedFd<'_>,
+    leaf_name: &str,
+    label: &str,
+) -> Result<RegularFileRead, StoreError> {
+    let file_fd = openat(
+        dir_fd,
+        leaf_name,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| StoreError::Fatal(format!("cannot open `{label}`: {error}")))?;
+    let open_stat = fstat(&file_fd)
+        .map_err(|error| StoreError::Fatal(format!("cannot fstat `{label}`: {error}")))?;
+    if !is_regular_stat(&open_stat) {
+        return Err(non_regular_target_error(label));
+    }
+    verify_uid_when_root(open_stat.st_uid, label)?;
+    let raw_mode = raw_mode_bits(&open_stat);
+    let DevIno { dev, ino } = stat_dev_ino(&open_stat);
+    let bytes = read_capped_regular_fd_with_stat(file_fd, &open_stat, label)?;
+    let sha256 = sha256_bytes(&bytes);
+    Ok(RegularFileRead {
+        bytes,
+        raw_mode,
+        token: FileToken { dev, ino, sha256 },
+    })
+}
+
+fn non_regular_target_error(label: &str) -> StoreError {
+    StoreError::Fatal(format!("refusing non-regular file at `{label}`"))
+}
+
 fn walk_home_relative_dirs(
     home: &ConfinedHome,
     parent_rel: &str,
     create_dir_mode: Option<u32>,
-) -> Result<Option<OwnedFd>, StoreError> {
+) -> Result<WalkedParent, StoreError> {
     let mut current_fd = dup_cloexec(home.dir_fd(), HOME_LABEL)?;
     let mut pending: VecDeque<String> = parent_rel.split('/').map(str::to_owned).collect();
+    let mut resolved_parent = Vec::new();
     let mut hop_count = 0usize;
     let mut mkdir_retries = 0usize;
 
     while let Some(segment) = pending.pop_front() {
         let Some(stat) = statat_optional(&current_fd, &segment, &segment)? else {
             let Some(new_mode) = create_dir_mode else {
-                return Ok(None);
+                let anchor_stat = fstat(current_fd).map_err(|error| {
+                    StoreError::Fatal(format!(
+                        "cannot fstat anchor directory before missing segment `{segment}`: {error}"
+                    ))
+                })?;
+                let mut unwalked_segments = Vec::with_capacity(1 + pending.len() + 1);
+                unwalked_segments.push(segment);
+                unwalked_segments.extend(pending);
+                return Ok(WalkedParent::Missing {
+                    anchor: stat_dev_ino(&anchor_stat),
+                    resolved_parent,
+                    unwalked_segments,
+                });
             };
             match mkdirat(&current_fd, &segment, rustix_mode(new_mode)) {
                 Ok(()) => {
@@ -425,6 +644,7 @@ fn walk_home_relative_dirs(
                     let child_fd = openat_confined_dir(current_fd.as_fd(), &segment)?;
                     fchmod_fd(child_fd.as_fd(), new_mode, &segment)?;
                     fsync_fd(current_fd.as_fd(), "parent directory")?;
+                    resolved_parent.push(segment);
                     current_fd = child_fd;
                     continue;
                 }
@@ -484,10 +704,14 @@ fn walk_home_relative_dirs(
         let opened_stat = fstat(&child_fd)
             .map_err(|error| StoreError::Fatal(format!("cannot fstat `{segment}`: {error}")))?;
         verify_uid_when_root(opened_stat.st_uid, &format!("directory `{segment}`"))?;
+        resolved_parent.push(segment);
         current_fd = child_fd;
     }
 
-    Ok(Some(current_fd))
+    Ok(WalkedParent::Found {
+        dir_fd: current_fd,
+        resolved_parent,
+    })
 }
 
 fn walk_external_state_dir(
@@ -848,7 +1072,7 @@ mod tests {
         let rel_17 = RelPath::parse(&format!("deep/{}", rel_17_sub.as_str())).unwrap();
 
         assert!(matches!(
-            inspect_target_in_home(&env.confined, &rel_16, &[]),
+            inspect_target_in_home(&env.confined, &rel_16, &[]).map(|entry| entry.target),
             Ok(InspectedTarget::Regular { .. })
         ));
         assert!(inspect_target_in_home(&env.confined, &rel_17, &[]).is_err());
@@ -938,7 +1162,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(inspected, InspectedTarget::RetireSymlink { .. }));
+        assert!(matches!(
+            inspected.target,
+            InspectedTarget::RetireSymlink { .. }
+        ));
         assert_eq!(
             fs::metadata(&pre_existing).unwrap().permissions().mode() & 0o777,
             0o751

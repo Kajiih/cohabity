@@ -142,6 +142,7 @@ define_architecture! {
         model  => [],
         batch  => [model],
         active => [model, batch],
+        orphan => [model, batch],
     }),
     /// Imperative shell bridging POSIX storage, format codecs, and planning (`engine`).
     Engine => [Domain, Codec, Plan, Store],

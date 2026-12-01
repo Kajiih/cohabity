@@ -6,13 +6,18 @@ use std::fmt::Write as _;
 use crate::codec::to_json_value;
 use crate::diff::{DiffChange, DiffEntry};
 use crate::domain::Val;
-use crate::plan::{CommandKind, DriftDetail, EvaluationReport, FileEvaluation, FileOutcome};
+use crate::plan::{
+    CommandKind, DriftDetail, EvaluationReport, FileEvaluation, FileOutcome, OrphanEvaluation,
+    OrphanOutcome,
+};
 
 const PREVIEW_CHAR_LIMIT: usize = 88;
 const TRUNCATION_SUFFIX: &str = "...";
 const ROOT_POINTER_LABEL: &str = "<root>";
 const STATUS_CLEAN: &str = "clean";
 const STATUS_DRIFT: &str = "drift";
+const PREFIX_PENDING: &str = "pending ";
+const SUFFIX_BACKUP_0600: &str = " (0600 backup)";
 
 /// Formats `report` for interactive terminals and human logs.
 #[must_use]
@@ -28,6 +33,14 @@ pub fn render_plain(report: &EvaluationReport) -> String {
         if needs_remediation_hint(file, report.dry_run) {
             has_dash_target |= file.rel_path.as_str().starts_with('-');
             drifted_paths.push(quote_remediation_arg(file.rel_path.as_str()));
+        }
+    }
+
+    for orphan in &report.orphans {
+        append_orphan_summary(&mut out, orphan, is_preview);
+        if orphan_needs_remediation_hint(orphan, report.dry_run) {
+            has_dash_target |= orphan.rel_path.as_str().starts_with('-');
+            drifted_paths.push(quote_remediation_arg(orphan.rel_path.as_str()));
         }
     }
 
@@ -75,6 +88,50 @@ const fn needs_remediation_hint(file: &FileEvaluation, dry_run: bool) -> bool {
         || (dry_run && matches!(file.outcome, FileOutcome::Reset { backed_up: true }))
 }
 
+const fn orphan_needs_remediation_hint(orphan: &OrphanEvaluation, dry_run: bool) -> bool {
+    matches!(orphan.outcome, OrphanOutcome::Drift(_))
+        || (dry_run && matches!(orphan.outcome, OrphanOutcome::Reset { backed_up: true }))
+}
+
+fn append_orphan_summary(out: &mut String, orphan: &OrphanEvaluation, is_preview: bool) {
+    let path_label = orphan.rel_path.as_str();
+    match &orphan.outcome {
+        OrphanOutcome::PartialRetired => {
+            let label = if is_preview {
+                "pending (retire partial orphan)"
+            } else {
+                "retired partial orphan (kept live file)"
+            };
+            let _ = writeln!(out, "{path_label}: {label}");
+        }
+        OrphanOutcome::AbsentOrSymlink => {
+            let label = if is_preview {
+                "pending (drop stale orphan baseline)"
+            } else {
+                "dropped stale orphan baseline"
+            };
+            let _ = writeln!(out, "{path_label}: {label}");
+        }
+        OrphanOutcome::CleanWholeFile => {
+            let label = if is_preview {
+                "pending (remove whole-file orphan)"
+            } else {
+                "removed whole-file orphan"
+            };
+            let _ = writeln!(out, "{path_label}: {label}");
+        }
+        OrphanOutcome::Reset { backed_up } => {
+            let prefix = if is_preview { PREFIX_PENDING } else { "" };
+            let detail = if *backed_up { SUFFIX_BACKUP_0600 } else { "" };
+            let _ = writeln!(out, "{path_label}: {prefix}reset orphan removed{detail}");
+        }
+        OrphanOutcome::Drift(detail) => {
+            let _ = writeln!(out, "{path_label}: orphan {STATUS_DRIFT}");
+            append_drift_detail(out, detail);
+        }
+    }
+}
+
 fn append_file_summary(out: &mut String, file: &FileEvaluation, is_preview: bool) {
     let path_label = file.rel_path.as_str();
     match &file.outcome {
@@ -114,8 +171,8 @@ fn append_file_summary(out: &mut String, file: &FileEvaluation, is_preview: bool
             let _ = writeln!(out, "{path_label}: {label}");
         }
         FileOutcome::Reset { backed_up } => {
-            let prefix = if is_preview { "pending " } else { "" };
-            let detail = if *backed_up { " (0600 backup)" } else { "" };
+            let prefix = if is_preview { PREFIX_PENDING } else { "" };
+            let detail = if *backed_up { SUFFIX_BACKUP_0600 } else { "" };
             let _ = writeln!(out, "{path_label}: {prefix}reset{detail}");
         }
         FileOutcome::Drift(detail) => {
@@ -223,6 +280,7 @@ mod tests {
                     outcome,
                 })
                 .collect(),
+            orphans: Vec::new(),
         }
     }
 
@@ -248,6 +306,7 @@ mod tests {
                 state_key: StateKey::parse("cfg").unwrap(),
                 outcome: FileOutcome::Drift(DriftDetail::Structural(vec![diff])),
             }],
+            orphans: Vec::new(),
         };
 
         let rendered = render_plain(&report);
@@ -376,5 +435,36 @@ mod tests {
 
         assert_eq!(format_preview(&temporal), "2026-11-30");
         assert_eq!(format_preview(&plain_text), "\"2026-11-30\"");
+    }
+
+    #[test]
+    fn renders_orphan_summaries_and_suppresses_footer_on_committed_reset() {
+        let mut dry_reset = make_report(
+            CommandKind::Reset,
+            true,
+            vec![("active.json", FileOutcome::Reset { backed_up: true })],
+        );
+        dry_reset.orphans = vec![
+            OrphanEvaluation {
+                rel_path: RelPath::parse("orphan.json").unwrap(),
+                state_key: StateKey::parse("orp").unwrap(),
+                outcome: OrphanOutcome::Reset { backed_up: true },
+            },
+            OrphanEvaluation {
+                rel_path: RelPath::parse("partial.json").unwrap(),
+                state_key: StateKey::parse("part").unwrap(),
+                outcome: OrphanOutcome::PartialRetired,
+            },
+        ];
+        let mut committed_reset = dry_reset.clone();
+        committed_reset.dry_run = false;
+
+        let dry_rendered = render_plain(&dry_reset);
+        let committed_rendered = render_plain(&committed_reset);
+
+        assert!(dry_rendered.contains("orphan.json: pending reset orphan removed (0600 backup)"));
+        assert!(dry_rendered.contains("Run `cohabity reset active.json orphan.json`"));
+        assert!(committed_rendered.contains("orphan.json: reset orphan removed (0600 backup)"));
+        assert!(!committed_rendered.contains("Run `cohabity reset"));
     }
 }

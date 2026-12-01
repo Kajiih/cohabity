@@ -19,7 +19,7 @@ pub use self::pointer::{
     TargetDomain, protojson_camel_to_snake,
 };
 pub use self::txn::{
-    BackupWrite, BaselineWrite, CommitBatch, ExitCode, FileToken, InspectedTarget, TargetOp,
-    TargetToken,
+    BackupWrite, BaselineWrite, CommitBatch, ExitCode, FileToken, InspectedTarget,
+    OrphanLiveTarget, PhysicalTargetKey, ResolvedTargetLocation, TargetOp, TargetToken,
 };
 pub use self::value::{FiniteF64, IntVal, Temporal, TemporalKind, Val};

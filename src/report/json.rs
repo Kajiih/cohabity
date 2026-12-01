@@ -7,7 +7,10 @@ use serde_json::Value as JsonValue;
 
 use crate::codec::to_json_value;
 use crate::diff::{DiffChange, DiffEntry};
-use crate::plan::{CommandKind, DriftDetail, EvaluationReport, FileEvaluation, FileOutcome};
+use crate::plan::{
+    CommandKind, DriftDetail, EvaluationReport, FileEvaluation, FileOutcome, OrphanEvaluation,
+    OrphanOutcome,
+};
 
 const SCHEMA_VERSION_V1: u32 = 1;
 const STATUS_CLEAN: &str = "clean";
@@ -16,7 +19,16 @@ const STATUS_RESET: &str = "reset";
 
 /// Serializes an [`EvaluationReport`] using `schema_version: 1`.
 pub fn render_json_report(report: &EvaluationReport) -> Result<String, String> {
-    let files: Vec<JsonFileItem<'_>> = report.files.iter().map(JsonFileItem::from_eval).collect();
+    let files: Vec<JsonEntryItem<'_>> = report
+        .files
+        .iter()
+        .map(JsonEntryItem::from_file_eval)
+        .collect();
+    let orphans: Vec<JsonEntryItem<'_>> = report
+        .orphans
+        .iter()
+        .map(JsonEntryItem::from_orphan_eval)
+        .collect();
     let envelope = JsonReportEnvelope {
         schema_version: SCHEMA_VERSION_V1,
         command: report.command.as_str(),
@@ -24,7 +36,7 @@ pub fn render_json_report(report: &EvaluationReport) -> Result<String, String> {
         home_dir: report.home_dir.to_string_lossy().into_owned(),
         state_dir: report.state_dir.to_string_lossy().into_owned(),
         files,
-        orphans: &[],
+        orphans,
     };
     let mut rendered = serde_json::to_string_pretty(&envelope)
         .map_err(|error| format!("JSON report serialization failed: {error}"))?;
@@ -66,8 +78,8 @@ struct JsonReportEnvelope<'report> {
     exit_code: u8,
     home_dir: String,
     state_dir: String,
-    files: Vec<JsonFileItem<'report>>,
-    orphans: &'static [()],
+    files: Vec<JsonEntryItem<'report>>,
+    orphans: Vec<JsonEntryItem<'report>>,
 }
 
 #[derive(Serialize)]
@@ -83,7 +95,7 @@ struct JsonFatalEnvelope<'msg> {
 }
 
 #[derive(Serialize)]
-struct JsonFileItem<'eval> {
+struct JsonEntryItem<'eval> {
     rel_path: &'eval str,
     state_key: &'eval str,
     status: &'static str,
@@ -92,38 +104,60 @@ struct JsonFileItem<'eval> {
     diffs: Vec<JsonDiffItem<'eval>>,
 }
 
-impl<'eval> JsonFileItem<'eval> {
-    fn from_eval(eval: &'eval FileEvaluation) -> Self {
-        let (status, reason, parse_error, diffs) = match &eval.outcome {
-            FileOutcome::Clean => (STATUS_CLEAN, None, None, Vec::new()),
-            FileOutcome::Chmod { .. } => ("chmod", None, None, Vec::new()),
-            FileOutcome::Create => ("create", None, None, Vec::new()),
-            FileOutcome::Update => ("update", None, None, Vec::new()),
-            FileOutcome::RetireSymlink => ("retire_symlink", None, None, Vec::new()),
-            FileOutcome::Reset { .. } => (STATUS_RESET, None, None, Vec::new()),
-            FileOutcome::Drift(DriftDetail::Structural(entries)) => (
-                STATUS_DRIFT,
-                None,
-                None,
-                entries.iter().map(JsonDiffItem::from_entry).collect(),
-            ),
-            FileOutcome::Drift(DriftDetail::ParseError(message)) => (
-                STATUS_DRIFT,
-                Some("parse_error"),
-                Some(message.as_str()),
-                Vec::new(),
-            ),
-            FileOutcome::Drift(DriftDetail::AmbiguousAlias(_)) => {
-                (STATUS_DRIFT, Some("ambiguous_alias"), None, Vec::new())
-            }
-        };
-        Self {
+impl<'eval> JsonEntryItem<'eval> {
+    fn from_file_eval(eval: &'eval FileEvaluation) -> Self {
+        let mut item = Self {
             rel_path: eval.rel_path.as_str(),
             state_key: eval.state_key.as_str(),
-            status,
-            reason,
-            parse_error,
-            diffs,
+            status: STATUS_CLEAN,
+            reason: None,
+            parse_error: None,
+            diffs: Vec::new(),
+        };
+        match &eval.outcome {
+            FileOutcome::Clean => item.status = STATUS_CLEAN,
+            FileOutcome::Chmod { .. } => item.status = "chmod",
+            FileOutcome::Create => item.status = "create",
+            FileOutcome::Update => item.status = "update",
+            FileOutcome::RetireSymlink => item.status = "retire_symlink",
+            FileOutcome::Reset { .. } => item.status = STATUS_RESET,
+            FileOutcome::Drift(detail) => item.apply_drift_detail(detail),
+        }
+        item
+    }
+
+    fn from_orphan_eval(eval: &'eval OrphanEvaluation) -> Self {
+        let mut item = Self {
+            rel_path: eval.rel_path.as_str(),
+            state_key: eval.state_key.as_str(),
+            status: STATUS_CLEAN,
+            reason: None,
+            parse_error: None,
+            diffs: Vec::new(),
+        };
+        match &eval.outcome {
+            OrphanOutcome::PartialRetired => item.status = "partial_retired",
+            OrphanOutcome::AbsentOrSymlink => item.status = "absent_or_symlink",
+            OrphanOutcome::CleanWholeFile => item.status = "clean_whole_file",
+            OrphanOutcome::Reset { .. } => item.status = STATUS_RESET,
+            OrphanOutcome::Drift(detail) => item.apply_drift_detail(detail),
+        }
+        item
+    }
+
+    fn apply_drift_detail(&mut self, detail: &'eval DriftDetail) {
+        self.status = STATUS_DRIFT;
+        match detail {
+            DriftDetail::Structural(entries) => {
+                self.diffs = entries.iter().map(JsonDiffItem::from_entry).collect();
+            }
+            DriftDetail::ParseError(message) => {
+                self.reason = Some("parse_error");
+                self.parse_error = Some(message.as_str());
+            }
+            DriftDetail::AmbiguousAlias(_) => {
+                self.reason = Some("ambiguous_alias");
+            }
         }
     }
 }
@@ -180,6 +214,7 @@ mod tests {
                     },
                 }])),
             }],
+            orphans: Vec::new(),
         };
 
         let rendered = render_json_report(&report).unwrap();
@@ -216,6 +251,7 @@ mod tests {
                     outcome: FileOutcome::RetireSymlink,
                 },
             ],
+            orphans: Vec::new(),
         };
 
         let rendered = render_json_report(&report).unwrap();
@@ -223,5 +259,39 @@ mod tests {
         assert_eq!(parsed["files"][0]["status"], "create");
         assert_eq!(parsed["files"][1]["status"], "update");
         assert_eq!(parsed["files"][2]["status"], "retire_symlink");
+    }
+
+    #[test]
+    fn json_report_renders_orphan_outcomes_and_parse_errors() {
+        let report = EvaluationReport {
+            command: CommandKind::Check,
+            exit_code: ExitCode::Drift,
+            dry_run: false,
+            home_dir: PathBuf::from("/home/alice"),
+            state_dir: PathBuf::from("/home/alice/.local/state/cohabity"),
+            remediation_command: "cohabity reset".to_owned(),
+            files: Vec::new(),
+            orphans: vec![
+                OrphanEvaluation {
+                    rel_path: RelPath::parse("partial.json").unwrap(),
+                    state_key: StateKey::parse("p").unwrap(),
+                    outcome: OrphanOutcome::PartialRetired,
+                },
+                OrphanEvaluation {
+                    rel_path: RelPath::parse("broken.json").unwrap(),
+                    state_key: StateKey::parse("b").unwrap(),
+                    outcome: OrphanOutcome::Drift(DriftDetail::ParseError(
+                        "unexpected EOF".to_owned(),
+                    )),
+                },
+            ],
+        };
+
+        let rendered = render_json_report(&report).unwrap();
+        let parsed: JsonValue = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["orphans"][0]["status"], "partial_retired");
+        assert_eq!(parsed["orphans"][1]["status"], "drift");
+        assert_eq!(parsed["orphans"][1]["reason"], "parse_error");
+        assert_eq!(parsed["orphans"][1]["parse_error"], "unexpected EOF");
     }
 }

@@ -80,6 +80,20 @@ impl RelPath {
             },
         )
     }
+
+    /// Returns `true` when both paths name the same target or one is an ancestor of the other.
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self == other
+            || is_strict_path_prefix(self.as_str(), other.as_str())
+            || is_strict_path_prefix(other.as_str(), self.as_str())
+    }
+}
+
+fn is_strict_path_prefix(ancestor: &str, candidate: &str) -> bool {
+    candidate
+        .strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Validated baseline state key matching `\A[A-Za-z0-9][A-Za-z0-9._-]*\Z`.
@@ -535,7 +549,6 @@ mod tests {
                 .is_err()
         );
     }
-
     #[test]
     fn relative_dir_normalizer_strips_curdir_and_rejects_escapes() {
         assert_eq!(
@@ -547,5 +560,17 @@ mod tests {
         assert!(normalize_lexical_relative_dir(Path::new("")).is_err());
         assert!(normalize_lexical_relative_dir(Path::new("./.")).is_err());
         assert!(normalize_lexical_relative_dir(Path::new("../state")).is_err());
+    }
+
+    #[test]
+    fn rel_path_overlaps_matches_ancestors_without_partial_segment_false_positives() {
+        let dir = RelPath::parse("a").unwrap();
+        let nested = RelPath::parse("a/b.json").unwrap();
+        let sibling_prefix = RelPath::parse("ab/b.json").unwrap();
+
+        assert!(dir.overlaps(&dir));
+        assert!(dir.overlaps(&nested));
+        assert!(nested.overlaps(&dir));
+        assert!(!dir.overlaps(&sibling_prefix));
     }
 }

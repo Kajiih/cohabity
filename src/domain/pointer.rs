@@ -275,6 +275,14 @@ impl TargetDomain {
     pub const fn alias_mode(&self) -> AliasMode {
         self.alias_mode
     }
+
+    /// Returns `true` when ownership covers only document root `""` with zero runtime holes.
+    #[must_use]
+    pub fn is_whole_file(&self) -> bool {
+        self.runtime_paths.is_empty()
+            && self.guarded_paths.len() == 1
+            && self.guarded_paths[0].segments().is_empty()
+    }
 }
 
 /// Incremental RFC 6901 pointer builder avoiding ad-hoc string escaping across modules.

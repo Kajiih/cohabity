@@ -68,6 +68,52 @@ pub enum InspectedTarget {
     },
 }
 
+/// Canonical on-disk slot identity `(anchor_dev, anchor_ino, tail)` detecting symlinked aliases.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PhysicalTargetKey {
+    /// Backing device ID (`st_dev`) of the deepest existing ancestor directory.
+    pub anchor_dev: u64,
+    /// Backing inode number (`st_ino`) of the deepest existing ancestor directory.
+    pub anchor_ino: u64,
+    /// Remaining relative path segments beneath the anchor directory.
+    pub tail: String,
+}
+
+impl PhysicalTargetKey {
+    /// Returns the physical slot key for this target's sibling backup (`<tail><backupSuffix>`).
+    #[must_use]
+    pub fn with_backup_suffix(&self, suffix: &BackupSuffix) -> Self {
+        Self {
+            anchor_dev: self.anchor_dev,
+            anchor_ino: self.anchor_ino,
+            tail: suffix.backup_leaf(&self.tail),
+        }
+    }
+}
+
+/// Both physical slot identity and symlink-resolved home-relative path of an inspected target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTargetLocation {
+    /// Physical anchor directory + remaining tail segments.
+    pub physical: PhysicalTargetKey,
+    /// Relative path beneath `--home` after resolving any intra-home ancestor symlinks.
+    pub resolved_rel: RelPath,
+}
+
+/// Live filesystem inspection result for a retired whole-file baseline target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrphanLiveTarget {
+    /// Retired whole-file target is already absent or replaced by any leaf symlink.
+    AbsentOrSymlink,
+    /// Retired whole-file target is a regular file with raw bytes and CAS token.
+    Regular {
+        /// Exact raw file bytes read under `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`.
+        bytes: Vec<u8>,
+        /// Captured CAS token.
+        token: FileToken,
+    },
+}
+
 /// Exact `0600` pre-reset backup payload written only when discarding real drift.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupWrite {
@@ -122,6 +168,15 @@ pub enum TargetOp {
         /// Desired file mode.
         mode: FileMode,
     },
+    /// Remove a retired whole-file regular target verified by `expected`, backing up drift if present.
+    UnlinkRegular {
+        /// Target path beneath `--home`.
+        rel_path: RelPath,
+        /// Expected `(dev, ino, sha256)` CAS precondition.
+        expected: FileToken,
+        /// Present only on drifted or unparseable orphan `reset`; always `None` on clean `apply`.
+        backup: Option<BackupWrite>,
+    },
 }
 
 impl TargetOp {
@@ -132,7 +187,8 @@ impl TargetOp {
             Self::Create { rel_path, .. }
             | Self::RetireSymlink { rel_path, .. }
             | Self::ReplaceRegular { rel_path, .. }
-            | Self::ChmodRegular { rel_path, .. } => rel_path,
+            | Self::ChmodRegular { rel_path, .. }
+            | Self::UnlinkRegular { rel_path, .. } => rel_path,
         }
     }
 
@@ -144,9 +200,9 @@ impl TargetOp {
             Self::RetireSymlink { expected_link, .. } => TargetToken::Symlink {
                 link_target: expected_link.clone(),
             },
-            Self::ReplaceRegular { expected, .. } | Self::ChmodRegular { expected, .. } => {
-                TargetToken::Regular(expected.clone())
-            }
+            Self::ReplaceRegular { expected, .. }
+            | Self::ChmodRegular { expected, .. }
+            | Self::UnlinkRegular { expected, .. } => TargetToken::Regular(expected.clone()),
         }
     }
 }

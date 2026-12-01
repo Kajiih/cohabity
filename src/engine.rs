@@ -2,20 +2,20 @@
 
 architecture_component!(Engine);
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::path::Path;
 
 use crate::codec::{self, CodecError, decode_baseline};
-use crate::domain::{Manifest, RelPath};
+use crate::domain::{BaselineRecord, Manifest, RelPath, StateKey};
 use crate::plan::{
     EvaluationReport, LoadedSnapshot, PlanCommand, PlanError, PlanOutcome, PlanRequest, ResetScope,
-    plan_reconciliation,
+    plan_reconciliation, validate_reset_targets,
 };
 use crate::store::{
     ConfinedHome, LockedTxnStore, ReadOnlyStore, StateDirLocation, StoreError, classify_state_dir,
-    inspect_target_in_home, read_external_text, verify_home_dir,
+    inspect_orphan_target_in_home, inspect_target_in_home, read_external_text, verify_home_dir,
 };
 
 /// Verified `--home` handle paired with its loaded manifest so downstream execution reuses confinement state.
@@ -112,7 +112,11 @@ where
 
     let manifest = session.manifest();
     let home = &session.home;
-    let state_location: StateDirLocation = classify_state_dir(home, &request.state_dir)?;
+    let state_location = classify_state_dir(home, &request.state_dir)?;
+    let state_dir_under_home = match &state_location {
+        StateDirLocation::UnderHome(rel_path) => Some(rel_path.clone()),
+        StateDirLocation::External(_) => None,
+    };
 
     if request.command.is_read_only() {
         let ro_store = ReadOnlyStore::try_open(home, &state_location)?;
@@ -120,19 +124,27 @@ where
             manifest,
             home,
             ro_store.raw_baselines(),
+            state_dir_under_home,
             &mut should_interrupt,
         )?;
         let outcome = plan_reconciliation(manifest, request, &snapshot)?;
         return Ok(outcome.into_report());
     }
 
-    validate_mutating_reset_targets(manifest, &request.command)?;
+    validate_mutating_reset_targets(
+        manifest,
+        home,
+        &state_location,
+        &request.command,
+        &mut should_interrupt,
+    )?;
 
     let txn_store = LockedTxnStore::acquire_locked(home, &state_location, &mut should_interrupt)?;
     let snapshot = build_snapshot(
         manifest,
         home,
         txn_store.raw_baselines(),
+        state_dir_under_home,
         &mut should_interrupt,
     )?;
     let outcome = plan_reconciliation(manifest, request, &snapshot)?;
@@ -148,7 +160,10 @@ where
 
 fn validate_mutating_reset_targets(
     manifest: &Manifest,
+    home: &ConfinedHome,
+    state_location: &StateDirLocation,
     command: &PlanCommand,
+    should_interrupt: &mut dyn FnMut() -> bool,
 ) -> Result<(), EngineError> {
     let PlanCommand::Reset {
         scope: ResetScope::Targets(selected),
@@ -157,34 +172,32 @@ fn validate_mutating_reset_targets(
     else {
         return Ok(());
     };
-    for target in selected.as_slice() {
-        if !manifest.files().iter().any(|file| file.rel_path == *target) {
-            return Err(EngineError::Fatal(format!(
-                "unknown reset target `{}` (not present in manifest)",
-                target.as_str()
-            )));
-        }
+
+    if validate_reset_targets(manifest, selected, []).is_ok() {
+        return Ok(());
     }
+
+    let ro_store = ReadOnlyStore::try_open(home, state_location)?;
+    let baselines = decode_all_baselines(ro_store.raw_baselines(), should_interrupt)?;
+    validate_reset_targets(manifest, selected, baselines.values())?;
     Ok(())
 }
 
 fn build_snapshot(
     manifest: &Manifest,
     home: &ConfinedHome,
-    raw_baselines: &BTreeMap<crate::domain::StateKey, String>,
+    raw_baselines: &BTreeMap<StateKey, String>,
+    state_dir_under_home: Option<RelPath>,
     should_interrupt: &mut dyn FnMut() -> bool,
 ) -> Result<LoadedSnapshot, EngineError> {
-    let mut baselines = BTreeMap::new();
-    for (state_key, raw_text) in raw_baselines {
-        if should_interrupt() {
-            return Err(EngineError::Interrupted);
-        }
-        let record = decode_baseline(state_key, raw_text)?;
-        baselines.insert(state_key.clone(), record);
-    }
+    let baselines = decode_all_baselines(raw_baselines, should_interrupt)?;
+    let active_paths: BTreeSet<&RelPath> =
+        manifest.files().iter().map(|file| &file.rel_path).collect();
 
     let mut desired_sources = BTreeMap::new();
-    let mut live_targets: BTreeMap<RelPath, _> = BTreeMap::new();
+    let mut live_targets = BTreeMap::new();
+    let mut target_locations = BTreeMap::new();
+
     for file in manifest.files() {
         if should_interrupt() {
             return Err(EngineError::Interrupted);
@@ -193,12 +206,47 @@ fn build_snapshot(
         let inspected =
             inspect_target_in_home(home, &file.rel_path, manifest.retire_symlink_prefixes())?;
         desired_sources.insert(file.rel_path.clone(), desired_text);
-        live_targets.insert(file.rel_path.clone(), inspected);
+        live_targets.insert(file.rel_path.clone(), inspected.target);
+        target_locations.insert(file.rel_path.clone(), inspected.location);
+    }
+
+    let mut orphan_targets = BTreeMap::new();
+    for record in baselines.values() {
+        if should_interrupt() {
+            return Err(EngineError::Interrupted);
+        }
+        if active_paths.contains(&record.rel_path) || !record.domain.is_whole_file() {
+            continue;
+        }
+        if orphan_targets.contains_key(&record.rel_path) {
+            continue;
+        }
+        let inspected = inspect_orphan_target_in_home(home, &record.rel_path)?;
+        orphan_targets.insert(record.rel_path.clone(), inspected.target);
+        target_locations.insert(record.rel_path.clone(), inspected.location);
     }
 
     Ok(LoadedSnapshot {
         desired_sources,
         live_targets,
+        orphan_targets,
+        target_locations,
         baselines,
+        state_dir_under_home,
     })
+}
+
+fn decode_all_baselines(
+    raw_baselines: &BTreeMap<StateKey, String>,
+    should_interrupt: &mut dyn FnMut() -> bool,
+) -> Result<BTreeMap<StateKey, BaselineRecord>, EngineError> {
+    let mut baselines = BTreeMap::new();
+    for (state_key, raw_text) in raw_baselines {
+        if should_interrupt() {
+            return Err(EngineError::Interrupted);
+        }
+        let record = decode_baseline(state_key, raw_text)?;
+        baselines.insert(state_key.clone(), record);
+    }
+    Ok(baselines)
 }

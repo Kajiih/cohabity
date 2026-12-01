@@ -5,84 +5,100 @@ use std::collections::BTreeMap;
 use crate::codec::{self, encode_baseline};
 use crate::diff::diff_trees;
 use crate::domain::{
-    BackupWrite, BaselineRecord, BaselineWrite, CommitBatch, ConfigFormat, ExitCode, FileToken,
+    BackupWrite, BaselineRecord, BaselineWrite, CommitBatch, ConfigFormat, FileToken,
     InspectedTarget, Manifest, ManifestFile, RelPath, TargetOp, Val,
 };
 use crate::optic::OwnershipOptic;
 
-use super::batch::{
-    LiveProjection, parse_and_project_live, validate_manifest_collisions, validate_reset_selectors,
-};
+use super::batch::{LiveProjection, parse_and_project_live};
 use super::model::{
-    DriftDetail, EvaluationReport, FileEvaluation, FileOutcome, LoadedSnapshot, PlanCommand,
-    PlanError, PlanOutcome, PlanRequest,
+    DriftDetail, FileEvaluation, FileOutcome, LoadedSnapshot, PlanCommand, PlanError,
 };
 
-/// Evaluates every manifest entry upfront and stages atomic writes only when permitted.
-pub fn plan_reconciliation(
-    manifest: &Manifest,
-    request: &PlanRequest,
+/// Validated desired document and compiled optic cached across preflight and evaluation.
+pub(super) struct PreparedDesired<'manifest> {
+    pub(super) file: &'manifest ManifestFile,
+    pub(super) optic: OwnershipOptic,
+    pub(super) desired_tree: Val,
+    pub(super) desired_projection: Val,
+}
+
+/// Pre-parses and validates every active manifest entry's desired file upfront (`Invariant I2`).
+pub(super) fn validate_all_desired<'manifest>(
+    manifest: &'manifest Manifest,
     snapshot: &LoadedSnapshot,
-) -> Result<PlanOutcome, PlanError> {
-    validate_manifest_collisions(manifest)?;
-    validate_reset_selectors(manifest, &request.command)?;
-    let prepared_entries = validate_all_desired(manifest, snapshot)?;
+) -> Result<Vec<PreparedDesired<'manifest>>, PlanError> {
+    let files = manifest.files();
+    let mut prepared = Vec::with_capacity(files.len());
+    for file in files {
+        let label = file.rel_path.as_str();
+        let desired_text = snapshot
+            .desired_sources
+            .get(&file.rel_path)
+            .ok_or_else(|| {
+                PlanError::MissingSnapshotData(format!(
+                    "missing loaded desired source for `{label}`"
+                ))
+            })?;
+        let desired_tree = codec::parse(file.format, desired_text).map_err(|error| {
+            PlanError::InvalidDesired(format!("invalid desired config for `{label}`: {error}"))
+        })?;
+        let optic = OwnershipOptic::from_domain(&file.domain);
+        optic.validate_desired(&desired_tree).map_err(|error| {
+            PlanError::InvalidDesired(format!("desired config `{label}` violates I2: {error}"))
+        })?;
+        let desired_projection = optic.get(&desired_tree).map_err(|error| {
+            PlanError::InvalidDesired(format!("invalid desired config for `{label}`: {error}"))
+        })?;
+        prepared.push(PreparedDesired {
+            file,
+            optic,
+            desired_tree,
+            desired_projection,
+        });
+    }
+    Ok(prepared)
+}
 
-    let by_rel_path: BTreeMap<&RelPath, &BaselineRecord> = snapshot
-        .baselines
-        .values()
-        .map(|record| (&record.rel_path, record))
-        .collect();
+/// Result of evaluating all selected active manifest entries.
+pub(super) struct ActiveEvaluationBatch {
+    pub(super) evaluations: Vec<FileEvaluation>,
+    pub(super) saw_drift: bool,
+}
 
-    let mut batch = CommitBatch::default();
+/// Evaluates selected active manifest entries against inspected live targets and matched baselines.
+pub(super) fn evaluate_active_targets(
+    manifest: &Manifest,
+    command: &PlanCommand,
+    prepared_entries: &[PreparedDesired<'_>],
+    snapshot: &LoadedSnapshot,
+    active_by_rel_path: &BTreeMap<&RelPath, &BaselineRecord>,
+    batch: &mut CommitBatch,
+) -> Result<ActiveEvaluationBatch, PlanError> {
     let mut evaluations = Vec::new();
     let mut saw_drift = false;
     let mut evaluator = ActiveEvaluator {
         manifest,
-        is_reset: matches!(request.command, PlanCommand::Reset { .. }),
-        batch: &mut batch,
+        is_reset: matches!(command, PlanCommand::Reset { .. }),
+        batch,
     };
 
-    for prepared in &prepared_entries {
-        if !request.command.selects_rel_path(&prepared.file.rel_path) {
+    for prepared in prepared_entries {
+        if !command.selects_rel_path(&prepared.file.rel_path) {
             continue;
         }
-        let baseline_match = find_matching_baseline(prepared.file, snapshot, &by_rel_path);
-        let evaluation = evaluator.evaluate_target(prepared, snapshot, baseline_match)?;
+        let existing_baseline = active_by_rel_path.get(&prepared.file.rel_path).copied();
+        let evaluation = evaluator.evaluate_target(prepared, snapshot, existing_baseline)?;
         if matches!(evaluation.outcome, FileOutcome::Drift(_)) {
             saw_drift = true;
         }
         evaluations.push(evaluation);
     }
 
-    let exit_code = match request.command {
-        PlanCommand::Status => ExitCode::Clean,
-        PlanCommand::Check | PlanCommand::Apply { .. } | PlanCommand::Reset { .. } => {
-            if saw_drift {
-                ExitCode::Drift
-            } else {
-                ExitCode::Clean
-            }
-        }
-    };
-
-    let report = EvaluationReport {
-        command: request.command.command_kind(),
-        exit_code,
-        dry_run: request.command.is_dry_run(),
-        home_dir: request.home_dir.clone(),
-        state_dir: request.state_dir.clone(),
-        remediation_command: manifest.remediation_command().to_owned(),
-        files: evaluations,
-    };
-
-    if request.command.is_read_only() {
-        return Ok(PlanOutcome::ReadOnly(report));
-    }
-    if exit_code == ExitCode::Drift {
-        return Ok(PlanOutcome::HaltedDrift(report));
-    }
-    Ok(PlanOutcome::Commit { report, batch })
+    Ok(ActiveEvaluationBatch {
+        evaluations,
+        saw_drift,
+    })
 }
 
 struct ActiveEvaluator<'a> {
@@ -343,60 +359,6 @@ impl ActiveEvaluator<'_> {
     }
 }
 
-struct PreparedDesired<'manifest> {
-    file: &'manifest ManifestFile,
-    optic: OwnershipOptic,
-    desired_tree: Val,
-    desired_projection: Val,
-}
-
-fn validate_all_desired<'manifest>(
-    manifest: &'manifest Manifest,
-    snapshot: &LoadedSnapshot,
-) -> Result<Vec<PreparedDesired<'manifest>>, PlanError> {
-    let files = manifest.files();
-    let mut prepared = Vec::with_capacity(files.len());
-    for file in files {
-        let label = file.rel_path.as_str();
-        let desired_text = snapshot
-            .desired_sources
-            .get(&file.rel_path)
-            .ok_or_else(|| {
-                PlanError::MissingSnapshotData(format!(
-                    "missing loaded desired source for `{label}`"
-                ))
-            })?;
-        let desired_tree = codec::parse(file.format, desired_text).map_err(|error| {
-            PlanError::InvalidDesired(format!("invalid desired config for `{label}`: {error}"))
-        })?;
-        let optic = OwnershipOptic::from_domain(&file.domain);
-        optic.validate_desired(&desired_tree).map_err(|error| {
-            PlanError::InvalidDesired(format!("desired config `{label}` violates I2: {error}"))
-        })?;
-        let desired_projection = optic.get(&desired_tree).map_err(|error| {
-            PlanError::InvalidDesired(format!("invalid desired config for `{label}`: {error}"))
-        })?;
-        prepared.push(PreparedDesired {
-            file,
-            optic,
-            desired_tree,
-            desired_projection,
-        });
-    }
-    Ok(prepared)
-}
-
-fn find_matching_baseline<'a>(
-    file: &ManifestFile,
-    snapshot: &'a LoadedSnapshot,
-    by_rel_path: &BTreeMap<&RelPath, &'a BaselineRecord>,
-) -> Option<&'a BaselineRecord> {
-    snapshot
-        .baselines
-        .get(&file.state_key)
-        .or_else(|| by_rel_path.get(&file.rel_path).copied())
-}
-
 fn compatible_base_projection(
     existing_baseline: Option<&BaselineRecord>,
     file: &ManifestFile,
@@ -447,10 +409,11 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        AliasMode, BackupSuffix, DesiredSourcePath, FileMode, GuardedPath, RuntimePath, StateKey,
-        TargetDomain,
+        AliasMode, BackupSuffix, DesiredSourcePath, FileMode, GuardedPath, PhysicalTargetKey,
+        ResolvedTargetLocation, RuntimePath, StateKey, TargetDomain,
     };
-    use crate::plan::model::{CommandKind, ResetScope};
+    use crate::plan::model::{CommandKind, PlanOutcome, PlanRequest, ResetScope};
+    use crate::plan::plan_reconciliation;
 
     fn test_manifest(rel_path: &str, octal_mode: &str, create_if_missing: bool) -> Manifest {
         let domain = TargetDomain::new(
@@ -485,10 +448,21 @@ mod tests {
         baselines: BTreeMap<StateKey, BaselineRecord>,
     ) -> LoadedSnapshot {
         let rel = RelPath::parse(rel_path).unwrap();
+        let location = ResolvedTargetLocation {
+            physical: PhysicalTargetKey {
+                anchor_dev: 1,
+                anchor_ino: 1,
+                tail: rel_path.to_owned(),
+            },
+            resolved_rel: rel.clone(),
+        };
         LoadedSnapshot {
             desired_sources: BTreeMap::from([(rel.clone(), desired.to_owned())]),
-            live_targets: BTreeMap::from([(rel, inspected)]),
+            live_targets: BTreeMap::from([(rel.clone(), inspected)]),
+            orphan_targets: BTreeMap::new(),
+            target_locations: BTreeMap::from([(rel, location)]),
             baselines,
+            state_dir_under_home: None,
         }
     }
 

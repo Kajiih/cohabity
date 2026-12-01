@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use crate::diff::DiffEntry;
 use crate::domain::{
-    AmbiguousAlias, BaselineRecord, CommitBatch, ExitCode, FileMode, InspectedTarget, RelPath,
-    StateKey,
+    AmbiguousAlias, BaselineRecord, CommitBatch, ExitCode, FileMode, InspectedTarget,
+    OrphanLiveTarget, RelPath, ResolvedTargetLocation, StateKey,
 };
 
 /// Subcommand discriminator used across planning, reporting, and fatal envelopes.
@@ -55,8 +55,7 @@ impl NonEmptyRelPaths {
     pub fn contains(&self, target: &RelPath) -> bool {
         self.0.contains(target)
     }
-
-    /// Returns the validated slice of relative target paths.
+    /// Returns all normalized target selectors in preservation order.
     #[must_use]
     pub fn as_slice(&self) -> &[RelPath] {
         &self.0
@@ -158,10 +157,16 @@ pub struct PlanRequest {
 pub struct LoadedSnapshot {
     /// Raw desired configuration texts keyed by target [`RelPath`].
     pub desired_sources: BTreeMap<RelPath, String>,
-    /// Live target inspection results keyed by [`RelPath`].
+    /// Live active target inspection results keyed by [`RelPath`].
     pub live_targets: BTreeMap<RelPath, InspectedTarget>,
+    /// Live retired whole-file orphan inspection results keyed by [`RelPath`].
+    pub orphan_targets: BTreeMap<RelPath, OrphanLiveTarget>,
+    /// Resolved physical slots and symlink-expanded paths for active and whole-file orphan entries.
+    pub target_locations: BTreeMap<RelPath, ResolvedTargetLocation>,
     /// Validated existing baseline records keyed by [`StateKey`].
     pub baselines: BTreeMap<StateKey, BaselineRecord>,
+    /// Home-relative path to `<stateDir>` when `<stateDir>` resides beneath `--home`.
+    pub state_dir_under_home: Option<RelPath>,
 }
 
 /// Typed root cause for non-clean drift outcomes.
@@ -211,6 +216,35 @@ pub struct FileEvaluation {
     pub outcome: FileOutcome,
 }
 
+/// Outcome classified for one retired baseline entry no longer matched in `manifest.files`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrphanOutcome {
+    /// Partial-file orphan metadata dropped while leaving the live target intact.
+    PartialRetired,
+    /// Retired whole-file target was already missing or replaced by a symlink.
+    AbsentOrSymlink,
+    /// Retired whole-file regular target matched `Base` cleanly and was queued for removal.
+    CleanWholeFile,
+    /// Retired whole-file regular target diverged from `Base` or failed parsing.
+    Drift(DriftDetail),
+    /// Whole-file orphan queued for explicit `reset` removal (`0600` backup written if drifted).
+    Reset {
+        /// `true` when raw live bytes will be written to a `0600` backup first.
+        backed_up: bool,
+    },
+}
+
+/// Report item produced for one retired orphan baseline record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanEvaluation {
+    /// Target path formerly tracked by this retired baseline.
+    pub rel_path: RelPath,
+    /// Baseline key retiring from `<stateDir>/baselines`.
+    pub state_key: StateKey,
+    /// Evaluated retirement outcome.
+    pub outcome: OrphanOutcome,
+}
+
 /// Structured evaluation report rendered by `Report`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvaluationReport {
@@ -226,8 +260,10 @@ pub struct EvaluationReport {
     pub state_dir: PathBuf,
     /// Remediation prefix configured in the manifest.
     pub remediation_command: String,
-    /// Evaluated manifest entries in deterministic order.
+    /// Evaluated active manifest entries in deterministic order.
     pub files: Vec<FileEvaluation>,
+    /// Evaluated retired orphan baseline entries in deterministic order.
+    pub orphans: Vec<OrphanEvaluation>,
 }
 
 /// Algebraic outcome guaranteeing zero disk mutation batch when read-only or halted.
@@ -265,7 +301,7 @@ pub enum PlanError {
     InvalidDesired(String),
     /// Manifest paths or backup suffixes collide across managed targets.
     Collision(String),
-    /// Explicit reset selector did not match any managed manifest entry.
+    /// Explicit reset selector did not match any managed manifest entry or retired whole-file baseline.
     UnknownResetTarget(String),
     /// Canonical document or baseline serialization failed.
     Serialization(String),
