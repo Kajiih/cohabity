@@ -10,7 +10,9 @@ use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
 use crate::domain::{FiniteF64, IntVal, Val};
 
+use super::CodecError;
 const MAX_DEPTH_ERROR_REASON: &str = "nesting depth exceeds maximum allowed depth";
+const TEMPORAL_UNSUPPORTED_ERROR: &str = "temporal values are not supported in";
 
 /// Deserializes untrusted `serde` streams directly into [`Val`] under depth/node budgets without
 /// echoing source slices or scalar values on failure.
@@ -180,7 +182,7 @@ struct ZeroLeakStringVisitor<'budget> {
     seed_reason: &'budget Cell<Option<&'static str>>,
 }
 
-impl Visitor<'_> for ZeroLeakStringVisitor<'_> {
+impl<'de> Visitor<'de> for ZeroLeakStringVisitor<'_> {
     type Value = String;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -218,6 +220,18 @@ impl Visitor<'_> for ZeroLeakStringVisitor<'_> {
     fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
         self.reject_non_string()
     }
+
+    fn visit_bytes<E: de::Error>(self, _value: &[u8]) -> Result<Self::Value, E> {
+        self.reject_non_string()
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _seq: A) -> Result<Self::Value, A::Error> {
+        self.reject_non_string()
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, _map: A) -> Result<Self::Value, A::Error> {
+        self.reject_non_string()
+    }
 }
 
 impl ZeroLeakStringVisitor<'_> {
@@ -227,6 +241,28 @@ impl ZeroLeakStringVisitor<'_> {
             self.seed_reason.set(Some(REASON));
         }
         Err(de::Error::custom(REASON))
+    }
+}
+
+/// Validates that `value` contains no TOML-only [`Val::Datetime`] nodes before JSON/YAML emission.
+pub fn ensure_no_temporal(value: &Val, format_label: &str) -> Result<(), CodecError> {
+    match value {
+        Val::Datetime(_) => Err(CodecError::Serialize(format!(
+            "{TEMPORAL_UNSUPPORTED_ERROR} {format_label}"
+        ))),
+        Val::Array(items) => {
+            for item in items {
+                ensure_no_temporal(item, format_label)?;
+            }
+            Ok(())
+        }
+        Val::Map(entries) => {
+            for item in entries.values() {
+                ensure_no_temporal(item, format_label)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -241,6 +277,9 @@ impl Serialize for ValEncodable<'_> {
             Val::Int(int_val) => serialize_int(int_val.as_i128(), serializer),
             Val::Float(float_val) => serializer.serialize_f64(float_val.get()),
             Val::String(text) => serializer.serialize_str(text),
+            Val::Datetime(_) => Err(ser::Error::custom(format!(
+                "{TEMPORAL_UNSUPPORTED_ERROR} serializer output"
+            ))),
             Val::Array(items) => {
                 let mut seq = serializer.serialize_seq(Some(items.len()))?;
                 for item in items {
@@ -270,7 +309,6 @@ fn serialize_int<S: Serializer>(raw: i128, serializer: S) -> Result<S::Ok, S::Er
         "integer value exceeds 64-bit encoding bounds",
     ))
 }
-
 /// Converts a domain [`Val`] into a `serde_json::Value` for JSON emission and diff previews.
 #[must_use]
 pub fn to_json_value(value: &Val) -> JsonValue {
@@ -282,6 +320,7 @@ pub fn to_json_value(value: &Val) -> JsonValue {
             JsonNumber::from_f64(float_val.get()).map_or(JsonValue::Null, JsonValue::Number)
         }
         Val::String(text) => JsonValue::String(text.clone()),
+        Val::Datetime(temporal) => JsonValue::String(temporal.as_str().to_owned()),
         Val::Array(items) => JsonValue::Array(items.iter().map(to_json_value).collect()),
         Val::Map(entries) => {
             let mut object = JsonMap::with_capacity(entries.len());

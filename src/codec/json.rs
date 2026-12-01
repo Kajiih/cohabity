@@ -8,7 +8,7 @@ use serde_json::{Deserializer, Value as JsonValue};
 
 use crate::domain::Val;
 
-use super::seed::{ValEncodable, ValSeed};
+use super::seed::{ValEncodable, ValSeed, ensure_no_temporal};
 use super::{CodecError, MAX_NESTING_DEPTH, MAX_VALUE_NODES, UTF8_BOM};
 
 /// Parses strict RFC 8259 JSON with optional leading UTF-8 BOM under default depth/node caps.
@@ -38,6 +38,7 @@ pub fn parse_with_limits(raw: &str, max_depth: usize, max_nodes: usize) -> Resul
 
 /// Serializes `value` as 2-space pretty RFC 8259 JSON terminated by a newline zero-copy.
 pub fn emit(value: &Val) -> Result<String, CodecError> {
+    ensure_no_temporal(value, "JSON")?;
     emit_serializable(&ValEncodable(value))
 }
 

@@ -177,6 +177,9 @@ const fn display_pointer(pointer: &str) -> &str {
 }
 
 fn format_preview(value: &Val) -> String {
+    if let Val::Datetime(temporal) = value {
+        return truncate_preview(temporal.as_str(), PREVIEW_CHAR_LIMIT);
+    }
     let single_line = serde_json::to_string(&to_json_value(value))
         .unwrap_or_else(|_| "<unrenderable>".to_owned());
     truncate_preview(&single_line, PREVIEW_CHAR_LIMIT)
@@ -298,7 +301,6 @@ mod tests {
             )
         );
     }
-
     #[test]
     fn truncates_preview_strictly_at_88_chars() {
         let under_limit = "a".repeat(88);
@@ -333,7 +335,6 @@ mod tests {
         assert!(rendered.contains("  ~ <root>: expected 1, live has 2"));
         assert!(rendered.contains("cohabity reset 'dir with space/it'\\''s.json'"));
     }
-
     #[test]
     fn renders_double_dash_before_remediation_targets_starting_with_hyphen() {
         let diff = DiffEntry {
@@ -361,5 +362,19 @@ mod tests {
 
         let rendered = render_plain(&report);
         assert!(rendered.contains("Run `cohabity reset -- -dash.json '-spaced dash.json'`"));
+    }
+
+    #[test]
+    fn renders_unquoted_temporal_diff_preview_distinct_from_plain_string() {
+        use crate::domain::{Temporal, TemporalKind};
+
+        let temporal = Val::Datetime(Temporal::new(
+            TemporalKind::LocalDate,
+            "2026-11-30".to_owned(),
+        ));
+        let plain_text = Val::String("2026-11-30".to_owned());
+
+        assert_eq!(format_preview(&temporal), "2026-11-30");
+        assert_eq!(format_preview(&plain_text), "\"2026-11-30\"");
     }
 }

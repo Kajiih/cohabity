@@ -7,6 +7,9 @@ use thiserror::Error;
 const DEFAULT_BACKUP_SUFFIX: &str = ".cohabity-old";
 const OWNER_RW_MASK: u32 = 0o600;
 const FORMAT_JSON_LABEL: &str = "json";
+const FORMAT_JSONC_LABEL: &str = "jsonc";
+const FORMAT_TOML_LABEL: &str = "toml";
+const FORMAT_YAML_LABEL: &str = "yaml";
 
 /// Errors produced when validating relative paths, modes, keys, or target selectors.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -311,6 +314,12 @@ impl FileMode {
 pub enum ConfigFormat {
     /// Strict RFC 8259 JSON.
     Json,
+    /// JSON with comments (`//`, `/* ... */`) and trailing commas (`JSONC`).
+    Jsonc,
+    /// `TOML v1.0.0` preserving native temporal types.
+    Toml,
+    /// `YAML 1.2` Core Schema.
+    Yaml,
 }
 
 impl ConfigFormat {
@@ -318,8 +327,11 @@ impl ConfigFormat {
     pub fn parse(raw: &str) -> Result<Self, DomainPathError> {
         match raw {
             FORMAT_JSON_LABEL => Ok(Self::Json),
+            FORMAT_JSONC_LABEL => Ok(Self::Jsonc),
+            FORMAT_TOML_LABEL => Ok(Self::Toml),
+            FORMAT_YAML_LABEL => Ok(Self::Yaml),
             other => Err(DomainPathError::Validation(format!(
-                "unsupported format `{other}`; currently supported: `{FORMAT_JSON_LABEL}`"
+                "unsupported format `{other}`; expected `{FORMAT_JSON_LABEL}`, `{FORMAT_JSONC_LABEL}`, `{FORMAT_TOML_LABEL}`, or `{FORMAT_YAML_LABEL}`"
             ))),
         }
     }
@@ -329,6 +341,9 @@ impl ConfigFormat {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Json => FORMAT_JSON_LABEL,
+            Self::Jsonc => FORMAT_JSONC_LABEL,
+            Self::Toml => FORMAT_TOML_LABEL,
+            Self::Yaml => FORMAT_YAML_LABEL,
         }
     }
 }

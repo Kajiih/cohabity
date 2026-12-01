@@ -4,8 +4,11 @@ architecture_component!(Codec);
 
 mod baseline;
 mod json;
+mod jsonc;
 mod manifest;
 mod seed;
+mod toml;
+mod yaml;
 
 pub use self::baseline::{decode_baseline, encode_baseline};
 pub use self::manifest::parse_manifest;
@@ -55,6 +58,9 @@ impl Error for CodecError {}
 pub fn parse(format: ConfigFormat, input: &str) -> Result<Val, CodecError> {
     match format {
         ConfigFormat::Json => json::parse(input),
+        ConfigFormat::Jsonc => jsonc::parse(input),
+        ConfigFormat::Toml => toml::parse(input),
+        ConfigFormat::Yaml => yaml::parse(input),
     }
 }
 
@@ -62,5 +68,31 @@ pub fn parse(format: ConfigFormat, input: &str) -> Result<Val, CodecError> {
 pub fn emit(format: ConfigFormat, value: &Val) -> Result<String, CodecError> {
     match format {
         ConfigFormat::Json => json::emit(value),
+        ConfigFormat::Jsonc => jsonc::emit(value),
+        ConfigFormat::Toml => toml::emit(value),
+        ConfigFormat::Yaml => yaml::emit(value),
     }
+}
+
+struct LineColumn {
+    line: usize,
+    column: usize,
+}
+
+fn line_column_at(source: &str, byte_offset: usize) -> LineColumn {
+    let clamped = byte_offset.min(source.len());
+    let mut line = 1usize;
+    let mut column = 1usize;
+    for (idx, character) in source.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if character == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    LineColumn { line, column }
 }

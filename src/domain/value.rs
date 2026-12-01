@@ -8,6 +8,10 @@ const LOWER_EXACT_FLOAT_BOUND: f64 = -9_223_372_036_854_775_808.0;
 const UPPER_EXCLUSIVE_FLOAT_BOUND: f64 = 18_446_744_073_709_551_616.0;
 const INT_HASH_DISCRIMINANT: u8 = 2;
 const FLOAT_HASH_DISCRIMINANT: u8 = 3;
+const TEMPORAL_OFFSET_DATETIME: &str = "offset_datetime";
+const TEMPORAL_LOCAL_DATETIME: &str = "local_datetime";
+const TEMPORAL_LOCAL_DATE: &str = "local_date";
+const TEMPORAL_LOCAL_TIME: &str = "local_time";
 
 /// Exact 64-bit integer spanning `i64::MIN..=u64::MAX` without signed/unsigned overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,6 +101,77 @@ impl fmt::Display for FiniteF64 {
     }
 }
 
+/// Kind discriminator for native TOML temporal values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TemporalKind {
+    /// RFC 3339 date and time with UTC offset.
+    OffsetDateTime,
+    /// Local date and time without offset.
+    LocalDateTime,
+    /// Calendar date without time or offset.
+    LocalDate,
+    /// Wall-clock time without date or offset.
+    LocalTime,
+}
+
+impl TemporalKind {
+    /// Parses a serialized temporal kind label.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            TEMPORAL_OFFSET_DATETIME => Some(Self::OffsetDateTime),
+            TEMPORAL_LOCAL_DATETIME => Some(Self::LocalDateTime),
+            TEMPORAL_LOCAL_DATE => Some(Self::LocalDate),
+            TEMPORAL_LOCAL_TIME => Some(Self::LocalTime),
+            _ => None,
+        }
+    }
+
+    /// Returns the wire string representation for serialized baseline records.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OffsetDateTime => TEMPORAL_OFFSET_DATETIME,
+            Self::LocalDateTime => TEMPORAL_LOCAL_DATETIME,
+            Self::LocalDate => TEMPORAL_LOCAL_DATE,
+            Self::LocalTime => TEMPORAL_LOCAL_TIME,
+        }
+    }
+}
+
+/// Pure domain representation of a TOML native temporal value without external crate types.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Temporal {
+    kind: TemporalKind,
+    raw: String,
+}
+
+impl Temporal {
+    /// Wraps a TOML temporal kind and canonical raw string representation.
+    #[must_use]
+    pub const fn new(kind: TemporalKind, raw: String) -> Self {
+        Self { kind, raw }
+    }
+
+    /// Returns the temporal subtype discriminator.
+    #[must_use]
+    pub const fn kind(&self) -> TemporalKind {
+        self.kind
+    }
+
+    /// Returns the raw formatted temporal literal.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+}
+
+impl fmt::Display for Temporal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.raw)
+    }
+}
+
 /// Format-agnostic structured data tree used for 3-way projection, grafting, and diffing.
 #[derive(Debug, Clone)]
 pub enum Val {
@@ -110,6 +185,8 @@ pub enum Val {
     Float(FiniteF64),
     /// UTF-8 string scalar.
     String(String),
+    /// Native TOML temporal value (never equal to plain strings).
+    Datetime(Temporal),
     /// Ordered sequence of nested values.
     Array(Vec<Self>),
     /// Deterministic key-sorted mapping of nested values.
@@ -121,7 +198,12 @@ impl Val {
     #[must_use]
     pub fn nesting_depth(&self) -> usize {
         match self {
-            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::String(_) => 1,
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::String(_)
+            | Self::Datetime(_) => 1,
             Self::Array(items) => 1 + items.iter().map(Self::nesting_depth).max().unwrap_or(0),
             Self::Map(entries) => 1 + entries.values().map(Self::nesting_depth).max().unwrap_or(0),
         }
@@ -131,7 +213,12 @@ impl Val {
     #[must_use]
     pub fn node_count(&self) -> usize {
         match self {
-            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::String(_) => 1,
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::String(_)
+            | Self::Datetime(_) => 1,
             Self::Array(items) => 1 + items.iter().map(Self::node_count).sum::<usize>(),
             Self::Map(entries) => 1 + entries.values().map(Self::node_count).sum::<usize>(),
         }
@@ -150,6 +237,7 @@ impl PartialEq for Val {
                 float_val.to_exact_i128() == Some(int_val.as_i128())
             }
             (Self::String(left), Self::String(right)) => left == right,
+            (Self::Datetime(left), Self::Datetime(right)) => left == right,
             (Self::Array(left), Self::Array(right)) => left == right,
             (Self::Map(left), Self::Map(right)) => left == right,
             _ => false,
@@ -191,6 +279,10 @@ impl Hash for Val {
             Self::Map(entries) => {
                 6u8.hash(state);
                 entries.hash(state);
+            }
+            Self::Datetime(temporal) => {
+                7u8.hash(state);
+                temporal.hash(state);
             }
         }
     }
@@ -246,5 +338,18 @@ mod tests {
         assert!(FiniteF64::new(f64::INFINITY).is_none());
         assert!(FiniteF64::new(f64::NEG_INFINITY).is_none());
         assert!(FiniteF64::new(1.5).is_some());
+    }
+
+    #[test]
+    fn temporal_values_stay_distinct_from_plain_strings() {
+        let timestamp = Val::Datetime(Temporal::new(
+            TemporalKind::LocalDate,
+            "2026-11-30".to_owned(),
+        ));
+        let plain_string = Val::String("2026-11-30".to_owned());
+
+        assert_ne!(timestamp, plain_string);
+        assert_eq!(timestamp, timestamp.clone());
+        assert_ne!(hash_of(&timestamp), hash_of(&plain_string));
     }
 }

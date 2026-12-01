@@ -121,9 +121,12 @@ define_architecture! {
     /// Structural Myers tree diffing with deterministic RFC 6901 pointer output (`diff`).
     Diff => [Domain] (owns_external: ["similar"]),
     /// Format syntax adapters and schema validators isolated from domain logic (`codec`).
-    Codec => [Domain] (owns_external: ["serde", "serde_json"]) (modules: {
+    Codec => [Domain] (owns_external: ["jsonc_parser", "serde", "serde_json", "serde_saphyr", "toml", "toml_datetime"]) (modules: {
         seed     => [],
         json     => [seed],
+        jsonc    => [json],
+        toml     => [],
+        yaml     => [seed],
         manifest => [json],
         baseline => [seed, json],
     }),

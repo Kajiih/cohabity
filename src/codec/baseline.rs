@@ -6,7 +6,7 @@ use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
 use crate::domain::{
     AliasMode, BaselineRecord, ConfigFormat, GuardedPath, RelPath, RuntimePath, StateKey,
-    TargetDomain, Val,
+    TargetDomain, Temporal, TemporalKind, Val,
 };
 
 use super::CodecError;
@@ -15,7 +15,7 @@ use super::seed::to_json_value;
 
 const BASELINE_VERSION: i128 = 1;
 const BASELINE_PARSE_MAX_DEPTH: usize = 128;
-const BASELINE_PARSE_MAX_NODES: usize = 400_000;
+const BASELINE_PARSE_MAX_NODES: usize = 400_128;
 const DECODED_BASE_MAX_DEPTH: usize = 64;
 const DECODED_BASE_MAX_NODES: usize = 100_000;
 const KEY_VERSION: &str = "version";
@@ -27,6 +27,10 @@ const KEY_BASE: &str = "base";
 const KEY_ALIAS_MODE: &str = "alias_mode";
 const KEY_GUARDED_PATHS: &str = "guarded_paths";
 const KEY_RUNTIME_PATHS: &str = "runtime_paths";
+const SENTINEL_MARKER_KEY: &str = "$cohabity";
+const SENTINEL_DATETIME_TAG: &str = "datetime";
+const SENTINEL_KIND_KEY: &str = "kind";
+const SENTINEL_RAW_KEY: &str = "raw";
 
 /// Serializes a validated [`BaselineRecord`] as unwrapped pretty JSON for `<stateKey>.json`.
 pub fn encode_baseline(record: &BaselineRecord) -> Result<Vec<u8>, CodecError> {
@@ -76,7 +80,10 @@ pub fn encode_baseline(record: &BaselineRecord) -> Result<Vec<u8>, CodecError> {
         JsonValue::String(record.format.as_str().to_owned()),
     );
     root.insert(KEY_DOMAIN.to_owned(), JsonValue::Object(domain_obj));
-    root.insert(KEY_BASE.to_owned(), to_json_value(&record.base_projection));
+    root.insert(
+        KEY_BASE.to_owned(),
+        encode_base_val(&record.base_projection),
+    );
 
     let rendered = json::emit_json_value(&JsonValue::Object(root))?;
     Ok(rendered.into_bytes())
@@ -139,12 +146,13 @@ pub fn decode_baseline(expected_key: &StateKey, raw: &str) -> Result<BaselineRec
     })?;
     let domain = decode_domain(&domain_val, expected_key)?;
 
-    let base_projection = entries.remove(KEY_BASE).ok_or_else(|| {
+    let raw_base = entries.remove(KEY_BASE).ok_or_else(|| {
         CodecError::Baseline(format!(
             "baseline `{}` missing `base`",
             expected_key.as_str()
         ))
     })?;
+    let base_projection = decode_base_val(raw_base, expected_key)?;
     if base_projection.nesting_depth() > DECODED_BASE_MAX_DEPTH {
         return Err(CodecError::Baseline(format!(
             "baseline `{}` decoded projection exceeds max nesting depth {DECODED_BASE_MAX_DEPTH}",
@@ -275,6 +283,114 @@ fn require_string_list<'a>(
         .collect()
 }
 
+fn decode_base_val(value: Val, expected_key: &StateKey) -> Result<Val, CodecError> {
+    match value {
+        Val::Array(items) => items
+            .into_iter()
+            .map(|item| decode_base_val(item, expected_key))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Val::Array),
+        Val::Map(entries) => {
+            if entries.contains_key(SENTINEL_MARKER_KEY) {
+                return decode_sentinel_temporal(&entries, expected_key);
+            }
+            let mut decoded = BTreeMap::new();
+            for (raw_key, child_val) in entries {
+                let unescaped = unescape_sentinel_key(raw_key);
+                decoded.insert(unescaped, decode_base_val(child_val, expected_key)?);
+            }
+            Ok(Val::Map(decoded))
+        }
+        other => Ok(other),
+    }
+}
+
+fn decode_sentinel_temporal(
+    entries: &BTreeMap<String, Val>,
+    expected_key: &StateKey,
+) -> Result<Val, CodecError> {
+    let malformed = || {
+        CodecError::Baseline(format!(
+            "baseline `{}` contains malformed temporal marker",
+            expected_key.as_str()
+        ))
+    };
+    if entries.len() != 3 {
+        return Err(malformed());
+    }
+    let Some(Val::String(tag)) = entries.get(SENTINEL_MARKER_KEY) else {
+        return Err(malformed());
+    };
+    if tag != SENTINEL_DATETIME_TAG {
+        return Err(malformed());
+    }
+    let Some(Val::String(kind_text)) = entries.get(SENTINEL_KIND_KEY) else {
+        return Err(malformed());
+    };
+    let Some(kind) = TemporalKind::parse(kind_text) else {
+        return Err(malformed());
+    };
+    let Some(Val::String(raw)) = entries.get(SENTINEL_RAW_KEY) else {
+        return Err(malformed());
+    };
+    Ok(Val::Datetime(Temporal::new(kind, raw.clone())))
+}
+
+fn unescape_sentinel_key(key: String) -> String {
+    if let Some(stripped) = key.strip_prefix('$')
+        && is_sentinel_key(stripped)
+    {
+        return stripped.to_owned();
+    }
+    key
+}
+
+fn encode_base_val(value: &Val) -> JsonValue {
+    match value {
+        Val::Null | Val::Bool(_) | Val::Int(_) | Val::Float(_) | Val::String(_) => {
+            to_json_value(value)
+        }
+        Val::Datetime(temporal) => {
+            let mut marker = JsonMap::new();
+            marker.insert(
+                SENTINEL_MARKER_KEY.to_owned(),
+                JsonValue::String(SENTINEL_DATETIME_TAG.to_owned()),
+            );
+            marker.insert(
+                SENTINEL_KIND_KEY.to_owned(),
+                JsonValue::String(temporal.kind().as_str().to_owned()),
+            );
+            marker.insert(
+                SENTINEL_RAW_KEY.to_owned(),
+                JsonValue::String(temporal.as_str().to_owned()),
+            );
+            JsonValue::Object(marker)
+        }
+        Val::Array(items) => JsonValue::Array(items.iter().map(encode_base_val).collect()),
+        Val::Map(entries) => {
+            let mut object = JsonMap::with_capacity(entries.len());
+            for (key, item) in entries {
+                let encoded_key = escape_sentinel_key(key);
+                object.insert(encoded_key, encode_base_val(item));
+            }
+            JsonValue::Object(object)
+        }
+    }
+}
+
+fn escape_sentinel_key(key: &str) -> String {
+    if is_sentinel_key(key) {
+        format!("${key}")
+    } else {
+        key.to_owned()
+    }
+}
+
+fn is_sentinel_key(key: &str) -> bool {
+    let remainder = key.trim_start_matches('$');
+    remainder == "cohabity" && key.len() > remainder.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,6 +468,55 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         let decoded = decode_baseline(&record.state_key, &text).unwrap();
 
+        assert_eq!(decoded, record);
+    }
+
+    #[test]
+    fn round_trips_temporal_and_escaped_literal_sentinel_map_without_collision() {
+        let user_marker = Val::Map(BTreeMap::from([
+            (
+                SENTINEL_MARKER_KEY.to_owned(),
+                Val::String(SENTINEL_DATETIME_TAG.to_owned()),
+            ),
+            (
+                SENTINEL_KIND_KEY.to_owned(),
+                Val::String("local_date".to_owned()),
+            ),
+            (
+                SENTINEL_RAW_KEY.to_owned(),
+                Val::String("2026-01-01".to_owned()),
+            ),
+        ]));
+        let base_projection = Val::Map(BTreeMap::from([
+            (
+                "ts".to_owned(),
+                Val::Datetime(Temporal::new(
+                    TemporalKind::OffsetDateTime,
+                    "2026-11-30T10:15:00Z".to_owned(),
+                )),
+            ),
+            (
+                "ts_text".to_owned(),
+                Val::String("2026-11-30T10:15:00Z".to_owned()),
+            ),
+            ("user_obj".to_owned(), user_marker),
+        ]));
+        let record = BaselineRecord {
+            rel_path: RelPath::parse("config.toml").unwrap(),
+            state_key: StateKey::parse("toml-cfg").unwrap(),
+            format: ConfigFormat::Toml,
+            domain: TargetDomain::new(
+                vec![GuardedPath::parse("").unwrap()],
+                vec![],
+                AliasMode::None,
+            )
+            .unwrap(),
+            base_projection,
+        };
+
+        let bytes = encode_baseline(&record).unwrap();
+        let decoded =
+            decode_baseline(&record.state_key, std::str::from_utf8(&bytes).unwrap()).unwrap();
         assert_eq!(decoded, record);
     }
 }
