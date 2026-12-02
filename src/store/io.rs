@@ -5,7 +5,9 @@ use std::io::Read as _;
 use std::path::Path;
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, fchmod, fstat, fsync, open, readlinkat};
+use rustix::fs::{
+    AtFlags, FileType, Mode, OFlags, Stat, fchmod, fstat, fsync, open, openat, readlinkat,
+};
 use rustix::process::geteuid;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -14,6 +16,9 @@ use thiserror::Error;
 pub(super) const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const PRIVATE_FILE_MODE: u32 = 0o600;
 const MODE_ALL_BITS_MASK: u32 = 0o7777;
+/// Open-then-create rounds before [`open_or_create_at`] gives up on a name that another
+/// process keeps creating and removing.
+const MAX_OPEN_OR_CREATE_ROUNDS: usize = 8;
 
 /// Storage and POSIX confinement failures.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -264,6 +269,39 @@ pub(super) fn statat_optional(
     }
 }
 
+/// Opens `name` under `dir_fd` with `flags`, creating it with `mode` bits when absent.
+///
+/// Create-or-open is a plain `openat` followed, only when the name is absent, by an
+/// exclusive `openat(O_CREAT | O_EXCL)`, never a single non-exclusive `openat(O_CREAT)`.
+/// Darwin answers that combined call with a spurious `ENOENT` when several callers create
+/// the same name at once, while it answers both split calls correctly. `flags` (access
+/// mode, `O_NOFOLLOW`, `O_NONBLOCK`, `O_CLOEXEC`) apply to both calls, so a symlink at
+/// `name` still fails with `ELOOP` under `O_NOFOLLOW`.
+pub(super) fn open_or_create_at(
+    dir_fd: BorrowedFd<'_>,
+    name: &str,
+    flags: OFlags,
+    mode: u32,
+) -> rustix::io::Result<OwnedFd> {
+    for _ in 0..MAX_OPEN_OR_CREATE_ROUNDS {
+        match openat(dir_fd, name, flags, Mode::empty()) {
+            Err(rustix::io::Errno::NOENT) => {}
+            opened => return opened,
+        }
+        // `EEXIST` means another caller created `name` after the open above; open it next round.
+        match openat(
+            dir_fd,
+            name,
+            flags | OFlags::CREATE | OFlags::EXCL,
+            rustix_mode(mode),
+        ) {
+            Err(rustix::io::Errno::EXIST) => {}
+            created => return created,
+        }
+    }
+    Err(rustix::io::Errno::NOENT)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -301,5 +339,60 @@ mod tests {
         assert!(check_root_ownership_policy(true, 1000, "home").is_err());
         assert!(check_root_ownership_policy(true, 0, "home").is_ok());
         assert!(check_root_ownership_policy(false, 1000, "home").is_ok());
+    }
+
+    const OPEN_FLAGS: OFlags = OFlags::RDWR.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+    fn open_dir(path: &Path) -> OwnedFd {
+        open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn open_or_create_at_creates_an_absent_regular_file() {
+        let dir = tempdir().unwrap();
+        let dir_fd = open_dir(dir.path());
+
+        let created = open_or_create_at(dir_fd.as_fd(), "absent", OPEN_FLAGS, PRIVATE_FILE_MODE);
+
+        assert!(is_regular_stat(&fstat(created.unwrap()).unwrap()));
+        assert_eq!(
+            fs::read(dir.path().join("absent")).unwrap(),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn open_or_create_at_opens_an_existing_file_without_truncating_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("existing");
+        fs::write(&path, "kept").unwrap();
+        let dir_fd = open_dir(dir.path());
+
+        let opened = open_or_create_at(dir_fd.as_fd(), "existing", OPEN_FLAGS, PRIVATE_FILE_MODE);
+
+        assert_eq!(
+            stat_dev_ino(&fstat(opened.unwrap()).unwrap()),
+            stat_dev_ino(&rustix::fs::stat(&path).unwrap())
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "kept");
+    }
+
+    #[test]
+    fn open_or_create_at_refuses_a_symlink_under_nofollow() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("link-target");
+        fs::write(&target, "untouched").unwrap();
+        symlink(&target, dir.path().join("link")).unwrap();
+        let dir_fd = open_dir(dir.path());
+
+        let linked = open_or_create_at(dir_fd.as_fd(), "link", OPEN_FLAGS, PRIVATE_FILE_MODE);
+
+        assert_eq!(linked.err(), Some(rustix::io::Errno::LOOP));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
     }
 }

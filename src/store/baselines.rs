@@ -17,8 +17,8 @@ use super::confinement::{
 };
 use super::io::{
     DevIno, PRIVATE_FILE_MODE, StoreError, dup_cloexec, fchmod_fd, fsync_fd, is_regular_stat,
-    is_symlink_stat, read_capped_regular_fd_with_stat, rustix_mode, stat_dev_ino, statat_optional,
-    verify_uid_when_root,
+    is_symlink_stat, open_or_create_at, read_capped_regular_fd_with_stat, rustix_mode,
+    stat_dev_ino, statat_optional, verify_uid_when_root,
 };
 use super::staging::{COHABITY_TMP_PREFIX, stage_and_commit_target_ops, write_staged_temp_file};
 
@@ -207,11 +207,11 @@ fn open_confined_lock_file(state_fd: BorrowedFd<'_>) -> Result<OwnedFd, StoreErr
         }
         verify_uid_when_root(existing_stat.st_uid, STATE_LOCK_SUBPATH)?;
     }
-    let lock_fd = openat(
+    let lock_fd = open_or_create_at(
         state_fd,
         LOCK_FILE_NAME,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        rustix_mode(PRIVATE_FILE_MODE),
+        OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        PRIVATE_FILE_MODE,
     )
     .map_err(|error| StoreError::Fatal(format!("cannot open {STATE_LOCK_SUBPATH}: {error}")))?;
     let stat = fstat(&lock_fd).map_err(|error| {
@@ -544,16 +544,30 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_cold_start_acquire_locked_handles_state_dir_creation_race() {
+    fn concurrent_cold_starts_create_state_dir_and_lock_without_spurious_failures() {
+        // Each round races first creation of a fresh state directory and its lock file.
+        // Darwin's create-or-open race only shows under real overlap, so many rounds are
+        // needed for this to catch a regression reliably.
+        const ROUNDS: usize = 32;
+        const WORKERS: usize = 8;
         let workspace = setup_workspace();
-        let nested_state = workspace.state_dir.join("a/b/state");
-        let errors = run_parallel_acquire_locked(&workspace.home_dir, &nested_state, 4);
+        let state_dirs: Vec<PathBuf> = (0..ROUNDS)
+            .map(|round| workspace.state_dir.join(format!("round-{round}/a/b/state")))
+            .collect();
 
-        assert_eq!(errors, Vec::<String>::new());
-        assert_eq!(
-            fs::metadata(&nested_state).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        let failures: Vec<String> = state_dirs
+            .iter()
+            .flat_map(|state_dir| {
+                run_parallel_acquire_locked(&workspace.home_dir, state_dir, WORKERS)
+            })
+            .collect();
+        let modes: Vec<u32> = state_dirs
+            .iter()
+            .map(|state_dir| fs::metadata(state_dir).unwrap().permissions().mode() & 0o777)
+            .collect();
+
+        assert_eq!(failures, Vec::<String>::new());
+        assert_eq!(modes, vec![0o700; ROUNDS]);
     }
 
     fn run_parallel_acquire_locked(
