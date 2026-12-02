@@ -2,8 +2,8 @@
 _commit: v0.3.0
 _src_path: gh:Kajiih/CrabForge
 author_name: Julian Paquerot
-description: Standalone Tier-2 structured configuration reconciler with 3-way drift
-    detection
+description: Lets your dotfiles and apps share JSON, JSONC, TOML, and YAML config
+    files without silent overwrites
 github_owner: Kajiih
 github_repo: cohabity
 license: MIT

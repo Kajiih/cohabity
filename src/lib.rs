@@ -1,4 +1,4 @@
-//! Standalone Tier-2 structured configuration reconciler with 3-way drift detection.
+//! Lets your dotfiles and apps share JSON, JSONC, TOML, and YAML config files without silent overwrites.
 
 #[cfg(test)]
 #[macro_use]

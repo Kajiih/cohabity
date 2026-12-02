@@ -31,11 +31,11 @@ default-members = ["."]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Standalone Tier-2 structured configuration reconciler with 3-way drift detection"
+description = "Lets your dotfiles and apps share JSON, JSONC, TOML, and YAML config files without silent overwrites"
 repository = "https://github.com/Kajiih/cohabity"
 license = "MIT"
-keywords = ["cli", "rust"]
-categories = ["command-line-utilities"]
+keywords = ["dotfiles", "config", "nix", "home-manager", "drift"]
+categories = ["command-line-utilities", "config"]
 
 [workspace.lints.clippy]
 allow_attributes = "deny"
