@@ -277,6 +277,18 @@ pub(super) fn statat_optional(
 /// the same name at once, while it answers both split calls correctly. `flags` (access
 /// mode, `O_NOFOLLOW`, `O_NONBLOCK`, `O_CLOEXEC`) apply to both calls, so a symlink at
 /// `name` still fails with `ELOOP` under `O_NOFOLLOW`.
+///
+/// # Upstream bug
+///
+/// The split works around a Darwin kernel defect, reported to Apple as `FB24592276` and
+/// `FB25197270` and tracked in [golang/go#81246] with a C reproducer and runner matrix in
+/// [Soph/macos-openat-enoent]. Once every supported macOS release ships a fix, this can
+/// return to a single `openat(O_CREAT)`. Before removing the split, confirm that
+/// `concurrent_cold_starts_create_state_dir_and_lock_without_spurious_failures` in
+/// `store::baselines` passes on macOS CI with a plain `openat(O_CREAT)`.
+///
+/// [golang/go#81246]: https://github.com/golang/go/issues/81246
+/// [Soph/macos-openat-enoent]: https://github.com/Soph/macos-openat-enoent
 pub(super) fn open_or_create_at(
     dir_fd: BorrowedFd<'_>,
     name: &str,

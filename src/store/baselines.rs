@@ -546,8 +546,8 @@ mod tests {
     #[test]
     fn concurrent_cold_starts_create_state_dir_and_lock_without_spurious_failures() {
         // Each round races first creation of a fresh state directory and its lock file.
-        // Darwin's create-or-open race only shows under real overlap, so many rounds are
-        // needed for this to catch a regression reliably.
+        // Darwin's create-or-open race (see `store::io::open_or_create_at`) only shows under
+        // real overlap, so many rounds are needed for this to catch a regression reliably.
         const ROUNDS: usize = 32;
         const WORKERS: usize = 8;
         let workspace = setup_workspace();
