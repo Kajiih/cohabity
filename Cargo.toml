@@ -29,7 +29,7 @@ members = [".", "crates/cohabity-py"]
 default-members = ["."]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Lets your dotfiles and apps share JSON, JSONC, TOML, and YAML config files without silent overwrites"
 repository = "https://github.com/Kajiih/cohabity"
