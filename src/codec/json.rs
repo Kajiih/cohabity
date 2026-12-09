@@ -4,12 +4,14 @@ use std::cell::Cell;
 
 use serde::Serialize;
 use serde::de::DeserializeSeed as _;
-use serde_json::{Deserializer, Value as JsonValue};
+use serde_json::Deserializer;
 
 use crate::domain::Val;
 
-use super::seed::{ValEncodable, ValSeed, ensure_no_temporal};
-use super::{CodecError, MAX_NESTING_DEPTH, MAX_VALUE_NODES, UTF8_BOM};
+use super::seed::{ValEncodable, ValSeed};
+use super::{CodecError, MAX_NESTING_DEPTH, MAX_VALUE_NODES, UTF8_BOM, check_brace_lexical_budget};
+
+const FORMAT_LABEL: &str = "JSON";
 
 /// Parses strict RFC 8259 JSON with optional leading UTF-8 BOM under default depth/node caps.
 pub fn parse(raw: &str) -> Result<Val, CodecError> {
@@ -19,7 +21,7 @@ pub fn parse(raw: &str) -> Result<Val, CodecError> {
 /// Parses strict JSON under custom `max_depth` and `max_nodes` bounds without leaking snippets.
 pub fn parse_with_limits(raw: &str, max_depth: usize, max_nodes: usize) -> Result<Val, CodecError> {
     let stripped = raw.strip_prefix(UTF8_BOM).unwrap_or(raw);
-    check_json_lexical_depth(stripped, max_depth)?;
+    check_brace_lexical_budget(stripped, max_depth, max_nodes, false, FORMAT_LABEL)?;
 
     let node_count = Cell::new(0usize);
     let seed_reason = Cell::new(None);
@@ -38,16 +40,11 @@ pub fn parse_with_limits(raw: &str, max_depth: usize, max_nodes: usize) -> Resul
 
 /// Serializes `value` as 2-space pretty RFC 8259 JSON terminated by a newline zero-copy.
 pub fn emit(value: &Val) -> Result<String, CodecError> {
-    ensure_no_temporal(value, "JSON")?;
-    emit_serializable(&ValEncodable(value))
+    emit_serializable(&ValEncodable::new(value, FORMAT_LABEL))
 }
 
-/// Serializes an already constructed `serde_json::Value` as 2-space pretty JSON + `\n`.
-pub fn emit_json_value(value: &JsonValue) -> Result<String, CodecError> {
-    emit_serializable(value)
-}
-
-fn emit_serializable<T: Serialize + ?Sized>(value: &T) -> Result<String, CodecError> {
+/// Serializes any `serde::Serialize` value as 2-space pretty JSON terminated by `\n`.
+pub(super) fn emit_serializable<T: Serialize + ?Sized>(value: &T) -> Result<String, CodecError> {
     let mut rendered = serde_json::to_string_pretty(value)
         .map_err(|error| CodecError::Serialize(format!("JSON serialization failed: {error}")))?;
     rendered.push('\n');
@@ -68,39 +65,6 @@ fn format_json_error(error: &serde_json::Error, seed_reason: Option<&'static str
         error.line(),
         error.column()
     ))
-}
-
-fn check_json_lexical_depth(input: &str, max_depth: usize) -> Result<(), CodecError> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for byte in input.bytes() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth = depth.saturating_add(1);
-                if depth > max_depth {
-                    return Err(CodecError::Parse(format!(
-                        "JSON nesting depth exceeds maximum allowed limit ({max_depth})"
-                    )));
-                }
-            }
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

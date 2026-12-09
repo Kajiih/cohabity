@@ -2,34 +2,33 @@
 
 use std::collections::BTreeMap;
 
-use crate::domain::{FiniteF64, IntVal, Temporal, TemporalKind, Val};
+use toml_parser::decoder::Encoding;
+use toml_parser::parser::{EventReceiver, parse_document};
+use toml_parser::{ErrorSink, Source, Span};
 
-use super::{CodecError, MAX_NESTING_DEPTH, MAX_VALUE_NODES, line_column_at};
+use crate::domain::{FiniteF64, IntRepr, IntVal, Temporal, TemporalKind, Val};
 
-const MULTILINE_DELIMITER_LEN: usize = 3;
+use super::{CodecError, MAX_NESTING_DEPTH, MAX_VALUE_NODES, ParseBudget, line_column_at};
+
+const FORMAT_LABEL: &str = "TOML";
 const ROOT_MUST_BE_MAPPING_ERROR: &str = "TOML document root must be a mapping";
+const INVALID_TEMPORAL_ERROR: &str = "invalid TOML temporal value";
 
-/// Parses strict `TOML v1.0.0` under iterative depth bounds and zero-snippet error reporting.
+/// Parses strict `TOML v1.0.0` under depth/node bounds and zero-snippet error reporting.
 pub fn parse(raw: &str) -> Result<Val, CodecError> {
-    check_toml_lexical_depth(raw, MAX_NESTING_DEPTH)?;
+    check_toml_streaming_budget(raw, MAX_NESTING_DEPTH, MAX_VALUE_NODES)?;
     let table: toml::Table = toml::from_str(raw).map_err(|error| format_toml_error(&error, raw))?;
-    let mut node_count = 0usize;
-    toml_value_to_val(
-        toml::Value::Table(table),
-        MAX_NESTING_DEPTH,
-        &mut node_count,
-    )
+    let mut budget = ParseBudget::new(FORMAT_LABEL, MAX_NESTING_DEPTH, MAX_VALUE_NODES);
+    let max_depth = budget.max_depth();
+    toml_value_to_val(toml::Value::Table(table), max_depth, &mut budget)
 }
 
 /// Emits a `Val::Map` as pretty `TOML` terminated by `\n`, rejecting `null` and non-`i64` ints.
 pub fn emit(value: &Val) -> Result<String, CodecError> {
-    let Val::Map(_) = value else {
+    let Val::Map(entries) = value else {
         return Err(CodecError::Serialize(ROOT_MUST_BE_MAPPING_ERROR.to_owned()));
     };
-    let toml_value = val_to_toml_value(value)?;
-    let toml::Value::Table(table) = toml_value else {
-        return Err(CodecError::Serialize(ROOT_MUST_BE_MAPPING_ERROR.to_owned()));
-    };
+    let table = map_to_toml_table(entries)?;
     let mut rendered = toml::to_string_pretty(&table)
         .map_err(|error| CodecError::Serialize(format!("TOML serialization failed: {error}")))?;
     if !rendered.ends_with('\n') {
@@ -38,24 +37,20 @@ pub fn emit(value: &Val) -> Result<String, CodecError> {
     Ok(rendered)
 }
 
+/// Parses a raw TOML temporal literal into a canonical [`Temporal`] value.
+pub(super) fn parse_toml_datetime(raw: &str) -> Result<Temporal, CodecError> {
+    let datetime: toml_datetime::Datetime = raw
+        .parse()
+        .map_err(|_| CodecError::Parse(INVALID_TEMPORAL_ERROR.to_owned()))?;
+    toml_datetime_to_domain(&datetime)
+}
+
 fn toml_value_to_val(
     value: toml::Value,
     remaining_depth: usize,
-    node_count: &mut usize,
+    budget: &mut ParseBudget,
 ) -> Result<Val, CodecError> {
-    if remaining_depth == 0 {
-        return Err(CodecError::Parse(format!(
-            "TOML nesting depth exceeds maximum allowed limit ({MAX_NESTING_DEPTH})"
-        )));
-    }
-    *node_count = node_count.saturating_add(1);
-    if *node_count > MAX_VALUE_NODES {
-        return Err(CodecError::Parse(format!(
-            "TOML value node count exceeds maximum allowed limit ({MAX_VALUE_NODES})"
-        )));
-    }
-
-    let child_depth = remaining_depth.saturating_sub(1);
+    let child_depth = budget.enter(remaining_depth)?;
     match value {
         toml::Value::String(text) => Ok(Val::String(text)),
         toml::Value::Integer(signed) => Ok(Val::Int(IntVal::from_i64(signed))),
@@ -63,42 +58,41 @@ fn toml_value_to_val(
             .map(Val::Float)
             .ok_or_else(|| CodecError::Parse("non-finite TOML float is not allowed".to_owned())),
         toml::Value::Boolean(boolean) => Ok(Val::Bool(boolean)),
-        toml::Value::Datetime(datetime) => Ok(Val::Datetime(toml_datetime_to_domain(datetime)?)),
+        toml::Value::Datetime(datetime) => Ok(Val::Datetime(toml_datetime_to_domain(&datetime)?)),
         toml::Value::Array(items) => {
             let mut converted = Vec::with_capacity(items.len());
             for item in items {
-                converted.push(toml_value_to_val(item, child_depth, node_count)?);
+                converted.push(toml_value_to_val(item, child_depth, budget)?);
             }
             Ok(Val::Array(converted))
         }
         toml::Value::Table(table) => {
             let mut entries = BTreeMap::new();
             for (key, entry_value) in table {
-                entries.insert(
-                    key,
-                    toml_value_to_val(entry_value, child_depth, node_count)?,
-                );
+                entries.insert(key, toml_value_to_val(entry_value, child_depth, budget)?);
             }
             Ok(Val::Map(entries))
         }
     }
 }
 
-fn toml_datetime_to_domain(datetime: toml_datetime::Datetime) -> Result<Temporal, CodecError> {
-    let kind = match (
+fn toml_datetime_to_domain(datetime: &toml_datetime::Datetime) -> Result<Temporal, CodecError> {
+    let kind = datetime_kind(datetime)?;
+    Ok(Temporal::new(kind, datetime.to_string()))
+}
+
+fn datetime_kind(datetime: &toml_datetime::Datetime) -> Result<TemporalKind, CodecError> {
+    match (
         datetime.date.is_some(),
         datetime.time.is_some(),
         datetime.offset.is_some(),
     ) {
-        (true, true, true) => TemporalKind::OffsetDateTime,
-        (true, true, false) => TemporalKind::LocalDateTime,
-        (true, false, _) => TemporalKind::LocalDate,
-        (false, true, _) => TemporalKind::LocalTime,
-        (false, false, _) => {
-            return Err(CodecError::Parse("invalid TOML temporal value".to_owned()));
-        }
-    };
-    Ok(Temporal::new(kind, datetime.to_string()))
+        (true, true, true) => Ok(TemporalKind::OffsetDateTime),
+        (true, true, false) => Ok(TemporalKind::LocalDateTime),
+        (true, false, _) => Ok(TemporalKind::LocalDate),
+        (false, true, _) => Ok(TemporalKind::LocalTime),
+        (false, false, _) => Err(CodecError::Parse(INVALID_TEMPORAL_ERROR.to_owned())),
+    }
 }
 
 fn val_to_toml_value(value: &Val) -> Result<toml::Value, CodecError> {
@@ -108,9 +102,12 @@ fn val_to_toml_value(value: &Val) -> Result<toml::Value, CodecError> {
         )),
         Val::Bool(boolean) => Ok(toml::Value::Boolean(*boolean)),
         Val::Int(int_val) => {
-            let signed = i64::try_from(int_val.as_i128()).map_err(|_| {
-                CodecError::Serialize("integer exceeds TOML signed 64-bit range".to_owned())
-            })?;
+            let signed = match int_val.to_repr() {
+                IntRepr::Negative(negative) => negative,
+                IntRepr::NonNegative(unsigned) => i64::try_from(unsigned).map_err(|_| {
+                    CodecError::Serialize("integer exceeds TOML signed 64-bit range".to_owned())
+                })?,
+            };
             Ok(toml::Value::Integer(signed))
         }
         Val::Float(float_value) => Ok(toml::Value::Float(float_value.get())),
@@ -129,14 +126,248 @@ fn val_to_toml_value(value: &Val) -> Result<toml::Value, CodecError> {
             }
             Ok(toml::Value::Array(converted))
         }
-        Val::Map(entries) => {
-            let mut table = toml::Table::new();
-            for (key, entry_value) in entries {
-                table.insert(key.clone(), val_to_toml_value(entry_value)?);
-            }
-            Ok(toml::Value::Table(table))
+        Val::Map(entries) => Ok(toml::Value::Table(map_to_toml_table(entries)?)),
+    }
+}
+
+fn map_to_toml_table(entries: &BTreeMap<String, Val>) -> Result<toml::Table, CodecError> {
+    let mut table = toml::Table::new();
+    for (key, entry_value) in entries {
+        table.insert(key.clone(), val_to_toml_value(entry_value)?);
+    }
+    Ok(table)
+}
+
+/// Enforces combined TOML nesting depth and a sound per-header/value lower bound on value nodes
+/// before calling `toml::from_str`, preventing multiplicative recursion stack overflows and
+/// flat-table/array AST memory amplification.
+fn check_toml_streaming_budget(
+    raw: &str,
+    max_depth: usize,
+    max_nodes: usize,
+) -> Result<(), CodecError> {
+    let source = Source::new(raw);
+    let tokens: Vec<_> = source.lex().collect();
+    let mut guard = TomlBudgetGuard::new(max_depth, max_nodes);
+    parse_document(&tokens, &mut guard, &mut ());
+    match guard.limit_error {
+        None => Ok(()),
+        Some(TomlLimitError::Depth) => Err(CodecError::Parse(format!(
+            "{FORMAT_LABEL} nesting depth exceeds maximum allowed limit ({max_depth})"
+        ))),
+        Some(TomlLimitError::Nodes) => Err(CodecError::Parse(format!(
+            "{FORMAT_LABEL} value node count exceeds maximum allowed limit ({max_nodes})"
+        ))),
+    }
+}
+
+struct TomlBudgetGuard {
+    max_depth: usize,
+    max_nodes: usize,
+    section_depth: usize,
+    value_nodes: usize,
+    header: Option<ActiveHeader>,
+    frames: Vec<ContainerFrame>,
+    pending_keys: usize,
+    limit_error: Option<TomlLimitError>,
+}
+
+impl TomlBudgetGuard {
+    const fn new(max_depth: usize, max_nodes: usize) -> Self {
+        Self {
+            max_depth,
+            max_nodes,
+            section_depth: 1,
+            value_nodes: 1,
+            header: None,
+            frames: Vec::new(),
+            pending_keys: 0,
+            limit_error: None,
         }
     }
+
+    fn enter_container(&mut self, is_array: bool) -> bool {
+        if !self.bump_node() {
+            return false;
+        }
+        let depth = self.next_value_depth();
+        if depth > self.max_depth {
+            self.limit_error = Some(TomlLimitError::Depth);
+            return false;
+        }
+        let frame = if is_array {
+            ContainerFrame::Array(depth)
+        } else {
+            ContainerFrame::InlineTable(depth)
+        };
+        self.frames.push(frame);
+        true
+    }
+
+    const fn bump_node(&mut self) -> bool {
+        if self.limit_error.is_some() {
+            return false;
+        }
+        self.value_nodes = self.value_nodes.saturating_add(1);
+        if self.value_nodes > self.max_nodes {
+            self.limit_error = Some(TomlLimitError::Nodes);
+            return false;
+        }
+        true
+    }
+
+    fn next_value_depth(&mut self) -> usize {
+        let delta = match self.frames.last() {
+            Some(ContainerFrame::Array(_)) => 1,
+            Some(ContainerFrame::InlineTable(_)) | None => {
+                let keys = self.pending_keys.max(1);
+                self.pending_keys = 0;
+                keys
+            }
+        };
+        self.current_depth().saturating_add(delta)
+    }
+
+    fn current_depth(&self) -> usize {
+        match self.frames.last() {
+            Some(ContainerFrame::Array(depth) | ContainerFrame::InlineTable(depth)) => *depth,
+            None => self.section_depth,
+        }
+    }
+}
+
+impl EventReceiver for TomlBudgetGuard {
+    fn std_table_open(&mut self, _span: Span, _error: &mut dyn ErrorSink) {
+        if self.bump_node() {
+            self.pending_keys = 0;
+            self.header = Some(ActiveHeader {
+                kind: HeaderKind::Standard,
+                keys: 0,
+            });
+        }
+    }
+
+    fn std_table_close(&mut self, _span: Span, _error: &mut dyn ErrorSink) {
+        if self.limit_error.is_none()
+            && let Some(ActiveHeader {
+                kind: HeaderKind::Standard,
+                keys,
+            }) = self.header.take()
+        {
+            self.section_depth = 1usize.saturating_add(keys);
+            if self.section_depth > self.max_depth {
+                self.limit_error = Some(TomlLimitError::Depth);
+            }
+        }
+    }
+
+    fn array_table_open(&mut self, _span: Span, _error: &mut dyn ErrorSink) {
+        if self.bump_node() {
+            self.pending_keys = 0;
+            self.header = Some(ActiveHeader {
+                kind: HeaderKind::Array,
+                keys: 0,
+            });
+        }
+    }
+
+    fn array_table_close(&mut self, _span: Span, _error: &mut dyn ErrorSink) {
+        if self.limit_error.is_none()
+            && let Some(ActiveHeader {
+                kind: HeaderKind::Array,
+                keys,
+            }) = self.header.take()
+        {
+            self.section_depth = 2usize.saturating_add(keys);
+            if self.section_depth > self.max_depth {
+                self.limit_error = Some(TomlLimitError::Depth);
+            }
+        }
+    }
+
+    fn inline_table_open(&mut self, _span: Span, _error: &mut dyn ErrorSink) -> bool {
+        self.enter_container(false)
+    }
+
+    fn inline_table_close(&mut self, _span: Span, _error: &mut dyn ErrorSink) {
+        if self.limit_error.is_none() {
+            self.pending_keys = 0;
+            self.frames.pop();
+        }
+    }
+
+    fn array_open(&mut self, _span: Span, _error: &mut dyn ErrorSink) -> bool {
+        self.enter_container(true)
+    }
+
+    fn array_close(&mut self, _span: Span, _error: &mut dyn ErrorSink) {
+        if self.limit_error.is_none() {
+            self.frames.pop();
+        }
+    }
+
+    fn simple_key(&mut self, _span: Span, _kind: Option<Encoding>, _error: &mut dyn ErrorSink) {
+        if self.limit_error.is_some() {
+            return;
+        }
+        if let Some(active) = &mut self.header {
+            active.keys = active.keys.saturating_add(1);
+            if 1usize.saturating_add(active.keys) > self.max_depth {
+                self.limit_error = Some(TomlLimitError::Depth);
+            }
+            return;
+        }
+        self.pending_keys = self.pending_keys.saturating_add(1);
+        if self.current_depth().saturating_add(self.pending_keys) > self.max_depth {
+            self.limit_error = Some(TomlLimitError::Depth);
+        }
+    }
+
+    fn scalar(&mut self, _span: Span, _kind: Option<Encoding>, _error: &mut dyn ErrorSink) {
+        if !self.bump_node() {
+            return;
+        }
+        if self.next_value_depth() > self.max_depth {
+            self.limit_error = Some(TomlLimitError::Depth);
+        }
+    }
+
+    fn value_sep(&mut self, _span: Span, _error: &mut dyn ErrorSink) {
+        if self.limit_error.is_none() {
+            self.pending_keys = 0;
+        }
+    }
+
+    fn newline(&mut self, _span: Span, _error: &mut dyn ErrorSink) {
+        if self.limit_error.is_none() && self.frames.is_empty() {
+            self.pending_keys = 0;
+            self.header = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TomlLimitError {
+    Depth,
+    Nodes,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveHeader {
+    kind: HeaderKind,
+    keys: usize,
+}
+
+#[derive(Clone, Copy)]
+enum HeaderKind {
+    Standard,
+    Array,
+}
+
+#[derive(Clone, Copy)]
+enum ContainerFrame {
+    Array(usize),
+    InlineTable(usize),
 }
 
 fn format_toml_error(error: &toml::de::Error, source: &str) -> CodecError {
@@ -148,272 +379,6 @@ fn format_toml_error(error: &toml::de::Error, source: &str) -> CodecError {
         ));
     }
     CodecError::Parse("invalid TOML syntax".to_owned())
-}
-
-const ROOT_BRACKET_FRAME: BracketFrame = BracketFrame {
-    bracket: 0,
-    context: TomlScanContext::InlineKey,
-    key_segments: 0,
-    base_depth: 1,
-};
-
-fn check_toml_lexical_depth(raw: &str, max_depth: usize) -> Result<(), CodecError> {
-    let bytes = raw.as_bytes();
-    let mut index = 0usize;
-    let mut frames = vec![ROOT_BRACKET_FRAME];
-    let mut line_start = true;
-
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte == b'\n' {
-            if frames.len() == 1 {
-                frames[0].key_segments = 0;
-                frames[0].context = TomlScanContext::InlineKey;
-            }
-            line_start = true;
-            index += 1;
-            continue;
-        }
-        if byte == b' ' || byte == b'\t' || byte == b'\r' {
-            index += 1;
-            continue;
-        }
-        if byte == b'#' {
-            index = skip_until_newline(bytes, index);
-            continue;
-        }
-        if byte == b'"' || byte == b'\'' {
-            ensure_inline_key_started(frames.last_mut(), max_depth)?;
-            index = skip_toml_string(bytes, index);
-            line_start = false;
-            continue;
-        }
-        if line_start && byte == b'[' && frames.len() == 1 {
-            let header = parse_table_header_depth(bytes, index, max_depth)?;
-            frames[0].base_depth = 1usize.saturating_add(header.segments);
-            frames[0].key_segments = 0;
-            frames[0].context = TomlScanContext::Header;
-            line_start = false;
-            index = header.next_index;
-            continue;
-        }
-        line_start = false;
-        step_toml_delimiter_or_key(&mut frames, byte, max_depth)?;
-        index += 1;
-    }
-
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-struct BracketFrame {
-    bracket: u8,
-    context: TomlScanContext,
-    key_segments: usize,
-    base_depth: usize,
-}
-
-impl BracketFrame {
-    const fn active_depth(self) -> usize {
-        self.base_depth.saturating_add(self.key_segments)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TomlScanContext {
-    Header,
-    InlineKey,
-    InlineValue,
-    Value,
-}
-
-fn step_toml_delimiter_or_key(
-    frames: &mut Vec<BracketFrame>,
-    byte: u8,
-    max_depth: usize,
-) -> Result<(), CodecError> {
-    match byte {
-        b'{' | b'[' => {
-            let parent = *frames.last().unwrap_or(&ROOT_BRACKET_FRAME);
-            let new_base = parent
-                .base_depth
-                .saturating_add(parent.key_segments.saturating_sub(1))
-                .saturating_add(1);
-            if new_base > max_depth {
-                return Err(depth_limit_error(max_depth));
-            }
-            let inner_context = if byte == b'{' {
-                TomlScanContext::InlineKey
-            } else {
-                TomlScanContext::InlineValue
-            };
-            frames.push(BracketFrame {
-                bracket: byte,
-                context: inner_context,
-                key_segments: 0,
-                base_depth: new_base,
-            });
-        }
-        b'}' | b']' => {
-            if frames.len() > 1 {
-                frames.pop();
-            }
-            if let Some(frame) = frames.last_mut() {
-                frame.context = if frame.bracket == b'{' {
-                    TomlScanContext::InlineValue
-                } else {
-                    TomlScanContext::Value
-                };
-            }
-        }
-        b',' => {
-            if let Some(frame) = frames.last_mut()
-                && frame.bracket == b'{'
-            {
-                frame.key_segments = 0;
-                frame.context = TomlScanContext::InlineKey;
-            }
-        }
-        b'=' => {
-            if let Some(frame) = frames.last_mut() {
-                frame.context = TomlScanContext::Value;
-            }
-        }
-        b'.' => {
-            if let Some(frame) = frames.last_mut()
-                && frame.context == TomlScanContext::InlineKey
-            {
-                frame.key_segments = frame.key_segments.max(1).saturating_add(1);
-                if frame.active_depth() > max_depth {
-                    return Err(depth_limit_error(max_depth));
-                }
-            }
-        }
-        _ => ensure_inline_key_started(frames.last_mut(), max_depth)?,
-    }
-    Ok(())
-}
-
-fn ensure_inline_key_started(
-    frame: Option<&mut BracketFrame>,
-    max_depth: usize,
-) -> Result<(), CodecError> {
-    if let Some(frame) = frame
-        && frame.context == TomlScanContext::InlineKey
-        && frame.key_segments == 0
-    {
-        frame.key_segments = 1;
-        if frame.active_depth() > max_depth {
-            return Err(depth_limit_error(max_depth));
-        }
-    }
-    Ok(())
-}
-
-struct HeaderDepth {
-    segments: usize,
-    next_index: usize,
-}
-
-fn parse_table_header_depth(
-    bytes: &[u8],
-    start: usize,
-    max_depth: usize,
-) -> Result<HeaderDepth, CodecError> {
-    let mut cursor = start + 1;
-    let expected_closes = if bytes.get(cursor) == Some(&b'[') {
-        cursor += 1;
-        2usize
-    } else {
-        1usize
-    };
-    let mut segments = 1usize;
-    if 1usize.saturating_add(segments) > max_depth {
-        return Err(depth_limit_error(max_depth));
-    }
-    while cursor < bytes.len() {
-        let byte = bytes[cursor];
-        if byte == b'\n' || byte == b'\r' {
-            break;
-        }
-        if byte == b'"' || byte == b'\'' {
-            cursor = skip_toml_string(bytes, cursor);
-            continue;
-        }
-        if byte == b'.' {
-            segments = segments.saturating_add(1);
-            if 1usize.saturating_add(segments) > max_depth {
-                return Err(depth_limit_error(max_depth));
-            }
-            cursor += 1;
-            continue;
-        }
-        if byte == b']' {
-            cursor += expected_closes.min(bytes.len() - cursor);
-            return Ok(HeaderDepth {
-                segments,
-                next_index: cursor,
-            });
-        }
-        if byte == b'[' {
-            return Err(CodecError::Parse(
-                "invalid nested bracket in TOML table header".to_owned(),
-            ));
-        }
-        cursor += 1;
-    }
-    Ok(HeaderDepth {
-        segments,
-        next_index: cursor,
-    })
-}
-
-const fn skip_until_newline(bytes: &[u8], start: usize) -> usize {
-    let mut cursor = start;
-    while cursor < bytes.len() && bytes[cursor] != b'\n' {
-        cursor += 1;
-    }
-    cursor
-}
-
-fn skip_toml_string(bytes: &[u8], start: usize) -> usize {
-    let quote = bytes[start];
-    let is_multiline = bytes.get(start + 1) == Some(&quote) && bytes.get(start + 2) == Some(&quote);
-    let mut cursor = start
-        + if is_multiline {
-            MULTILINE_DELIMITER_LEN
-        } else {
-            1
-        };
-    let basic = quote == b'"';
-
-    while cursor < bytes.len() {
-        let byte = bytes[cursor];
-        if basic && byte == b'\\' {
-            cursor = (cursor + 2).min(bytes.len());
-            continue;
-        }
-        if byte == quote {
-            if !is_multiline {
-                return cursor + 1;
-            }
-            if bytes.get(cursor + 1) == Some(&quote) && bytes.get(cursor + 2) == Some(&quote) {
-                cursor += MULTILINE_DELIMITER_LEN;
-                while cursor < bytes.len() && bytes[cursor] == quote {
-                    cursor += 1;
-                }
-                return cursor;
-            }
-        }
-        cursor += 1;
-    }
-    cursor
-}
-
-fn depth_limit_error(max_depth: usize) -> CodecError {
-    CodecError::Parse(format!(
-        "TOML nesting depth exceeds maximum allowed limit ({max_depth})"
-    ))
 }
 
 #[cfg(test)]
@@ -457,9 +422,10 @@ mod tests {
     #[test]
     fn rejects_deep_nesting_dotted_chains_and_hides_secret_tokens_in_errors() {
         let deep_inline = format!("v = {}{}", "[".repeat(5_000), "]".repeat(5_000));
-        let dotted_65 = format!(
+        let deep_tables = format!("v = {}1{}", "{ a = ".repeat(5_000), " }".repeat(5_000));
+        let dotted_5000 = format!(
             "{} = 1\n",
-            (0..65)
+            (0..5_000)
                 .map(|index| format!("k{index}"))
                 .collect::<Vec<_>>()
                 .join(".")
@@ -469,12 +435,13 @@ mod tests {
             .to_string();
 
         assert!(parse(&deep_inline).is_err());
-        assert!(parse(&dotted_65).is_err());
+        assert!(parse(&deep_tables).is_err());
+        assert!(parse(&dotted_5000).is_err());
         assert!(!error_text.contains("secretValueWithoutQuotes"));
     }
 
     #[test]
-    fn bracket_frame_isolates_sibling_inline_depths_and_rejects_nested_combined_depth() {
+    fn isolates_sibling_inline_depths_and_rejects_nested_combined_depth() {
         let sibling_dotted = format!(
             "tbl = {{ {} = 1, {} = 2 }}\n",
             (0..35)
@@ -500,5 +467,40 @@ mod tests {
 
         assert!(parse(&sibling_dotted).is_ok());
         assert!(parse(&nested_overflow).is_err());
+    }
+
+    #[test]
+    fn rejects_multiplicative_inline_table_and_dotted_key_recursion_bomb() {
+        let dotted = (0..80)
+            .map(|index| format!("k{index}"))
+            .collect::<Vec<_>>()
+            .join(".");
+        let open = format!("{{ {dotted} = ").repeat(80);
+        let close = " }".repeat(80);
+        let doc = format!("[{dotted}]\nroot = {open}1{close}\n");
+        let headerless_doc = format!("root = {open}1{close}\n");
+
+        let with_header = parse(&doc).unwrap_err();
+        let headerless = parse(&headerless_doc).unwrap_err();
+
+        assert!(with_header.to_string().contains("nesting depth"));
+        assert!(headerless.to_string().contains("nesting depth"));
+    }
+
+    #[test]
+    fn enforces_node_budget_before_table_materialization_and_resets_unclosed_header() {
+        use std::fmt::Write as _;
+
+        let oversized = format!("a = [0{}]\n", ",0".repeat(MAX_VALUE_NODES));
+        let unclosed_header = (0..70).fold(String::from("[a\n"), |mut out, index| {
+            let _ = writeln!(out, "k{index} = 1");
+            out
+        });
+
+        let node_error = parse(&oversized).unwrap_err().to_string();
+        let syntax_error = parse(&unclosed_header).unwrap_err().to_string();
+
+        assert!(node_error.contains("value node count"));
+        assert!(syntax_error.contains("invalid TOML syntax"));
     }
 }

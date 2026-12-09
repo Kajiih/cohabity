@@ -9,14 +9,24 @@ use jsonc_parser::{CollectOptions, ParseOptions, parse_to_ast};
 use crate::domain::{FiniteF64, IntVal, Val};
 
 use super::json;
-use super::{CodecError, MAX_NESTING_DEPTH, MAX_VALUE_NODES, UTF8_BOM, line_column_at};
+use super::{
+    CodecError, MAX_NESTING_DEPTH, MAX_VALUE_NODES, ParseBudget, UTF8_BOM,
+    check_brace_lexical_budget, line_column_at,
+};
 
+const FORMAT_LABEL: &str = "JSONC";
 const RAW_CONTROL_LIMIT: u8 = 0x20;
 
 /// Parses `JSONC` text allowing comments and trailing commas under bounded depth and node limits.
 pub fn parse(raw: &str) -> Result<Val, CodecError> {
     let stripped = raw.strip_prefix(UTF8_BOM).unwrap_or(raw);
-    check_jsonc_lexical_depth(stripped, MAX_NESTING_DEPTH)?;
+    check_brace_lexical_budget(
+        stripped,
+        MAX_NESTING_DEPTH,
+        MAX_VALUE_NODES,
+        true,
+        FORMAT_LABEL,
+    )?;
 
     let options = ParseOptions {
         allow_comments: true,
@@ -43,8 +53,9 @@ pub fn parse(raw: &str) -> Result<Val, CodecError> {
         ));
     };
 
-    let mut node_count = 0usize;
-    ast_to_val(&root_value, stripped, MAX_NESTING_DEPTH, &mut node_count)
+    let mut budget = ParseBudget::new(FORMAT_LABEL, MAX_NESTING_DEPTH, MAX_VALUE_NODES);
+    let max_depth = budget.max_depth();
+    ast_to_val(&root_value, stripped, max_depth, &mut budget)
 }
 
 /// Emits `value` in deterministic canonical 2-space pretty JSON terminated by `\n`.
@@ -56,21 +67,9 @@ fn ast_to_val(
     value: &AstValue<'_>,
     source: &str,
     remaining_depth: usize,
-    node_count: &mut usize,
+    budget: &mut ParseBudget,
 ) -> Result<Val, CodecError> {
-    if remaining_depth == 0 {
-        return Err(CodecError::Parse(format!(
-            "JSONC nesting depth exceeds maximum allowed limit ({MAX_NESTING_DEPTH})"
-        )));
-    }
-    *node_count = node_count.saturating_add(1);
-    if *node_count > MAX_VALUE_NODES {
-        return Err(CodecError::Parse(format!(
-            "JSONC value node count exceeds maximum allowed limit ({MAX_VALUE_NODES})"
-        )));
-    }
-
-    let child_depth = remaining_depth.saturating_sub(1);
+    let child_depth = budget.enter(remaining_depth)?;
     match value {
         AstValue::NullKeyword(_) => Ok(Val::Null),
         AstValue::BooleanLit(boolean) => Ok(Val::Bool(boolean.value)),
@@ -82,7 +81,7 @@ fn ast_to_val(
         AstValue::Array(array) => {
             let mut items = Vec::with_capacity(array.elements.len());
             for element in &array.elements {
-                items.push(ast_to_val(element, source, child_depth, node_count)?);
+                items.push(ast_to_val(element, source, child_depth, budget)?);
             }
             Ok(Val::Array(items))
         }
@@ -103,7 +102,7 @@ fn ast_to_val(
                 if entries.contains_key(&key) {
                     return Err(CodecError::Parse("duplicate JSONC object key".to_owned()));
                 }
-                let child = ast_to_val(&prop.value, source, child_depth, node_count)?;
+                let child = ast_to_val(&prop.value, source, child_depth, budget)?;
                 entries.insert(key, child);
             }
             Ok(Val::Map(entries))
@@ -140,86 +139,6 @@ fn parse_strict_jsonc_number(raw: &str) -> Result<Val, CodecError> {
     Ok(Val::Float(float_value))
 }
 
-fn check_jsonc_lexical_depth(input: &str, max_depth: usize) -> Result<(), CodecError> {
-    let bytes = input.as_bytes();
-    let mut index = 0usize;
-    let mut depth = 0usize;
-    let mut state = LexicalState::Normal;
-
-    while index < bytes.len() {
-        let byte = bytes[index];
-        match state {
-            LexicalState::InString { escaped: true } => {
-                state = LexicalState::InString { escaped: false };
-                index += 1;
-            }
-            LexicalState::InString { escaped: false } => {
-                if byte == b'\\' {
-                    state = LexicalState::InString { escaped: true };
-                } else if byte == b'"' {
-                    state = LexicalState::Normal;
-                }
-                index += 1;
-            }
-            LexicalState::LineComment => {
-                if byte == b'\n' || byte == b'\r' {
-                    state = LexicalState::Normal;
-                }
-                index += 1;
-            }
-            LexicalState::BlockComment => {
-                if byte == b'*' && bytes.get(index + 1) == Some(&b'/') {
-                    state = LexicalState::Normal;
-                    index += 2;
-                } else {
-                    index += 1;
-                }
-            }
-            LexicalState::Normal => match byte {
-                b'"' => {
-                    state = LexicalState::InString { escaped: false };
-                    index += 1;
-                }
-                b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                    state = LexicalState::LineComment;
-                    index += 2;
-                }
-                b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                    state = LexicalState::BlockComment;
-                    index += 2;
-                }
-                b'{' | b'[' => {
-                    depth = depth.saturating_add(1);
-                    if depth > max_depth {
-                        return Err(CodecError::Parse(format!(
-                            "JSONC nesting depth exceeds maximum allowed limit ({max_depth})"
-                        )));
-                    }
-                    index += 1;
-                }
-                b'}' | b']' => {
-                    depth = depth.saturating_sub(1);
-                    index += 1;
-                }
-                _ => index += 1,
-            },
-        }
-    }
-
-    if state == LexicalState::BlockComment {
-        return Err(CodecError::Parse("unclosed JSONC block comment".to_owned()));
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LexicalState {
-    Normal,
-    InString { escaped: bool },
-    LineComment,
-    BlockComment,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,8 +153,8 @@ mod tests {
             "  \"b\": true,\n",
             "}\n",
         );
-        let val = parse(raw).unwrap();
-        let emitted = emit(&val).unwrap();
+        let value = parse(raw).unwrap();
+        let emitted = emit(&value).unwrap();
         assert_eq!(
             emitted,
             concat!(
@@ -279,5 +198,15 @@ mod tests {
         let valid_cr = "// cr-comment\r{\r  \"k\": 1,\r}";
         assert!(parse(&deep_after_cr).is_err());
         assert_eq!(parse(valid_cr).unwrap().node_count(), 2);
+    }
+
+    #[test]
+    fn enforces_value_node_budget_before_ast_materialization() {
+        let oversized = format!("[0{}]", ",0".repeat(MAX_VALUE_NODES));
+        let nbsp_padded = format!("{}\"ok\"", "\u{00A0} ".repeat(MAX_VALUE_NODES));
+
+        let error = parse(&oversized).unwrap_err().to_string();
+        assert!(error.contains("value node count"));
+        assert_eq!(parse(&nbsp_padded).unwrap(), Val::String("ok".to_owned()));
     }
 }

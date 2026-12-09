@@ -1,4 +1,4 @@
-//! Bounded `serde` `DeserializeSeed` adapters and single-source JSON value conversion.
+//! Bounded `serde` `DeserializeSeed` adapters and zero-copy `Val` serialization.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -8,9 +8,8 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{self, Serialize, SerializeMap as _, SerializeSeq as _, Serializer};
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
-use crate::domain::{FiniteF64, IntVal, Val};
+use crate::domain::{FiniteF64, IntRepr, IntVal, Val};
 
-use super::CodecError;
 const MAX_DEPTH_ERROR_REASON: &str = "nesting depth exceeds maximum allowed depth";
 const TEMPORAL_UNSUPPORTED_ERROR: &str = "temporal values are not supported in";
 
@@ -131,7 +130,7 @@ impl<'de> Visitor<'de> for ValVisitor<'_> {
         self,
         deserializer: D,
     ) -> Result<Self::Value, D::Error> {
-        self.seed.deserialize(deserializer)
+        deserializer.deserialize_any(self)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -201,11 +200,23 @@ impl<'de> Visitor<'de> for ZeroLeakStringVisitor<'_> {
         self.reject_non_string()
     }
 
+    fn visit_char<E: de::Error>(self, _value: char) -> Result<Self::Value, E> {
+        self.reject_non_string()
+    }
+
     fn visit_i64<E: de::Error>(self, _value: i64) -> Result<Self::Value, E> {
         self.reject_non_string()
     }
 
+    fn visit_i128<E: de::Error>(self, _value: i128) -> Result<Self::Value, E> {
+        self.reject_non_string()
+    }
+
     fn visit_u64<E: de::Error>(self, _value: u64) -> Result<Self::Value, E> {
+        self.reject_non_string()
+    }
+
+    fn visit_u128<E: de::Error>(self, _value: u128) -> Result<Self::Value, E> {
         self.reject_non_string()
     }
 
@@ -218,6 +229,13 @@ impl<'de> Visitor<'de> for ZeroLeakStringVisitor<'_> {
     }
 
     fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.reject_non_string()
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        _deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
         self.reject_non_string()
     }
 
@@ -244,53 +262,46 @@ impl ZeroLeakStringVisitor<'_> {
     }
 }
 
-/// Validates that `value` contains no TOML-only [`Val::Datetime`] nodes before JSON/YAML emission.
-pub fn ensure_no_temporal(value: &Val, format_label: &str) -> Result<(), CodecError> {
-    match value {
-        Val::Datetime(_) => Err(CodecError::Serialize(format!(
-            "{TEMPORAL_UNSUPPORTED_ERROR} {format_label}"
-        ))),
-        Val::Array(items) => {
-            for item in items {
-                ensure_no_temporal(item, format_label)?;
-            }
-            Ok(())
+/// Zero-copy `serde::Serialize` adapter encoding a [`Val`] tree while rejecting TOML temporals.
+pub struct ValEncodable<'val> {
+    value: &'val Val,
+    format_label: &'static str,
+}
+
+impl<'val> ValEncodable<'val> {
+    /// Wraps `value` with the target `format_label` reported if a [`Val::Datetime`] is encountered.
+    #[must_use]
+    pub const fn new(value: &'val Val, format_label: &'static str) -> Self {
+        Self {
+            value,
+            format_label,
         }
-        Val::Map(entries) => {
-            for item in entries.values() {
-                ensure_no_temporal(item, format_label)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
     }
 }
 
-/// Zero-copy `serde::Serialize` adapter encoding a [`Val`] tree without intermediate JSON conversion.
-pub struct ValEncodable<'val>(pub &'val Val);
-
 impl Serialize for ValEncodable<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
+        match self.value {
             Val::Null => serializer.serialize_unit(),
             Val::Bool(boolean) => serializer.serialize_bool(*boolean),
-            Val::Int(int_val) => serialize_int(int_val.as_i128(), serializer),
+            Val::Int(int_val) => serialize_int(*int_val, serializer),
             Val::Float(float_val) => serializer.serialize_f64(float_val.get()),
             Val::String(text) => serializer.serialize_str(text),
             Val::Datetime(_) => Err(ser::Error::custom(format!(
-                "{TEMPORAL_UNSUPPORTED_ERROR} serializer output"
+                "{TEMPORAL_UNSUPPORTED_ERROR} {}",
+                self.format_label
             ))),
             Val::Array(items) => {
                 let mut seq = serializer.serialize_seq(Some(items.len()))?;
                 for item in items {
-                    seq.serialize_element(&ValEncodable(item))?;
+                    seq.serialize_element(&Self::new(item, self.format_label))?;
                 }
                 seq.end()
             }
             Val::Map(entries) => {
                 let mut map = serializer.serialize_map(Some(entries.len()))?;
                 for (key, item) in entries {
-                    map.serialize_entry(key, &ValEncodable(item))?;
+                    map.serialize_entry(key, &Self::new(item, self.format_label))?;
                 }
                 map.end()
             }
@@ -298,24 +309,27 @@ impl Serialize for ValEncodable<'_> {
     }
 }
 
-fn serialize_int<S: Serializer>(raw: i128, serializer: S) -> Result<S::Ok, S::Error> {
-    if let Ok(unsigned) = u64::try_from(raw) {
-        return serializer.serialize_u64(unsigned);
+/// Serializes an [`IntVal`] totally via its signed/unsigned 64-bit representation.
+pub(super) fn serialize_int<S: Serializer>(
+    value: IntVal,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value.to_repr() {
+        IntRepr::Negative(signed) => serializer.serialize_i64(signed),
+        IntRepr::NonNegative(unsigned) => serializer.serialize_u64(unsigned),
     }
-    if let Ok(signed) = i64::try_from(raw) {
-        return serializer.serialize_i64(signed);
-    }
-    Err(ser::Error::custom(
-        "integer value exceeds 64-bit encoding bounds",
-    ))
 }
-/// Converts a domain [`Val`] into a `serde_json::Value` for JSON emission and diff previews.
+
+/// Converts a domain [`Val`] into a `serde_json::Value` for JSON reports and diffs.
 #[must_use]
 pub fn to_json_value(value: &Val) -> JsonValue {
     match value {
         Val::Null => JsonValue::Null,
         Val::Bool(boolean) => JsonValue::Bool(*boolean),
-        Val::Int(int_val) => int_to_json_number(int_val.as_i128()),
+        Val::Int(int_val) => match int_val.to_repr() {
+            IntRepr::Negative(signed) => JsonValue::Number(JsonNumber::from(signed)),
+            IntRepr::NonNegative(unsigned) => JsonValue::Number(JsonNumber::from(unsigned)),
+        },
         Val::Float(float_val) => {
             JsonNumber::from_f64(float_val.get()).map_or(JsonValue::Null, JsonValue::Number)
         }
@@ -330,15 +344,4 @@ pub fn to_json_value(value: &Val) -> JsonValue {
             JsonValue::Object(object)
         }
     }
-}
-
-fn int_to_json_number(raw: i128) -> JsonValue {
-    u64::try_from(raw).map_or_else(
-        |_| {
-            i64::try_from(raw).map_or(JsonValue::Null, |signed| {
-                JsonValue::Number(JsonNumber::from(signed))
-            })
-        },
-        |unsigned| JsonValue::Number(JsonNumber::from(unsigned)),
-    )
 }

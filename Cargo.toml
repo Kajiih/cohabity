@@ -86,6 +86,7 @@ strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 toml = "1.2"
 toml_datetime = { version = "1.1", features = ["serde"] }
+toml_parser = "1.1"
 
 [dev-dependencies]
 pretty_assertions = "1.4"

@@ -74,6 +74,45 @@ pub fn emit(format: ConfigFormat, value: &Val) -> Result<String, CodecError> {
     }
 }
 
+struct ParseBudget {
+    format_label: &'static str,
+    max_depth: usize,
+    max_nodes: usize,
+    node_count: usize,
+}
+
+impl ParseBudget {
+    const fn new(format_label: &'static str, max_depth: usize, max_nodes: usize) -> Self {
+        Self {
+            format_label,
+            max_depth,
+            max_nodes,
+            node_count: 0,
+        }
+    }
+
+    const fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    fn enter(&mut self, remaining_depth: usize) -> Result<usize, CodecError> {
+        if remaining_depth == 0 {
+            return Err(CodecError::Parse(format!(
+                "{} nesting depth exceeds maximum allowed limit ({})",
+                self.format_label, self.max_depth
+            )));
+        }
+        self.node_count = self.node_count.saturating_add(1);
+        if self.node_count > self.max_nodes {
+            return Err(CodecError::Parse(format!(
+                "{} value node count exceeds maximum allowed limit ({})",
+                self.format_label, self.max_nodes
+            )));
+        }
+        Ok(remaining_depth - 1)
+    }
+}
+
 struct LineColumn {
     line: usize,
     column: usize,
@@ -95,4 +134,212 @@ fn line_column_at(source: &str, byte_offset: usize) -> LineColumn {
         }
     }
     LineColumn { line, column }
+}
+
+fn check_brace_lexical_budget(
+    input: &str,
+    max_depth: usize,
+    max_nodes: usize,
+    allow_comments: bool,
+    format_label: &'static str,
+) -> Result<(), CodecError> {
+    let mut scanner = BraceBudgetScanner {
+        max_depth,
+        max_nodes,
+        allow_comments,
+        format_label,
+        index: 0,
+        nodes: 0,
+        frames: Vec::new(),
+        in_object_key: false,
+        state: BraceScanState::Normal,
+    };
+    scanner.scan(input)
+}
+
+struct BraceBudgetScanner {
+    max_depth: usize,
+    max_nodes: usize,
+    allow_comments: bool,
+    format_label: &'static str,
+    index: usize,
+    nodes: usize,
+    frames: Vec<BraceFrame>,
+    in_object_key: bool,
+    state: BraceScanState,
+}
+
+impl BraceBudgetScanner {
+    fn scan(&mut self, input: &str) -> Result<(), CodecError> {
+        let bytes = input.as_bytes();
+        while self.index < bytes.len() {
+            let byte = bytes[self.index];
+            match self.state {
+                BraceScanState::InString { escaped: true } => {
+                    self.state = BraceScanState::InString { escaped: false };
+                    self.index += 1;
+                }
+                BraceScanState::InString { escaped: false } => {
+                    if byte == b'\\' {
+                        self.state = BraceScanState::InString { escaped: true };
+                    } else if byte == b'"' {
+                        self.state = BraceScanState::Normal;
+                    }
+                    self.index += 1;
+                }
+                BraceScanState::LineComment => {
+                    if byte == b'\n' || byte == b'\r' {
+                        self.state = BraceScanState::Normal;
+                    }
+                    self.index += 1;
+                }
+                BraceScanState::BlockComment => {
+                    if byte == b'*' && bytes.get(self.index + 1) == Some(&b'/') {
+                        self.state = BraceScanState::Normal;
+                        self.index += 2;
+                    } else {
+                        self.index += 1;
+                    }
+                }
+                BraceScanState::InPrimitive => self.step_primitive(input, bytes, byte),
+                BraceScanState::Normal => self.step_normal(input, bytes, byte)?,
+            }
+        }
+        if self.state == BraceScanState::BlockComment {
+            return Err(CodecError::Parse(format!(
+                "unclosed {} block comment",
+                self.format_label
+            )));
+        }
+        Ok(())
+    }
+
+    fn step_primitive(&mut self, input: &str, bytes: &[u8], byte: u8) {
+        let starts_comment = self.allow_comments
+            && byte == b'/'
+            && matches!(bytes.get(self.index + 1), Some(b'/' | b'*'));
+        if starts_comment
+            || self.jsonc_whitespace_len(input, byte) > 0
+            || matches!(
+                byte,
+                b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'}' | b'[' | b']' | b':' | b',' | b'"'
+            )
+        {
+            self.state = BraceScanState::Normal;
+        } else {
+            self.index += 1;
+        }
+    }
+
+    fn step_normal(&mut self, input: &str, bytes: &[u8], byte: u8) -> Result<(), CodecError> {
+        let extended_whitespace = self.jsonc_whitespace_len(input, byte);
+        if extended_whitespace > 0 {
+            self.index += extended_whitespace;
+            return Ok(());
+        }
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\r' => self.index += 1,
+            b'"' => {
+                if !self.in_object_key {
+                    self.bump_node()?;
+                }
+                self.state = BraceScanState::InString { escaped: false };
+                self.index += 1;
+            }
+            b'/' if self.allow_comments && bytes.get(self.index + 1) == Some(&b'/') => {
+                self.state = BraceScanState::LineComment;
+                self.index += 2;
+            }
+            b'/' if self.allow_comments && bytes.get(self.index + 1) == Some(&b'*') => {
+                self.state = BraceScanState::BlockComment;
+                self.index += 2;
+            }
+            b'{' => {
+                self.enter_frame(BraceFrame::Object)?;
+                self.in_object_key = true;
+                self.index += 1;
+            }
+            b'[' => {
+                self.enter_frame(BraceFrame::Array)?;
+                self.in_object_key = false;
+                self.index += 1;
+            }
+            b'}' | b']' => {
+                let _ = self.frames.pop();
+                self.in_object_key = false;
+                self.index += 1;
+            }
+            b':' => {
+                self.in_object_key = false;
+                self.index += 1;
+            }
+            b',' => {
+                self.in_object_key = matches!(self.frames.last(), Some(BraceFrame::Object));
+                self.index += 1;
+            }
+            _ => {
+                if !self.in_object_key {
+                    self.bump_node()?;
+                }
+                self.state = BraceScanState::InPrimitive;
+                self.index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn jsonc_whitespace_len(&self, input: &str, byte: u8) -> usize {
+        if !self.allow_comments {
+            return 0;
+        }
+        if matches!(byte, 0x0B | 0x0C) {
+            return 1;
+        }
+        if byte >= 0x80
+            && input.is_char_boundary(self.index)
+            && let Some(character) = input[self.index..].chars().next()
+            && character.is_whitespace()
+        {
+            return character.len_utf8();
+        }
+        0
+    }
+
+    fn enter_frame(&mut self, frame: BraceFrame) -> Result<(), CodecError> {
+        self.bump_node()?;
+        self.frames.push(frame);
+        if self.frames.len() > self.max_depth {
+            return Err(CodecError::Parse(format!(
+                "{} nesting depth exceeds maximum allowed limit ({})",
+                self.format_label, self.max_depth
+            )));
+        }
+        Ok(())
+    }
+
+    fn bump_node(&mut self) -> Result<(), CodecError> {
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > self.max_nodes {
+            return Err(CodecError::Parse(format!(
+                "{} value node count exceeds maximum allowed limit ({})",
+                self.format_label, self.max_nodes
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BraceFrame {
+    Object,
+    Array,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BraceScanState {
+    Normal,
+    InString { escaped: bool },
+    InPrimitive,
+    LineComment,
+    BlockComment,
 }

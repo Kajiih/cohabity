@@ -6,18 +6,22 @@ use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
 use crate::domain::{
     AliasMode, BaselineRecord, ConfigFormat, GuardedPath, RelPath, RuntimePath, StateKey,
-    TargetDomain, Temporal, TemporalKind, Val,
+    TargetDomain, TemporalKind, Val,
 };
 
-use super::CodecError;
 use super::json;
 use super::seed::to_json_value;
+use super::toml;
+use super::{CodecError, ParseBudget};
 
 const BASELINE_VERSION: i128 = 1;
-const BASELINE_PARSE_MAX_DEPTH: usize = 128;
-const BASELINE_PARSE_MAX_NODES: usize = 400_128;
-const DECODED_BASE_MAX_DEPTH: usize = 64;
-const DECODED_BASE_MAX_NODES: usize = 100_000;
+const DECODED_BASE_MAX_DEPTH: usize = super::MAX_NESTING_DEPTH;
+const DECODED_BASE_MAX_NODES: usize = super::MAX_VALUE_NODES;
+const TEMPORAL_SENTINEL_NODES: usize = 4;
+const BASELINE_ENVELOPE_MAX_NODES: usize = 4_096;
+const BASELINE_PARSE_MAX_DEPTH: usize = DECODED_BASE_MAX_DEPTH + 2;
+const BASELINE_PARSE_MAX_NODES: usize =
+    DECODED_BASE_MAX_NODES * TEMPORAL_SENTINEL_NODES + BASELINE_ENVELOPE_MAX_NODES;
 const KEY_VERSION: &str = "version";
 const KEY_REL_PATH: &str = "rel_path";
 const KEY_STATE_KEY: &str = "state_key";
@@ -85,7 +89,7 @@ pub fn encode_baseline(record: &BaselineRecord) -> Result<Vec<u8>, CodecError> {
         encode_base_val(&record.base_projection),
     );
 
-    let rendered = json::emit_json_value(&JsonValue::Object(root))?;
+    let rendered = json::emit_serializable(&JsonValue::Object(root))?;
     Ok(rendered.into_bytes())
 }
 
@@ -152,19 +156,13 @@ pub fn decode_baseline(expected_key: &StateKey, raw: &str) -> Result<BaselineRec
             expected_key.as_str()
         ))
     })?;
-    let base_projection = decode_base_val(raw_base, expected_key)?;
-    if base_projection.nesting_depth() > DECODED_BASE_MAX_DEPTH {
-        return Err(CodecError::Baseline(format!(
-            "baseline `{}` decoded projection exceeds max nesting depth {DECODED_BASE_MAX_DEPTH}",
-            expected_key.as_str()
-        )));
-    }
-    if base_projection.node_count() > DECODED_BASE_MAX_NODES {
-        return Err(CodecError::Baseline(format!(
-            "baseline `{}` decoded projection exceeds max node count {DECODED_BASE_MAX_NODES}",
-            expected_key.as_str()
-        )));
-    }
+    let mut budget = ParseBudget::new(
+        "baseline projection",
+        DECODED_BASE_MAX_DEPTH,
+        DECODED_BASE_MAX_NODES,
+    );
+    let max_depth = budget.max_depth();
+    let base_projection = decode_base_val(raw_base, expected_key, max_depth, &mut budget)?;
 
     Ok(BaselineRecord {
         rel_path,
@@ -283,11 +281,19 @@ fn require_string_list<'a>(
         .collect()
 }
 
-fn decode_base_val(value: Val, expected_key: &StateKey) -> Result<Val, CodecError> {
+fn decode_base_val(
+    value: Val,
+    expected_key: &StateKey,
+    remaining_depth: usize,
+    budget: &mut ParseBudget,
+) -> Result<Val, CodecError> {
+    let child_depth = budget.enter(remaining_depth).map_err(|error| {
+        CodecError::Baseline(format!("baseline `{}`: {error}", expected_key.as_str()))
+    })?;
     match value {
         Val::Array(items) => items
             .into_iter()
-            .map(|item| decode_base_val(item, expected_key))
+            .map(|item| decode_base_val(item, expected_key, child_depth, budget))
             .collect::<Result<Vec<_>, _>>()
             .map(Val::Array),
         Val::Map(entries) => {
@@ -297,7 +303,10 @@ fn decode_base_val(value: Val, expected_key: &StateKey) -> Result<Val, CodecErro
             let mut decoded = BTreeMap::new();
             for (raw_key, child_val) in entries {
                 let unescaped = unescape_sentinel_key(raw_key);
-                decoded.insert(unescaped, decode_base_val(child_val, expected_key)?);
+                decoded.insert(
+                    unescaped,
+                    decode_base_val(child_val, expected_key, child_depth, budget)?,
+                );
             }
             Ok(Val::Map(decoded))
         }
@@ -333,7 +342,11 @@ fn decode_sentinel_temporal(
     let Some(Val::String(raw)) = entries.get(SENTINEL_RAW_KEY) else {
         return Err(malformed());
     };
-    Ok(Val::Datetime(Temporal::new(kind, raw.clone())))
+    let parsed = toml::parse_toml_datetime(raw).map_err(|_| malformed())?;
+    if parsed.kind() != kind {
+        return Err(malformed());
+    }
+    Ok(Val::Datetime(parsed))
 }
 
 fn unescape_sentinel_key(key: String) -> String {
@@ -394,7 +407,7 @@ fn is_sentinel_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::FiniteF64;
+    use crate::domain::{FiniteF64, Temporal};
 
     fn nest_arrays(layers: usize, value: Val) -> Val {
         if layers == 0 {
@@ -518,5 +531,26 @@ mod tests {
         let decoded =
             decode_baseline(&record.state_key, std::str::from_utf8(&bytes).unwrap()).unwrap();
         assert_eq!(decoded, record);
+    }
+
+    #[test]
+    fn rejects_baseline_projection_exceeding_decoded_depth_or_node_limits() {
+        let key = StateKey::parse("budget").unwrap();
+        let depth_65_base = format!("{}1{}", "[".repeat(64), "]".repeat(64));
+        let depth_65_json = format!(
+            r#"{{"version":1,"rel_path":"a.json","state_key":"budget","format":"json","domain":{{"alias_mode":"none","guarded_paths":[""],"runtime_paths":[]}},"base":{depth_65_base}}}"#
+        );
+        let many_ones = std::iter::repeat_n("1", DECODED_BASE_MAX_NODES)
+            .collect::<Vec<_>>()
+            .join(",");
+        let over_nodes_json = format!(
+            r#"{{"version":1,"rel_path":"a.json","state_key":"budget","format":"json","domain":{{"alias_mode":"none","guarded_paths":[""],"runtime_paths":[]}},"base":[{many_ones}]}}"#
+        );
+
+        let depth_error = decode_baseline(&key, &depth_65_json).unwrap_err();
+        let nodes_error = decode_baseline(&key, &over_nodes_json).unwrap_err();
+
+        assert!(depth_error.to_string().contains("nesting depth"));
+        assert!(nodes_error.to_string().contains("node count"));
     }
 }

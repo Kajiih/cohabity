@@ -22,4 +22,4 @@ pub use self::txn::{
     BackupWrite, BaselineWrite, CommitBatch, ExitCode, FileToken, InspectedTarget,
     OrphanLiveTarget, PhysicalTargetKey, ResolvedTargetLocation, TargetOp, TargetToken,
 };
-pub use self::value::{FiniteF64, IntVal, Temporal, TemporalKind, Val};
+pub use self::value::{FiniteF64, IntRepr, IntVal, Temporal, TemporalKind, Val};

@@ -13,33 +13,59 @@ const TEMPORAL_LOCAL_DATETIME: &str = "local_datetime";
 const TEMPORAL_LOCAL_DATE: &str = "local_date";
 const TEMPORAL_LOCAL_TIME: &str = "local_time";
 
+/// Total sign-partitioned view of an [`IntVal`] for infallible serialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntRepr {
+    /// Strictly negative signed 64-bit integer (`i64::MIN..=-1`).
+    Negative(i64),
+    /// Non-negative unsigned 64-bit integer (`0..=u64::MAX`).
+    NonNegative(u64),
+}
+
 /// Exact 64-bit integer spanning `i64::MIN..=u64::MAX` without signed/unsigned overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct IntVal(i128);
+pub struct IntVal(IntRepr);
 
 impl IntVal {
-    /// Wraps a signed 64-bit integer.
+    /// Wraps a signed 64-bit integer, canonicalizing non-negative values into `u64`.
     #[must_use]
     pub const fn from_i64(value: i64) -> Self {
-        Self(value as i128)
+        if value < 0 {
+            Self(IntRepr::Negative(value))
+        } else {
+            #[expect(clippy::cast_sign_loss, reason = "value is checked non-negative above")]
+            Self(IntRepr::NonNegative(value as u64))
+        }
     }
 
     /// Wraps an unsigned 64-bit integer.
     #[must_use]
     pub const fn from_u64(value: u64) -> Self {
-        Self(value as i128)
+        Self(IntRepr::NonNegative(value))
+    }
+
+    /// Returns the total sign-partitioned representation (`Negative(i64)` or `NonNegative(u64)`).
+    #[must_use]
+    pub const fn to_repr(self) -> IntRepr {
+        self.0
     }
 
     /// Returns the underlying integer inside `i64::MIN..=u64::MAX`.
     #[must_use]
     pub const fn as_i128(self) -> i128 {
-        self.0
+        match self.0 {
+            IntRepr::Negative(value) => value as i128,
+            IntRepr::NonNegative(value) => value as i128,
+        }
     }
 }
 
 impl fmt::Display for IntVal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.0)
+        match self.0 {
+            IntRepr::Negative(value) => write!(formatter, "{value}"),
+            IntRepr::NonNegative(value) => write!(formatter, "{value}"),
+        }
     }
 }
 
@@ -193,6 +219,7 @@ pub enum Val {
     Map(BTreeMap<String, Self>),
 }
 
+#[cfg(test)]
 impl Val {
     /// Computes maximum nesting depth (`1` for scalars, `1 + max(children)` for containers).
     #[must_use]
@@ -338,6 +365,22 @@ mod tests {
         assert!(FiniteF64::new(f64::INFINITY).is_none());
         assert!(FiniteF64::new(f64::NEG_INFINITY).is_none());
         assert!(FiniteF64::new(1.5).is_some());
+    }
+
+    #[test]
+    fn int_val_canonicalizes_non_negative_signed_and_unsigned_boundaries() {
+        let zero_signed = IntVal::from_i64(0);
+        let zero_unsigned = IntVal::from_u64(0);
+        let max_signed = IntVal::from_i64(i64::MAX);
+        let max_unsigned = IntVal::from_u64(i64::MAX as u64);
+
+        assert_eq!(zero_signed, zero_unsigned);
+        assert_eq!(
+            hash_of(&Val::Int(zero_signed)),
+            hash_of(&Val::Int(zero_unsigned))
+        );
+        assert_eq!(max_signed, max_unsigned);
+        assert_eq!(IntVal::from_i64(-1).to_repr(), IntRepr::Negative(-1));
     }
 
     #[test]

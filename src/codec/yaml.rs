@@ -7,10 +7,10 @@ use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, NonFiniteFloatPolicy};
 
 use crate::domain::Val;
 
-use super::seed::{ValEncodable, ValSeed, ensure_no_temporal};
+use super::seed::{ValEncodable, ValSeed};
 use super::{CodecError, MAX_NESTING_DEPTH, MAX_VALUE_NODES};
 
-const MAX_YAML_SEED_DEPTH: usize = 48;
+/// Post-alias-expansion scalar byte budget (independent of the raw file read limit).
 const MAX_YAML_SCALAR_BYTES: usize = 16 * 1024 * 1024;
 const FORMAT_LABEL: &str = "YAML";
 
@@ -24,16 +24,19 @@ pub fn parse(raw: &str) -> Result<Val, CodecError> {
         budget: serde_saphyr::budget! {
             max_documents: 1,
             max_depth: MAX_NESTING_DEPTH,
-            max_nodes: MAX_VALUE_NODES,
+            // serde-saphyr counts mapping keys as nodes, while ValSeed enforces exact MAX_VALUE_NODES.
+            max_nodes: MAX_VALUE_NODES * 2,
             max_total_scalar_bytes: MAX_YAML_SCALAR_BYTES,
         },
         alias_limits: serde_saphyr::alias_limits! {
-            max_total_replayed_events: MAX_VALUE_NODES,
+            // Replayed container nodes emit up to 3 events (key scalar + start + end).
+            max_total_replayed_events: MAX_VALUE_NODES * 3,
             max_replay_stack_depth: MAX_NESTING_DEPTH,
         },
         duplicate_keys: DuplicateKeyPolicy::Error,
         merge_keys: MergeKeyPolicy::AsOrdinary,
         strict_booleans: true,
+        leading_zero_numbers_as_strings: true,
         underscored_numbers_as_strings: true,
         reject_unsupported_tags: true,
         reject_tagged_field_names: true,
@@ -45,7 +48,7 @@ pub fn parse(raw: &str) -> Result<Val, CodecError> {
     let seed_reason = Cell::new(None);
     serde_saphyr::with_deserializer_from_str_with_options(raw, options, |deserializer| {
         ValSeed::new(
-            MAX_YAML_SEED_DEPTH,
+            MAX_NESTING_DEPTH,
             MAX_VALUE_NODES,
             &node_count,
             &seed_reason,
@@ -57,14 +60,16 @@ pub fn parse(raw: &str) -> Result<Val, CodecError> {
 
 /// Emits `value` in canonical 2-space block `YAML 1.2` terminated by `\n`.
 pub fn emit(value: &Val) -> Result<String, CodecError> {
-    ensure_no_temporal(value, FORMAT_LABEL)?;
     let options = serde_saphyr::ser_options! {
         indent_step: 2,
         yaml_12: true,
         no_lang_directive: true,
     };
-    let mut rendered = serde_saphyr::to_string_with_options(&ValEncodable(value), options)
-        .map_err(|error| CodecError::Serialize(format!("YAML serialization failed: {error}")))?;
+    let mut rendered =
+        serde_saphyr::to_string_with_options(&ValEncodable::new(value, FORMAT_LABEL), options)
+            .map_err(|error| {
+                CodecError::Serialize(format!("YAML serialization failed: {error}"))
+            })?;
     if !rendered.ends_with('\n') {
         rendered.push('\n');
     }
@@ -72,17 +77,15 @@ pub fn emit(value: &Val) -> Result<String, CodecError> {
 }
 
 fn format_yaml_error(error: &serde_saphyr::Error, seed_reason: Option<&'static str>) -> CodecError {
+    let location_suffix = error.location().map_or_else(String::new, |location| {
+        format!(" at line {} column {}", location.line(), location.column())
+    });
     if let Some(reason) = seed_reason {
-        return CodecError::Parse(format!("invalid YAML value ({reason})"));
+        return CodecError::Parse(format!("invalid YAML value ({reason}){location_suffix}"));
     }
-    if let Some(location) = error.location() {
-        return CodecError::Parse(format!(
-            "invalid YAML syntax or constraint at line {} column {}",
-            location.line(),
-            location.column()
-        ));
-    }
-    CodecError::Parse("invalid YAML syntax or constraint".to_owned())
+    CodecError::Parse(format!(
+        "invalid YAML syntax or constraint{location_suffix}"
+    ))
 }
 
 #[cfg(test)]
@@ -162,5 +165,32 @@ mod tests {
             .to_string();
         assert!(!tagged_key_error.contains("secretKey"));
         assert!(!tagged_key_error.contains("secretValue"));
+    }
+
+    #[test]
+    fn accepts_depth_64_and_rejects_depth_65_in_debug_builds() {
+        let depth_64 = format!("{}1{}", "[".repeat(63), "]".repeat(63));
+        let depth_65 = format!("{}1{}", "[".repeat(64), "]".repeat(64));
+
+        assert!(parse(&depth_64).is_ok());
+        assert!(parse(&depth_65).is_err());
+    }
+
+    #[test]
+    fn preserves_leading_zero_decimals_as_strings_and_allows_50k_entry_mapping() {
+        use std::fmt::Write as _;
+
+        let parsed = parse("mode: 0755\nid: -007\n").unwrap();
+        let Val::Map(entries) = parsed else {
+            panic!("expected map");
+        };
+        let wide = (0..50_000).fold(String::new(), |mut out, index| {
+            let _ = writeln!(out, "k{index}: 1");
+            out
+        });
+
+        assert_eq!(entries.get("mode"), Some(&Val::String("0755".to_owned())));
+        assert_eq!(entries.get("id"), Some(&Val::String("-007".to_owned())));
+        assert_eq!(parse(&wide).unwrap().node_count(), 50_001);
     }
 }
