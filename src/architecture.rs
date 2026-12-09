@@ -155,7 +155,7 @@ define_architecture! {
     /// Command-line interface parsing and EPIPE-safe dispatch (`cli`).
     Cli => [Domain, Plan, Engine, Report] (owns_external: ["clap"]),
     /// Thin binary executable entrypoint (`src/bin/cohabity.rs`).
-    Bin => [Cli],
+    Bin => [Cli] (owns_external: ["signal_hook"]),
 }
 
 impl ArchitectureComponent {
