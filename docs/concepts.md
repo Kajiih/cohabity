@@ -43,7 +43,7 @@ Two-way comparison (`Live` vs. `Desired`) cannot tell whether a difference came 
 
 ![Three-way comparison separates clean updates from unacknowledged local drift](assets/three-way-reconciliation.svg)
 
-Comparisons run on parsed semantic trees rather than raw text: key order in mappings is ignored, arrays align via Myers diffing, booleans never equal numbers, whole floats equal matching integers, and clean targets write zero bytes (keeping comments and formatting intact). On mutated writes, `cohabity` emits deterministic canonical syntax for the target's format (`NG3`; see [spec.md §2.1](spec.md#21-supported-formats-semantic-equivalence-and-canonical-output) for per-format rules and `protojson` casing tolerance).
+Comparisons run on parsed semantic trees rather than raw text: key order in mappings is ignored, forward update patches align arrays via Myers diffing while 3-way conflicts recurse element-by-element only on index-aligned arrays, booleans never equal numbers, whole floats equal matching integers, and clean targets write zero bytes (keeping comments and formatting intact). On mutated writes, `cohabity` emits deterministic canonical syntax for the target's format (`NG3`; see [spec.md §2.1](spec.md#21-supported-formats-semantic-equivalence-and-canonical-output) for per-format rules and `protojson` casing tolerance).
 
 ---
 
@@ -76,7 +76,8 @@ flowchart LR
     ACTIVE -- "No (retired orphan)" --> KIND{"Was whole-file<br/>(G=root, R=empty)?"}
     KIND -- "No (partial)" --> PART["Drop Base only<br/>(keep live file)"]:::clean
     KIND -- "Yes (whole-file)" --> ORPH{"Live == Base?"}
-    ORPH -- "Yes / absent / symlink" --> RM["Remove clean file<br/>+ drop Base"]:::write
+    ORPH -- "Yes (regular == Base)" --> RM["Unlink clean file<br/>+ drop Base"]:::write
+    ORPH -- "Absent / symlink" --> DROP["Drop stale Base only<br/>(keep symlink)"]:::clean
     ORPH -- "Drifted / invalid" --> HALT
 ```
 
@@ -85,7 +86,7 @@ flowchart LR
 Key domain-evolution behaviors (full normative rules in [spec.md §2.3](spec.md#23-lifecycle--reconciliation-rules)):
 
 - **Narrowing vs. widening ownership:** Narrowing `guardedPaths` or adding `runtimePaths` re-projects the prior `Base` automatically so handing keys back to an app never triggers false drift. Widening ownership claims keys with no prior baseline, so it auto-converges only if `Live` already matches `Desired` and otherwise halts (`exit 1`) for review.
-- **Seamless `stateKey` renames:** Renaming `stateKey` for an unchanged `relPath` migrates the stored baseline without deleting or rewriting the live file.
+- **Seamless `stateKey` renames & `group` edits:** Renaming `stateKey` or updating `group` for an unchanged `relPath` self-heals the stored baseline without deleting or rewriting the live file.
 - **Safety and confinement:** All reads, writes, locks, and backups obey home-directory `*at`/`O_NOFOLLOW` confinement, `UID 0` safety refusals, and crash-safe CAS commits ([spec.md §4](spec.md#4-security-safety-and-reliability-guarantees) and [design.md §5](design.md#5-security-threat-model--posix-mitigations)).
 
 ---

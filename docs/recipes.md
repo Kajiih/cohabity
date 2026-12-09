@@ -1,6 +1,6 @@
 # Manifest Recipes
 
-These worked recipes show how to configure `manifest.json` (`version = 1`) for the five most common Tier-2 config scenarios. For the complete manifest field schema and per-format parsing/emission rules (`json`, `jsonc`, `toml`, `yaml`), see [docs/spec.md §2.1](spec.md#21-supported-formats-semantic-equivalence-and-canonical-output) and [§3.1](spec.md#31-manifest-schema-manifestjson-version--1).
+These worked recipes show how to configure `manifest.json` (`version = 2`) for the five most common Tier-2 config scenarios. For the complete manifest field schema and per-format parsing/emission rules (`json`, `jsonc`, `toml`, `yaml`), see [docs/spec.md §2.1](spec.md#21-supported-formats-semantic-equivalence-and-canonical-output) and [§3.1](spec.md#31-manifest--baseline-schema-version--2).
 
 | Scenario | Key Manifest Settings | Jump To |
 | :--- | :--- | :--- |
@@ -20,6 +20,7 @@ Editor configs such as VS Code's `settings.json` allow comments and trailing com
 {
   "relPath": ".config/Code/User/settings.json",
   "stateKey": "vscode-settings",
+  "group": "editors",
   "format": "jsonc",
   "mode": "0644",
   "guardedPaths": [""],
@@ -112,12 +113,14 @@ Declare the immutable store prefix in top-level `retireSymlinkPrefixes`:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "retireSymlinkPrefixes": ["/nix/store/"],
+  "remediationCommand": ["cohabity", "reset"],
   "files": [
     {
       "relPath": ".config/alacritty/alacritty.toml",
       "stateKey": "alacritty",
+      "group": "terminal",
       "format": "toml",
       "mode": "0644",
       "desiredSourcePath": "/nix/store/abc123-alacritty.toml"
@@ -138,4 +141,4 @@ Change `stateKey` (for example `"alacritty"` → `"alacritty-toml"`) while keepi
 Remove its entry from `files[]`:
 
 - **Partial-file target** (`guardedPaths ≠ [""]` or non-empty `runtimePaths`): `apply` drops baseline tracking and leaves the shared live file on disk.
-- **Whole-file target** (`guardedPaths: [""]`, `runtimePaths: []`): `apply` unlinks the live file only if `Live == Base`. If locally modified, `check` and `apply` halt (`exit 1`) until you explicitly run `cohabity reset <relPath>` (saving a `0600` backup before unlinking).
+- **Whole-file target** (`guardedPaths: [""]`, `runtimePaths: []`): `apply` unlinks the live file only if `Live == Base`. If locally modified, `check` and `apply` halt (`exit 1`) until you explicitly run `cohabity reset -k <stateKey>` (or pass the path selector relative to your current working directory), saving a `0600` backup before unlinking.

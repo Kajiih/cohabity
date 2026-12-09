@@ -2,7 +2,7 @@
 
 ## Authoritative Interface Contract
 
-The external interface, behavioral semantics, CLI flags, `manifest.json` schema, exit codes (`{0, 1, 2}`), `--format json` envelope, security/safety guarantees, and black-box acceptance criteria in [docs/spec.md](docs/spec.md) are **locked (v1.0 contract)**.
+The external interface, behavioral semantics, CLI flags, `manifest.json` (`version: 2`) schema, exit codes (`{0, 1, 2, 3, 130}`), `--format json` (`schema_version: 2`) envelope, security/safety guarantees, and black-box acceptance criteria in [docs/spec.md](docs/spec.md) are **locked (v2 contract)**.
 
 - Do not alter CLI subcommands, flag names, manifest schema fields, projection/grafting invariants (`I1`–`I3`), or exit-code contracts silently without explicit user sign-off.
 - Treat `NG1`–`NG8` in [docs/spec.md](docs/spec.md) as hard boundaries: keep `cohabity` focused strictly on Tier-2 structured files, leaving comment/whitespace formatting to upstream declarative sources (`NG3`) and multi-surface hook multiplexing to external orchestrators (`NG2`).
@@ -23,7 +23,7 @@ Run the narrowest verification checks covering your changes, and run the full ga
 
 ## Architecture & Component Boundaries
 
-`cohabity` enforces compile-time acyclicity across the declared component catalog in `src/architecture.rs` and verifies root declarations and top-level module parity, the narrowed `src/lib.rs` public surface (`architecture`, `cli`, and `architecture_component!`), and the `crates/cohabity-py` -> `cohabity::cli` boundary in `tests/architecture_conformance.rs`. Intra-crate component edges and `owns_external` crate ownership document the structural contract checked during review via `omnicoach graph`.
+`cohabity` enforces compile-time acyclicity across the declared component catalog in `src/architecture.rs` and verifies root declarations and top-level module parity, the narrowed `src/lib.rs` public surface (`architecture`, `cli`, and `architecture_component!`), and the `crates/cohabity-py` -> `cohabity::cli` boundary in `tests/architecture_conformance.rs`. `omnicoach code` statically enforces actual intra-crate component/submodule imports and `owns_external` crate ownership against this catalog.
 
 When adding a new top-level module under `src/`:
 
@@ -35,7 +35,7 @@ When adding a new top-level module under `src/`:
 
 - **No post-link `strip` on macOS:** `[profile.release]` intentionally omits `strip = "symbols"` so Apple Silicon binaries and `cp310-abi3` wheels (`_cohabity.abi3.so`) keep their linker-generated ad-hoc `LC_CODE_SIGNATURE` intact (`codesign --verify --strict`). Only Linux release artifacts strip symbols explicitly in `Kajiih/CrabForge`'s reusable `rust-release-artifacts.yml`.
 - **Release tags match the crate version:** Bump `[workspace.package] version` in `Cargo.toml` before pushing a `v<version>` tag; the release workflow refuses to publish a tag that disagrees with it.
-- **EPIPE-safe output:** Write CLI output via unlocked `io::stdout()` / `io::stderr()` handles and treat `io::ErrorKind::BrokenPipe` as exit code `0`.
+- **EPIPE-safe output:** Write CLI output via unlocked `io::stdout()` / `io::stderr()` handles and preserve the planned `ExitCode` silently on `io::ErrorKind::BrokenPipe` (escalating non-pipe stdout errors on `Clean`/`PendingWrites` to `Fatal` with a best-effort stderr notice).
 
 ## Template Synchronization (`CrabForge`)
 

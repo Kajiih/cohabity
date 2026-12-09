@@ -31,11 +31,12 @@ Create a desired config file and a `manifest.json` (by default loaded from `$XDG
 ```json
 // manifest.json
 {
-  "version": 1,
+  "version": 2,
   "files": [
     {
       "relPath": ".config/app/config.json",
       "stateKey": "app-config",
+      "group": "app",
       "format": "json",
       "mode": "0600",
       "guardedPaths": ["/userSettings"],
@@ -49,7 +50,7 @@ Create a desired config file and a `manifest.json` (by default loaded from `$XDG
 ### 1. Converge (`apply`)
 
 ```bash
-cohabity --manifest ./manifest.json apply
+cohabity apply --manifest ./manifest.json
 ```
 
 ```text
@@ -59,7 +60,7 @@ cohabity --manifest ./manifest.json apply
 Re-running `apply` writes zero bytes (`inode` and `mtime` stay unchanged):
 
 ```text
-.config/app/config.json: clean
+All 1 target clean.
 ```
 
 ### 2. Local edit triggers a preflight halt (`check`)
@@ -67,24 +68,24 @@ Re-running `apply` writes zero bytes (`inode` and `mtime` stay unchanged):
 Suppose the app updates `/userSettings/localHostname` (a runtime hole) and writes `/auth/oauthToken` (an unguarded sibling), while you change `/userSettings/theme` to `"light"` in the UI:
 
 ```bash
-cohabity --manifest ./manifest.json check
+cohabity check --manifest ./manifest.json
 ```
 
 ```text
 .config/app/config.json: drift
-  ~ /userSettings/theme: expected "dark", live has "light"
+  ~ /userSettings/theme: desired "dark", live "light"
 
-Run `cohabity reset .config/app/config.json` to reset drifted targets.
+Run `cohabity reset --manifest ./manifest.json -k app-config` to reset drifted targets.
 ```
 
-`check` exits `1`; neither `/userSettings/localHostname` nor `/auth/oauthToken` appears in the diff.
+`check` exits `1` (and prints zero bytes when clean or pending); neither `/userSettings/localHostname` nor `/auth/oauthToken` appears in the diff.
 
 ### 3. Promote upstream or explicitly `reset`
 
 Update `desired/app.json` to `"light"` (so `apply` converges with zero writes), or discard the local change with `reset`:
 
 ```bash
-cohabity --manifest ./manifest.json reset .config/app/config.json
+cohabity reset --manifest ./manifest.json -k app-config
 ```
 
 ```text
@@ -95,12 +96,15 @@ cohabity --manifest ./manifest.json reset .config/app/config.json
 
 ## Commands at a Glance
 
-- `cohabity status` — Read-only inspection; always exits `0` on valid config/I/O even when showing drift.
-- `cohabity check` — Read-only preflight gate; exits `1` on any drift, parse error, or drifted whole-file orphan.
-- `cohabity apply [-n|--dry-run]` — Converge clean updates and missing targets; halts (`exit 1`) with zero writes on drift.
-- `cohabity reset [-n|--dry-run] (--all | <target>...)` — Explicitly discard drift after writing a `0600` backup.
+- `cohabity status [SELECTORS...]` — Concise read-only inspection (non-clean targets by default; `-v`/`--verbose` includes clean and housekeeping rows); always exits `0` on valid config/I/O even on drift.
+- `cohabity diff [SELECTORS...]` — Sequential forward patches for pending updates and 3-way drift conflicts (`exit 0` no target writes, `exit 3` pending target writes, `exit 1` drift).
+- `cohabity check [SELECTORS...]` — Silent read-only preflight gate (`0` bytes on `exit 0`; drift conflicts + `-k <stateKey>` reset hint on `exit 1`).
+- `cohabity apply [-n|--dry-run] [SELECTORS...]` — Converge clean updates and missing targets; halts (`exit 1`) with zero writes on drift.
+- `cohabity reset [-n|--dry-run] (--all | SELECTORS...)` — Explicitly discard drift after writing a `0600` backup.
+- `cohabity info` — Strictly `O(1)` host discovery (`configured`, `uninitialized`, `orphaned_state`, `invalid_manifest`, `invalid_state_dir`) with zero `mkdir`, `flock`, or `readdir`.
+- `cohabity validate [--manifest <PATH>]` — Offline static validation of manifest schema, collisions, and desired sources without touching `$HOME` or `<stateDir>`.
 
-Run `cohabity --help` for full flag syntax, or see [docs/spec.md](docs/spec.md#3-external-interfaces--wire-contracts) for discovery precedence, `{0, 1, 2}` exit-code semantics, and `--format json` (`schema_version: 1`).
+Global options (`--format plain|json`, mutually exclusive `-q`/`--quiet` and `-v`/`--verbose`) work in any position; host flags (`--home`, `--manifest`, `--state-dir`) live on host-touching subcommands (`validate` accepts only `--manifest`). Selectors work uniformly across `status`, `diff`, `check`, `apply`, and `reset` via cwd-relative exact paths or trailing-`/` descendant prefixes, `-k`/`--key <STATE_KEY>`, and `-g`/`--group <GROUP>`. Run `cohabity --help` for full flag syntax, or see [docs/spec.md](docs/spec.md#3-external-interfaces--wire-contracts) for discovery precedence, `{0, 1, 2, 3, 130}` exit-code semantics, and `--format json` (`schema_version: 2`).
 
 ## Platform Support & Packaging
 
@@ -116,7 +120,7 @@ Run `cohabity --help` for full flag syntax, or see [docs/spec.md](docs/spec.md#3
 | [Core Concepts](docs/concepts.md) | Visual mental model: ownership tiers, projection/grafting, 3-way reconciliation, and lifecycle transitions. |
 | [Manifest Recipes](docs/recipes.md) | Worked configurations for `jsonc` editors, shared daemon configs, array wildcards, `protojson`, and symlink retirement. |
 | [Workflows & Integrations](docs/workflows.md) | Daily operations, drift recovery, Nix / Home Manager activation hooks, allowlisted-Python deployment, and troubleshooting. |
-| [Interface Specification](docs/spec.md) | Single normative reference for the `v1.0` contract: manifest schema, format rules, exit codes, JSON output, guarantees, and acceptance criteria. |
+| [Interface Specification](docs/spec.md) | Single normative reference for the `v2` contract: manifest `version = 2` schema, uniform selectors, format rules, exit codes, JSON `v2` envelopes, guarantees, and acceptance criteria. |
 | [Architecture & Design](docs/design.md) | Internal Rust FCIS architecture, component DAG, POSIX threat model, and design trade-offs. |
 
 ## License

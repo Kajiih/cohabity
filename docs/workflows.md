@@ -2,48 +2,68 @@
 
 This guide covers daily CLI operations, resolving drift safely, wiring `cohabity` into host activation hooks and multiplexers, and troubleshooting failures.
 
-For authoritative discovery precedence, exit codes, and the `--format json` (`schema_version: 1`) envelope schema, see [docs/spec.md §3](spec.md#3-external-interfaces--wire-contracts). For full CLI flags, run `cohabity --help`.
+For authoritative discovery precedence, uniform selectors, exit codes (`{0, 1, 2, 3, 130}`), and the `--format json` (`schema_version: 2`) envelope schemas, see [docs/spec.md §3](spec.md#3-external-interfaces--wire-contracts). For full CLI flags, run `cohabity --help`.
 
 ---
 
 ## 1. Daily Operations & Drift Recovery
 
-### Inspect Without Failing (`status`)
+### Inspect Without Failing (`status`) and Preview Changes (`diff`)
 
-`status` reports every active target and retired orphan without acquiring locks, creating `<stateDir>`, or returning `exit 1` on drift—making it safe in shell prompts and status dashboards:
+`status` reports non-clean active targets and retired orphans without acquiring locks, creating `<stateDir>`, or returning `exit 1` on drift—making it safe in shell prompts and status dashboards. Pass `-v`/`--verbose` to include clean and housekeeping rows, or `-q`/`--quiet` to suppress clean and pending chatter while keeping unapplied drift:
 
 ```bash
 cohabity status
 ```
 
 ```text
-.config/karabiner/karabiner.json: clean
 .config/alacritty/alacritty.toml: pending (update)
 .config/agent-cli/config.json: drift
-  ~ /userSettings/theme: expected "dark", live has "light"
+  ~ /userSettings/theme: desired "dark", live "light"
 
-Run `cohabity reset .config/agent-cli/config.json` to reset drifted targets.
+Run `cohabity reset -k agent-cli-config` to reset drifted targets.
+```
+
+`diff` shows sequential forward patches for pending updates (`live -> desired`) and 3-way drift conflicts, exiting `0` when no `--home` target writes are needed (including baseline-only housekeeping), `3` when pending target writes exist with zero drift, and `1` when drift is present (`-v` includes converged and baseline housekeeping rows; `-q` suppresses pending rows):
+
+```bash
+cohabity diff
+```
+
+```text
+.config/alacritty/alacritty.toml: update
+  ~ /font/size: 13 -> 14
 ```
 
 ### Preflight (`check`), Preview (`apply -n`), and Converge (`apply`)
 
-- `cohabity check` runs the full read-only preflight and exits `1` on any drift, parse error, ambiguous `protojson` alias, or drifted whole-file orphan.
-- `cohabity apply --dry-run` (`-n`) prints planned actions (`pending (create)`, `pending (update)`, `pending (retire-symlink)`, `chmod (needs 0600)`) without locking or touching disk, and exits `1` on drift.
+- `cohabity check` runs the full read-only preflight silently (`0` bytes on `exit 0` unless `-v` is passed, whether clean or pending) and exits `1` with 3-way drift conflicts and a `-k <stateKey>` reset command on any drift, parse error, ambiguous `protojson` alias, or drifted whole-file orphan.
+- `cohabity apply --dry-run` (`-n`) prints planned non-clean actions (`pending (create)`, `pending (update)`, `pending (retire-symlink)`, `pending (chmod 0644 -> 0600)`) without locking or touching disk, and exits `1` on drift.
 - `cohabity apply` atomically stages, verifies `(dev, ino, sha256)` preconditions, and commits all clean updates—or exits `1` with zero target writes if anything drifted.
+
+All five reconciliation commands (`status`, `diff`, `check`, `apply`, `reset`) accept the same selectors by union: cwd-relative exact paths (no built-in `~` expansion; the shell expands unquoted `~`), trailing-`/` strict-descendant directory prefixes, repeatable `-k`/`--key <STATE_KEY>`, and repeatable `-g`/`--group <GROUP>`.
+
+### Host Discovery (`info`) and Offline CI Validation (`validate`)
+
+- `cohabity info` probes resolved paths and host readiness (`configured`, `uninitialized`, `orphaned_state`, `invalid_manifest`, `invalid_state_dir`) in strictly `O(1)` (`lstat` + manifest read only; zero `mkdir`, `flock`, or `readdir`; `-q` silent on `exit 0`). In `--format json`, it emits the typed discovery envelope with full structured `diagnostics[]` even on `exit 2`.
+- `cohabity validate --manifest ./manifest.json` validates manifest v2 schema, cross-entry collisions, desired-file syntax, and Invariant `I2` across every entry in one pass without touching `$HOME` or `<stateDir>` (ideal for Nix/CI checks under an empty environment).
 
 ### Resolving Drift (`reset` vs. Upstream Promotion)
 
-When `check` or `apply` halts (`exit 1`), choose one of two paths:
+When `diff`, `check`, or `apply` halts (`exit 1`), choose one of two paths:
 
 1. **Keep the local change:** Update `desiredSourcePath` upstream with the diffed setting and re-run `cohabity apply`. Because `Project(Live) == Project(Desired)`, `apply` updates the baseline with zero target writes.
 2. **Discard the local change:** Preview or apply an explicit `reset`:
 
 ```bash
-# Preview which files will be backed up and restored
-cohabity reset --dry-run .config/agent-cli/config.json
+# Preview which files will be backed up and restored (includes 3-way conflict details)
+cohabity reset --dry-run -k agent-cli-config
 
-# Reset specific targets (accepts relative, ./..., ~/..., or --home-contained absolute paths)
-cohabity reset .config/agent-cli/config.json
+# Reset specific targets by --key (-k), --group (-g), exact path, or trailing-/ directory prefix
+cohabity reset -k agent-cli-config
+cohabity reset ~/.config/agent-cli/config.json
+cohabity reset ~/.config/agent-cli/
+cohabity reset -g editors
 
 # Or reset every drifted target and drifted orphan in the manifest
 cohabity reset --all
@@ -52,7 +72,7 @@ cohabity reset --all
 > [!NOTE]
 > `reset` writes raw pre-reset bytes to `<filename><backupSuffix>` (`0600`, default `.cohabity-old`) **strictly when discarding actual drift, parse errors, or ambiguous aliases** (including `0`-byte drifted files). Running `reset` on an already-clean target leaves existing backups untouched.
 >
-> Separate target paths starting with `-` using `--` (for example `cohabity reset -- -custom.json`); `cohabity` inserts `--` automatically in remediation hints.
+> Generated `next_steps` remediation hints target `-k <stateKey>` so commands work from any working directory, including for paths starting with `-` or literal `~`. When passing a leading-dash path interactively, separate it with `--` (for example `cohabity reset -- -custom.json`).
 
 ---
 
@@ -65,21 +85,21 @@ sequenceDiagram
     autonumber
     actor User
     participant Host as Host Activator (Nix / Home Manager)
-    participant DG as cohabity
+    participant Cohabity as cohabity
     participant Disk as Target Files & State
 
     User->>Host: Run host switch / activation
-    Host->>DG: Preflight: cohabity check
-    DG->>Disk: Read-only inspect (no lock, no writes)
+    Host->>Cohabity: Preflight: cohabity check
+    Cohabity->>Disk: Read-only inspect (no lock, no writes)
     alt Drift detected (exit 1) or fatal error (exit 2)
-        DG-->>Host: Structural diff + non-zero exit
+        Cohabity-->>Host: Structural diff + non-zero exit
         Host-->>User: Abort activation (0 symlinks or targets mutated)
     else All targets clean or cleanly updateable (exit 0)
-        DG-->>Host: exit 0
+        Cohabity-->>Host: exit 0
         Host->>Disk: Switch Tier-1 store symlinks & packages
-        Host->>DG: Converge: cohabity apply
-        DG->>Disk: Lock → stage → fsync → CAS rename → save Base
-        DG-->>Host: exit 0 (converged)
+        Host->>Cohabity: Converge: cohabity apply
+        Cohabity->>Disk: Lock → stage → fsync → CAS rename → save Base
+        Cohabity-->>Host: exit 0 (converged)
         Host-->>User: Activation complete
     end
 ```
@@ -107,12 +127,12 @@ if ! command -v cohabity >/dev/null 2>&1; then
 fi
 
 # Phase 1: Preflight before Tier-1 link generation
-cohabity --home "$HOME" --manifest "$MANIFEST" check
+cohabity check --home "$HOME" --manifest "$MANIFEST" --state-dir "$STATE_DIR"
 
 # Phase 2: Host activator updates Tier-1 symlinks / packages here ...
 
 # Phase 3: Converge Tier-2 files after link generation
-cohabity --home "$HOME" --manifest "$MANIFEST" apply
+cohabity apply --home "$HOME" --manifest "$MANIFEST" --state-dir "$STATE_DIR"
 ```
 
 ### Root System Activations (`nix-darwin` / `nixos-rebuild`)
@@ -120,14 +140,14 @@ cohabity --home "$HOME" --manifest "$MANIFEST" apply
 `cohabity` refuses effective `UID 0` runs against a non-root `--home` (`exit 2`). Drop privileges explicitly when invoking from a root activation script:
 
 ```bash
-sudo -u "$TARGET_USER" -H cohabity --home "$TARGET_HOME" --manifest "$MANIFEST" check
+sudo -u "$TARGET_USER" -H cohabity check --home "$TARGET_HOME" --manifest "$MANIFEST"
 ```
 
 ---
 
 ## 3. Multiplexers & Binary-Allowlisted Endpoints
 
-- **External hook multiplexers and CI:** Invoke `cohabity --format json <subcommand>` and branch on `{0, 1, 2}` exit codes or inspect the `schema_version: 1` envelope ([spec.md §3.3](spec.md#33-exit-codes--output-formats)).
+- **External hook multiplexers and CI:** Invoke `cohabity status --format json` (always `exit 0` on valid config/I/O, including derived `summary`, unified `entries[]`, `next_steps[]`, and `diagnostics[]` so rich callers can parse with `check=True`), `cohabity info --format json` for `O(1)` readiness discovery, `cohabity diff` for `{0, 1, 3}` change-gate branching, and `cohabity validate --manifest <PATH>` in offline CI checks ([spec.md §3.3](spec.md#33-exit-codes--output-formats)). Usage errors under `--format json` emit a valid `schema_version: 2` error envelope on stdout (`exit 2`), and piping into `head` preserves the planned exit code on `BrokenPipe`.
 - **Managed macOS endpoints (e.g., Santa Lockdown):** Where unsigned standalone executables are blocked, install the `cp310-abi3` wheel under an allowlisted Python `≥ 3.10` runtime (for example via `uv tool install`). The wheel exposes the identical `cohabity` CLI backed by `_cohabity.abi3.so`, with full parity on exit codes, `--format json`, and `SIGINT` cancellation (`exit 130`).
 
 ---
@@ -136,11 +156,11 @@ sudo -u "$TARGET_USER" -H cohabity --home "$TARGET_HOME" --manifest "$MANIFEST" 
 
 | Symptom / Exit Code | Likely Cause | Resolution |
 | :--- | :--- | :--- |
-| `exit 1` with structural diff | Local edit or UI toggle changed a guarded key. | Promote the change into `desiredSourcePath`, or run `cohabity reset <relPath>` (creates a `0600` backup first). |
-| `exit 1` with `parse error` | Live file is truncated, malformed syntax, or invalid UTF-8 (including `0`-byte files). | Inspect the live file, or run `cohabity reset <relPath>` to save a `0600` backup and restore `Desired`. |
-| `exit 1` with `ambiguous alias` | Under `aliasMode: "protojson"`, both `camelCase` and `snake_case` keys exist in one object. | Remove the duplicate key manually, or run `cohabity reset <relPath>` to preserve unguarded siblings and restore canonical keys. |
-| `exit 1` with `orphan drift` | A retired whole-file target was edited locally after its last baseline. | Save any wanted settings elsewhere, then run `cohabity reset <relPath>` to back up (`0600`) and remove it. |
+| `exit 1` with structural diff | Local edit or UI toggle changed a guarded key. | Promote the change into `desiredSourcePath`, or run `cohabity reset -k <stateKey>` (creates a `0600` backup first). |
+| `exit 1` with `parse error` | Live file is truncated, malformed syntax, or invalid UTF-8 (including `0`-byte JSON, JSONC, and YAML files; an empty TOML file is a valid empty mapping). | Inspect the live file, or run `cohabity reset -k <stateKey>` to save a `0600` backup and restore `Desired`. |
+| `exit 1` with `ambiguous alias` | Under `aliasMode: "protojson"`, both `camelCase` and `snake_case` keys exist in one object. | Remove the duplicate key manually, or run `cohabity reset -k <stateKey>` to preserve unguarded siblings and restore canonical keys. |
+| `exit 1` with `orphan drift` | A retired whole-file target was edited locally after its last baseline. | Save any wanted settings elsewhere, then run `cohabity reset -k <stateKey>` to back up (`0600`) and remove it. |
 | `exit 2`: symlink refusal | Leaf symlink points outside `retireSymlinkPrefixes`, contains `..`, or an ancestor symlink escapes `--home`. | Add the store prefix to `retireSymlinkPrefixes` when retiring a Tier-1 store link, or replace the escaping symlink manually. |
 | `exit 2`: `UID 0` refusal | Invoked as `root` against a non-root `--home`. | Drop privileges (`sudo -u "$USER" -H cohabity ...`). |
 | `exit 2`: CAS mismatch | An app modified the target between preflight inspection and atomic commit. | Wait for the app to finish writing, inspect with `cohabity status`, and re-run `cohabity apply`. |
-| `exit 2`: lock busy | Another `apply` or `reset` holds `<stateDir>/lock`. | Wait for the concurrent run to finish, then retry. |
+| `exit 2`: lock error | `<stateDir>/lock` is a symlink/non-regular file, or the OS rejected `flock`. (Concurrent `apply`/`reset` runs wait cleanly and cancel with `exit 130` on `Ctrl-C`.) | Inspect `<stateDir>/lock` permissions/type and retry once the filesystem issue is resolved. |
