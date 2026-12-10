@@ -37,7 +37,7 @@ cohabity diff
 
 ### Preflight (`check`), Preview (`apply -n`), and Converge (`apply`)
 
-- `cohabity check` runs the full read-only preflight silently (`0` bytes on `exit 0` unless `-v` is passed, whether clean or pending) and exits `1` with 3-way drift conflicts and a `-k <stateKey>` reset command on any drift, parse error, ambiguous `protojson` alias, or drifted whole-file orphan.
+- `cohabity check` runs the full read-only preflight silently (`0` bytes on `exit 0` unless `-v` is passed, whether clean or pending) and exits `1` with 3-way drift conflicts and a `-k <stateKey>` reset command on any drift, parse error, ambiguous `protojson` alias, non-mapping routing ancestor, or drifted whole-file orphan.
 - `cohabity apply --dry-run` (`-n`) prints planned non-clean actions (`pending (create)`, `pending (update)`, `pending (retire-symlink)`, `pending (chmod 0644 -> 0600)`) without locking or touching disk, and exits `1` on drift.
 - `cohabity apply` atomically stages, verifies `(dev, ino, sha256)` preconditions, and commits all clean updates—or exits `1` with zero target writes if anything drifted.
 
@@ -70,7 +70,7 @@ cohabity reset --all
 ```
 
 > [!NOTE]
-> `reset` writes raw pre-reset bytes to `<filename><backupSuffix>` (`0600`, default `.cohabity-old`) **strictly when discarding actual drift, parse errors, or ambiguous aliases** (including `0`-byte drifted files). Running `reset` on an already-clean target leaves existing backups untouched.
+> `reset` writes raw pre-reset bytes to `<filename><backupSuffix>` (`0600`, default `.cohabity-old`) **strictly when discarding actual drift, parse errors, ambiguous aliases, or non-mapping routing ancestors** (including `0`-byte drifted files). Running `reset` on an already-clean target leaves existing backups untouched.
 >
 > Generated `next_steps` remediation hints target `-k <stateKey>` so commands work from any working directory, including for paths starting with `-` or literal `~`. When passing a leading-dash path interactively, separate it with `--` (for example `cohabity reset -- -custom.json`).
 
@@ -159,6 +159,7 @@ sudo -u "$TARGET_USER" -H cohabity check --home "$TARGET_HOME" --manifest "$MANI
 | `exit 1` with structural diff | Local edit or UI toggle changed a guarded key. | Promote the change into `desiredSourcePath`, or run `cohabity reset -k <stateKey>` (creates a `0600` backup first). |
 | `exit 1` with `parse error` | Live file is truncated, malformed syntax, or invalid UTF-8 (including `0`-byte JSON, JSONC, and YAML files; an empty TOML file is a valid empty mapping). | Inspect the live file, or run `cohabity reset -k <stateKey>` to save a `0600` backup and restore `Desired`. |
 | `exit 1` with `ambiguous alias` | Under `aliasMode: "protojson"`, both `camelCase` and `snake_case` keys exist in one object. | Remove the duplicate key manually, or run `cohabity reset -k <stateKey>` to preserve unguarded siblings and restore canonical keys. |
+| `exit 1` with `non-mapping ancestor` | An unowned routing ancestor on disk holds a scalar or array instead of a mapping container. | Inspect the live file, or run `cohabity reset -k <stateKey>` to save a `0600` backup and restore the guarded subtree while preserving unguarded siblings. |
 | `exit 1` with `orphan drift` | A retired whole-file target was edited locally after its last baseline. | Save any wanted settings elsewhere, then run `cohabity reset -k <stateKey>` to back up (`0600`) and remove it. |
 | `exit 2`: symlink refusal | Leaf symlink points outside `retireSymlinkPrefixes`, contains `..`, or an ancestor symlink escapes `--home`. | Add the store prefix to `retireSymlinkPrefixes` when retiring a Tier-1 store link, or replace the escaping symlink manually. |
 | `exit 2`: `UID 0` refusal | Invoked as `root` against a non-root `--home`. | Drop privileges (`sudo -u "$USER" -H cohabity ...`). |
