@@ -68,10 +68,10 @@ flowchart LR
     RET -- "Yes" --> RETIRE["Retire symlink →<br/>regular file (no backup)"]:::write
     RET -- "No" --> FATAL["Fatal error (exit 2)"]:::fatal
 
-    ACTIVE -- "Yes: regular file" --> CMP["3-way compare<br/>(Base, P_L, P_D)"]
+    ACTIVE -- "Yes: regular file" --> CMP["Per-pointer 3-way<br/>reconcile (Base, P_L, P_D)"]
     CMP -- "P_L == P_D" --> CLEAN["Clean no-op<br/>(chmod if mode drifted)"]:::clean
-    CMP -- "P_L == Base ≠ P_D" --> UPD["Converge via Graft(D, L)<br/>(no backup)"]:::write
-    CMP -- "Drift / parse error" --> HALT["Halt batch (exit 1)<br/>or reset with 0600 backup"]:::drift
+    CMP -- "Every pointer clean<br/>(matches Base/Desired or absent new)" --> UPD["Converge via Graft(D, L)<br/>(no backup)"]:::write
+    CMP -- "Drift / parse error /<br/>non-mapping ancestor" --> HALT["Halt batch (exit 1)<br/>or reset with 0600 backup"]:::drift
 
     ACTIVE -- "No (retired orphan)" --> KIND{"Was whole-file<br/>(G=root, R=empty)?"}
     KIND -- "No (partial)" --> PART["Drop Base only<br/>(keep live file)"]:::clean
@@ -85,7 +85,7 @@ flowchart LR
 
 Key domain-evolution behaviors (full normative rules in [spec.md §2.3](spec.md#23-lifecycle--reconciliation-rules)):
 
-- **Narrowing vs. widening ownership:** Narrowing `guardedPaths` or adding `runtimePaths` re-projects the prior `Base` automatically so handing keys back to an app never triggers false drift. Widening ownership claims keys with no prior baseline, so it auto-converges only if `Live` already matches `Desired` and otherwise halts (`exit 1`) for review.
+- **Narrowing vs. widening ownership:** Baseline coverage is projected per pointer onto the new domain. Narrowing `guardedPaths` or adding `runtimePaths` preserves `Base` on remaining keys so handing keys back to an app never triggers false drift. Widening ownership (adding `guardedPaths`, removing map `runtimePaths` holes, or widening a key into its parent container) preserves `Base` on previously guarded keys and auto-converges newly claimed keys when absent on disk or already equal to `Desired`, halting (`exit 1`) on any pre-existing differing value or non-mapping routing ancestor.
 - **Seamless `stateKey` renames & `group` edits:** Renaming `stateKey` or updating `group` for an unchanged `relPath` self-heals the stored baseline without deleting or rewriting the live file.
 - **Safety and confinement:** All reads, writes, locks, and backups obey home-directory `*at`/`O_NOFOLLOW` confinement, `UID 0` safety refusals, and crash-safe CAS commits ([spec.md §4](spec.md#4-security-safety-and-reliability-guarantees) and [design.md §5](design.md#5-security-threat-model--posix-mitigations)).
 
