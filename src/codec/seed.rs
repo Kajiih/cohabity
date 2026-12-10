@@ -6,7 +6,6 @@ use std::fmt;
 
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{self, Serialize, SerializeMap as _, SerializeSeq as _, Serializer};
-use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
 use crate::domain::{FiniteF64, IntRepr, IntVal, Val};
 
@@ -317,31 +316,5 @@ pub(super) fn serialize_int<S: Serializer>(
     match value.to_repr() {
         IntRepr::Negative(signed) => serializer.serialize_i64(signed),
         IntRepr::NonNegative(unsigned) => serializer.serialize_u64(unsigned),
-    }
-}
-
-/// Converts a domain [`Val`] into a `serde_json::Value` for JSON reports and diffs.
-#[must_use]
-pub fn to_json_value(value: &Val) -> JsonValue {
-    match value {
-        Val::Null => JsonValue::Null,
-        Val::Bool(boolean) => JsonValue::Bool(*boolean),
-        Val::Int(int_val) => match int_val.to_repr() {
-            IntRepr::Negative(signed) => JsonValue::Number(JsonNumber::from(signed)),
-            IntRepr::NonNegative(unsigned) => JsonValue::Number(JsonNumber::from(unsigned)),
-        },
-        Val::Float(float_val) => {
-            JsonNumber::from_f64(float_val.get()).map_or(JsonValue::Null, JsonValue::Number)
-        }
-        Val::String(text) => JsonValue::String(text.clone()),
-        Val::Datetime(temporal) => JsonValue::String(temporal.as_str().to_owned()),
-        Val::Array(items) => JsonValue::Array(items.iter().map(to_json_value).collect()),
-        Val::Map(entries) => {
-            let mut object = JsonMap::with_capacity(entries.len());
-            for (key, item) in entries {
-                object.insert(key.clone(), to_json_value(item));
-            }
-            JsonValue::Object(object)
-        }
     }
 }

@@ -53,6 +53,7 @@ MODULE_PARITY_FLAGS = ("--version", "--help")
 CLOSED_PIPE_CASES = (
     CliCase(("--version",), 0),
     CliCase(("--help",), 0),
+    CliCase(("--format", "json", "unknown-subcommand"), 2),
 )
 
 
@@ -175,7 +176,7 @@ def test_wheel_end_to_end_reconciliation_parity(
     native_runner: NativeRunner,
     tmp_path: pathlib.Path,
 ) -> None:
-    """Verify full apply/check/status/reset parity between the wheel CLI and native binary."""
+    """Verify full diff/apply/check/status/reset parity across wheel and binary."""
     wheel_transcript = _run_reconciliation_lifecycle(
         [str(installed_venv.executable("cohabity"))],
         installed_venv,
@@ -186,8 +187,57 @@ def test_wheel_end_to_end_reconciliation_parity(
         installed_venv,
         tmp_path / "native_case",
     )
-    assert wheel_transcript["exit_codes"] == [0, 1, 0, 0]
+    assert wheel_transcript["exit_codes"] == [3, 0, 1, 0, 0]
     assert wheel_transcript == native_transcript
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX flock and SIGINT semantics")
+def test_wheel_extension_run_cli_drains_sigint_without_raising_keyboard_interrupt(
+    installed_venv: Venv,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify `cohabity._cohabity.run_cli` returns 130 directly without raising KeyboardInterrupt."""
+    script = (
+        "import sys; "
+        "from cohabity._cohabity import run_cli; "
+        "code = run_cli(['cohabity', *sys.argv[1:]]); "
+        "print(f'RETURNED:{code}')"
+    )
+    exit_code, stdout_text, stderr_text = _run_contended_flock_signal(
+        [str(installed_venv.executable("python")), "-c", script],
+        installed_venv,
+        tmp_path / "direct_run_cli_sigint",
+    )
+    assert exit_code == 0
+    assert stdout_text == "RETURNED:130\n"
+    assert stderr_text == ""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX flock and signal semantics")
+def test_wheel_extension_run_cli_propagates_non_sigint_signal_exception(
+    installed_venv: Venv,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify custom non-KeyboardInterrupt Python signal exceptions cancel flock and propagate."""
+    script = (
+        "import signal, sys\n"
+        "from cohabity._cohabity import run_cli\n"
+        "signal.signal(signal.SIGUSR1, lambda _s, _f: (_ for _ in ()).throw(RuntimeError('custom signal')))\n"
+        "try:\n"
+        "    code = run_cli(['cohabity', *sys.argv[1:]])\n"
+        "    print(f'RETURNED:{code}')\n"
+        "except RuntimeError as err:\n"
+        "    print(f'CAUGHT:{err}')\n"
+    )
+    exit_code, stdout_text, stderr_text = _run_contended_flock_signal(
+        [str(installed_venv.executable("python")), "-c", script],
+        installed_venv,
+        tmp_path / "direct_run_cli_sigusr1",
+        sig=signal.SIGUSR1,
+    )
+    assert exit_code == 0
+    assert stdout_text == "CAUGHT:custom signal\n"
+    assert stderr_text == ""
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX flock and SIGINT semantics")
@@ -195,21 +245,72 @@ def test_wheel_contended_flock_sigint_exits_130(
     installed_venv: Venv,
     tmp_path: pathlib.Path,
 ) -> None:
-    """Verify SIGINT cancels a contended non-blocking flock wait with exit code 130 cleanly."""
-    exit_code, stdout_text, stderr_text = _run_contended_flock_sigint(
+    """Verify wheel SIGINT cancels a contended non-blocking flock wait with exit code 130 cleanly."""
+    exit_code, stdout_text, stderr_text = _run_contended_flock_signal(
+        [str(installed_venv.executable("cohabity"))],
         installed_venv,
-        tmp_path / "flock_sigint",
+        tmp_path / "flock_sigint_wheel",
     )
     assert exit_code == 130
     assert stdout_text == ""
     assert stderr_text == ""
 
 
-def _run_contended_flock_sigint(
+@pytest.mark.skipif(os.name != "posix", reason="POSIX flock and SIGINT semantics")
+def test_wheel_contended_flock_sigint_json_emits_v2_interrupted_envelope(
+    installed_venv: Venv,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify wheel SIGINT under `--format json` emits a schema_version 2 interrupted envelope."""
+    exit_code, stdout_text, stderr_text = _run_contended_flock_signal(
+        [str(installed_venv.executable("cohabity"))],
+        installed_venv,
+        tmp_path / "flock_sigint_json_wheel",
+        extra_args=("--format", "json"),
+    )
+    payload = json.loads(stdout_text)
+    assert exit_code == 130
+    assert stderr_text == ""
+    assert payload["schema_version"] == 2
+    assert payload["outcome"] == "interrupted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX flock and SIGINT semantics")
+def test_native_contended_flock_sigint_json_matches_wheel(
+    installed_venv: Venv,
+    native_runner: NativeRunner,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify the standalone native binary matches wheel SIGINT exit 130 and JSON v2 parity."""
+    wheel_dir = tmp_path / "sigint_parity_wheel"
+    native_dir = tmp_path / "sigint_parity_native"
+    wheel_code, wheel_stdout, wheel_stderr = _run_contended_flock_signal(
+        [str(installed_venv.executable("cohabity"))],
+        installed_venv,
+        wheel_dir,
+        extra_args=("--format", "json"),
+    )
+    native_code, native_stdout, native_stderr = _run_contended_flock_signal(
+        [str(native_runner.binary)],
+        installed_venv,
+        native_dir,
+        extra_args=("--format", "json"),
+    )
+    assert native_code == wheel_code == 130
+    assert native_stderr == wheel_stderr == ""
+    assert _normalize_json_paths(native_stdout, native_dir) == _normalize_json_paths(
+        wheel_stdout, wheel_dir
+    )
+
+
+def _run_contended_flock_signal(
+    command_prefix: Sequence[str],
     installed_venv: Venv,
     case_dir: pathlib.Path,
+    extra_args: Sequence[str] = (),
+    sig: signal.Signals = signal.SIGINT,
 ) -> tuple[int, str, str]:
-    """Hold `<stateDir>/lock`, wait for lock chmod (`0600`), send SIGINT, and capture result."""
+    """Hold `<stateDir>/lock`, wait for lock chmod (`0600`), send `sig`, and capture result."""
     home_dir, manifest_path, state_dir = _setup_reconciliation_fixture(case_dir)
     state_dir.mkdir(mode=0o700, parents=True)
     lock_path = state_dir / "lock"
@@ -218,14 +319,15 @@ def _run_contended_flock_sigint(
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         proc = subprocess.Popen(
             [
-                str(installed_venv.executable("cohabity")),
+                *command_prefix,
+                *extra_args,
+                "apply",
                 "--home",
                 str(home_dir),
                 "--manifest",
                 str(manifest_path),
                 "--state-dir",
                 str(state_dir),
-                "apply",
             ],
             cwd=installed_venv.root,
             env=_isolated_subprocess_env(installed_venv.env),
@@ -236,7 +338,7 @@ def _run_contended_flock_sigint(
         )
         try:
             _wait_for_lock_chmod(lock_path, proc)
-            proc.send_signal(signal.SIGINT)
+            proc.send_signal(sig)
             stdout_text, stderr_text = proc.communicate(timeout=10)
         finally:
             if proc.poll() is None:
@@ -285,11 +387,12 @@ def _setup_reconciliation_fixture(
     desired_path.write_text('{"theme": "dark"}\n', encoding="utf-8")
     manifest_path = case_dir / "manifest.json"
     manifest_payload = {
-        "version": 1,
+        "version": 2,
         "files": [
             {
                 "relPath": "app.json",
                 "stateKey": "app",
+                "group": "ui",
                 "mode": "0600",
                 "desiredSourcePath": str(desired_path),
             }
@@ -306,8 +409,7 @@ def _run_reconciliation_lifecycle(
 ) -> dict[str, object]:
     """Execute apply, drifted JSON check/status, and reset, returning a normalized transcript."""
     home_dir, manifest_path, state_dir = _setup_reconciliation_fixture(case_dir)
-    base_args = [
-        *executable,
+    host_flags = [
         "--home",
         str(home_dir),
         "--manifest",
@@ -316,14 +418,16 @@ def _run_reconciliation_lifecycle(
         str(state_dir),
     ]
     clean_env = _isolated_subprocess_env(venv.env)
-    outcomes = []
-    for args in (
-        [*base_args, "apply"],
-        [*base_args, "--format", "json", "check"],
-        [*base_args, "--format", "json", "status"],
-        [*base_args, "reset", "--all"],
-    ):
-        if args[-1] == "check":
+    outcomes: dict[str, subprocess.CompletedProcess[str]] = {}
+    order = (
+        ("diff", [*executable, "diff", *host_flags]),
+        ("apply", [*executable, "apply", *host_flags]),
+        ("check", [*executable, "check", *host_flags, "--format", "json"]),
+        ("status", [*executable, "status", *host_flags, "--format", "json"]),
+        ("reset", [*executable, "reset", *host_flags, "--all"]),
+    )
+    for subcommand, args in order:
+        if subcommand == "check":
             (home_dir / "app.json").write_text('{"theme": "light"}\n', encoding="utf-8")
         completed = subprocess.run(
             args,
@@ -336,15 +440,16 @@ def _run_reconciliation_lifecycle(
             timeout=30,
             check=False,
         )
-        outcomes.append(completed)
+        outcomes[subcommand] = completed
     backup = home_dir / "app.json.cohabity-old"
     return {
-        "exit_codes": [step.returncode for step in outcomes],
-        "stderrs": [step.stderr for step in outcomes],
-        "apply_stdout": outcomes[0].stdout,
-        "check_json": _normalize_json_paths(outcomes[1].stdout, case_dir),
-        "status_json": _normalize_json_paths(outcomes[2].stdout, case_dir),
-        "reset_stdout": outcomes[3].stdout,
+        "exit_codes": [outcomes[name].returncode for name, _ in order],
+        "stderrs": [outcomes[name].stderr for name, _ in order],
+        "diff_stdout": outcomes["diff"].stdout,
+        "apply_stdout": outcomes["apply"].stdout,
+        "check_json": _normalize_json_paths(outcomes["check"].stdout, case_dir),
+        "status_json": _normalize_json_paths(outcomes["status"].stdout, case_dir),
+        "reset_stdout": outcomes["reset"].stdout,
         "backup_mode": backup.stat().st_mode & 0o777,
         "backup_text": backup.read_text(encoding="utf-8"),
     }

@@ -1,107 +1,76 @@
-//! Validated manifest definitions and persisted baseline record domain structures.
+//! Manifest definitions and persisted baseline record domain structures.
 
-use std::collections::BTreeSet;
-
+use super::ValidationError;
 use super::path::{
-    BackupSuffix, ConfigFormat, DesiredSourcePath, DomainPathError, FileMode, RelPath,
-    RetireSymlinkPrefix, StateDirPath, StateKey,
+    BackupSuffix, ConfigFormat, DesiredSourcePath, FileMode, GroupName, RelPath,
+    RetireSymlinkPrefix, StateDirSpec, StateKey,
 };
 use super::pointer::TargetDomain;
 use super::value::Val;
 
-/// Validated `manifest.json` (`version = 1`) domain specification.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Manifest {
-    state_dir: Option<StateDirPath>,
-    backup_suffix: BackupSuffix,
-    retire_symlink_prefixes: Vec<RetireSymlinkPrefix>,
-    remediation_command: String,
-    files: Vec<ManifestFile>,
-}
+/// Default argv prefix emitted in copy-pasteable drift remediation hints.
+const DEFAULT_REMEDIATION_ARGV: [&str; 2] = ["cohabity", "reset"];
 
-impl Manifest {
-    /// Constructs a validated manifest rejecting empty/NUL remediation commands and
-    /// duplicate `rel_path` or case-insensitive `state_key` collisions.
-    pub fn new(
-        state_dir: Option<StateDirPath>,
-        backup_suffix: BackupSuffix,
-        retire_symlink_prefixes: Vec<RetireSymlinkPrefix>,
-        remediation_command: String,
-        files: Vec<ManifestFile>,
-    ) -> Result<Self, DomainPathError> {
-        if remediation_command.is_empty() || remediation_command.contains('\0') {
-            return Err(DomainPathError::Validation(
-                "manifest `remediationCommand` must be non-empty without NUL bytes".to_owned(),
+/// Non-empty argv prefix of non-empty, NUL-free arguments used in remediation hints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemediationArgv(Vec<String>);
+
+impl RemediationArgv {
+    /// Validates a non-empty argv of non-empty arguments without NUL bytes.
+    pub fn parse(argv: Vec<String>) -> Result<Self, ValidationError> {
+        if argv.is_empty() || argv.iter().any(|arg| arg.is_empty() || arg.contains('\0')) {
+            return Err(ValidationError::new(
+                "`remediationCommand` must be a non-empty array of non-empty strings without NUL bytes",
             ));
         }
-        let mut seen_rel_paths = BTreeSet::new();
-        let mut seen_state_keys = BTreeSet::new();
-        for file in &files {
-            if !seen_rel_paths.insert(file.rel_path.clone()) {
-                return Err(DomainPathError::Validation(format!(
-                    "duplicate manifest relPath `{}`",
-                    file.rel_path.as_str()
-                )));
-            }
-            if !seen_state_keys.insert(file.state_key.lowercase_key()) {
-                return Err(DomainPathError::Validation(format!(
-                    "duplicate or case-colliding manifest stateKey `{}`",
-                    file.state_key.as_str()
-                )));
-            }
-        }
-        Ok(Self {
-            state_dir,
-            backup_suffix,
-            retire_symlink_prefixes,
-            remediation_command,
-            files,
-        })
+        Ok(Self(argv))
     }
 
-    /// Optional manifest-level state directory override.
+    /// Returns the argv prefix.
     #[must_use]
-    pub const fn state_dir(&self) -> Option<&StateDirPath> {
-        self.state_dir.as_ref()
-    }
-
-    /// Validated filename suffix for `reset` backups.
-    #[must_use]
-    pub const fn backup_suffix(&self) -> &BackupSuffix {
-        &self.backup_suffix
-    }
-
-    /// Symlink prefixes eligible for atomic retirement.
-    #[must_use]
-    pub fn retire_symlink_prefixes(&self) -> &[RetireSymlinkPrefix] {
-        &self.retire_symlink_prefixes
-    }
-
-    /// Human-readable command prefix shown in drift remediation footers.
-    #[must_use]
-    pub fn remediation_command(&self) -> &str {
-        &self.remediation_command
-    }
-
-    /// Guarded managed files with unique `rel_path` and case-insensitive unique `state_key`.
-    #[must_use]
-    pub fn files(&self) -> &[ManifestFile] {
-        &self.files
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
     }
 }
 
-/// Validated single target entry inside [`Manifest`].
+impl Default for RemediationArgv {
+    fn default() -> Self {
+        Self(
+            DEFAULT_REMEDIATION_ARGV
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+}
+
+/// Manifest-wide settings outside `files[]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ManifestSettings {
+    /// Optional `stateDir` override.
+    pub state_dir: Option<StateDirSpec>,
+    /// Filename suffix for forced drift backups.
+    pub backup_suffix: BackupSuffix,
+    /// Symlink prefixes eligible for atomic retirement.
+    pub retire_symlink_prefixes: Vec<RetireSymlinkPrefix>,
+    /// Argv prefix shown in remediation hints.
+    pub remediation_command: RemediationArgv,
+}
+
+/// Validated single target entry inside a manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestFile {
-    /// Relative POSIX path beneath `--home`.
+    /// Relative POSIX path beneath the home directory.
     pub rel_path: RelPath,
     /// Unique baseline key.
     pub state_key: StateKey,
+    /// Optional disjoint group identifier for scoped queries and reconciliation.
+    pub group: Option<GroupName>,
     /// Target document format.
     pub format: ConfigFormat,
     /// Desired POSIX permission bits.
     pub mode: FileMode,
-    /// Whether absent live targets should be created during `apply`/`reset`.
+    /// Whether absent live targets should be created during reconciliation.
     pub create_if_missing: bool,
     /// Ownership domain governing projection, grafting, and aliasing.
     pub domain: TargetDomain,
@@ -116,6 +85,8 @@ pub struct BaselineRecord {
     pub rel_path: RelPath,
     /// State key under which this record is stored.
     pub state_key: StateKey,
+    /// Optional group persisted from the owning manifest entry so retired orphans remain selectable.
+    pub group: Option<GroupName>,
     /// Format recorded for this target.
     pub format: ConfigFormat,
     /// Ownership domain active when `base_projection` was computed.
@@ -127,73 +98,15 @@ pub struct BaselineRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::pointer::{AliasMode, GuardedPath};
-
-    fn sample_file(rel: &str, key: &str) -> ManifestFile {
-        ManifestFile {
-            rel_path: RelPath::parse(rel).unwrap(),
-            state_key: StateKey::parse(key).unwrap(),
-            format: ConfigFormat::Json,
-            mode: FileMode::from_octal_str("0600").unwrap(),
-            create_if_missing: true,
-            domain: TargetDomain::new(
-                vec![GuardedPath::parse("").unwrap()],
-                vec![],
-                AliasMode::None,
-            )
-            .unwrap(),
-            desired_source_path: DesiredSourcePath::parse("/desired.json").unwrap(),
-        }
-    }
 
     #[test]
-    fn manifest_rejects_duplicate_rel_path() {
-        let duplicate = Manifest::new(
-            None,
-            BackupSuffix::default(),
-            vec![],
-            "cohabity reset".to_owned(),
-            vec![sample_file("a.json", "k1"), sample_file("a.json", "k2")],
-        );
-        assert!(duplicate.is_err());
-    }
-
-    #[test]
-    fn manifest_rejects_case_colliding_state_keys() {
-        let apfs_collision = Manifest::new(
-            None,
-            BackupSuffix::default(),
-            vec![],
-            "cohabity reset".to_owned(),
-            vec![
-                sample_file("a.json", "Settings"),
-                sample_file("b.json", "settings"),
-            ],
-        );
-        assert!(apfs_collision.is_err());
-    }
-
-    #[test]
-    fn manifest_rejects_empty_or_nul_remediation_command() {
-        assert!(
-            Manifest::new(
-                None,
-                BackupSuffix::default(),
-                vec![],
-                String::new(),
-                Vec::new(),
-            )
-            .is_err()
-        );
-        assert!(
-            Manifest::new(
-                None,
-                BackupSuffix::default(),
-                vec![],
-                "cohabity\0reset".to_owned(),
-                Vec::new(),
-            )
-            .is_err()
-        );
+    fn remediation_argv_rejects_empty_argv_empty_arguments_and_nul_bytes() {
+        let results = [
+            Vec::new(),
+            vec!["cohabity".to_owned(), String::new()],
+            vec!["cohabity\0reset".to_owned()],
+        ]
+        .map(|argv| RemediationArgv::parse(argv).is_err());
+        assert_eq!(results, [true; 3]);
     }
 }

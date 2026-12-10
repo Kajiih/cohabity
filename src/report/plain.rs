@@ -1,470 +1,969 @@
-//! Concise human-readable plain-text status summaries, 88-char diffs, and remediation footers.
+//! Concise human-readable plain-text summaries, forward patches, 3-way conflicts, and diagnostics.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use crate::codec::to_json_value;
-use crate::diff::{DiffChange, DiffEntry};
-use crate::domain::Val;
+use crate::diff::{ConflictEntry, PatchOp};
+use crate::domain::{Diagnostic, Val};
 use crate::plan::{
-    CommandKind, DriftDetail, EvaluationReport, FileEvaluation, FileOutcome, OrphanEvaluation,
-    OrphanOutcome,
+    BaselineActionSummary, Change, Condition, Drift, DropReason, EntryResult, ExecutedAction,
+    ExecutedItem, ExecutedPlan, Verdict,
 };
+
+use super::{FailureView, NextStep, ReconcileView, Verb, Verbosity};
 
 const PREVIEW_CHAR_LIMIT: usize = 88;
 const TRUNCATION_SUFFIX: &str = "...";
+const LIST_SEPARATOR: &str = ", ";
 const ROOT_POINTER_LABEL: &str = "<root>";
-const STATUS_CLEAN: &str = "clean";
-const STATUS_DRIFT: &str = "drift";
-const PREFIX_PENDING: &str = "pending ";
+const PREFIX_ORPHAN: &str = "orphan ";
 const SUFFIX_BACKUP_0600: &str = " (0600 backup)";
 
-/// Formats `report` for interactive terminals and human logs.
+/// Formats a reconciliation run for humans according to `view.verb` and `verbosity`.
 #[must_use]
-pub fn render_plain(report: &EvaluationReport) -> String {
+pub fn render_reconcile(view: &ReconcileView<'_>, verbosity: Verbosity) -> String {
+    match view.verb {
+        Verb::Check => render_check(view, verbosity),
+        Verb::Diff => render_diff(view, verbosity),
+        Verb::Status | Verb::Apply | Verb::Reset => render_standard(view, verbosity),
+    }
+}
+
+/// Formats structured diagnostics consistently as `error[<code>]: <message>` (with optional pointer).
+#[must_use]
+pub fn render_diagnostics<'a>(diagnostics: impl IntoIterator<Item = &'a Diagnostic>) -> String {
     let mut out = String::new();
-    let mut drifted_paths = Vec::new();
-    let mut has_dash_target = false;
-    let is_preview =
-        report.dry_run || matches!(report.command, CommandKind::Status | CommandKind::Check);
-
-    for file in &report.files {
-        append_file_summary(&mut out, file, is_preview);
-        if needs_remediation_hint(file, report.dry_run) {
-            has_dash_target |= file.rel_path.as_str().starts_with('-');
-            drifted_paths.push(quote_remediation_arg(file.rel_path.as_str()));
+    for diagnostic in diagnostics {
+        match diagnostic.pointer.as_deref() {
+            Some(pointer) => {
+                let _ = writeln!(
+                    out,
+                    "error[{}]: {} ({})",
+                    diagnostic.code.as_str(),
+                    diagnostic.message,
+                    display_pointer(pointer),
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "error[{}]: {}",
+                    diagnostic.code.as_str(),
+                    diagnostic.message,
+                );
+            }
         }
     }
-
-    for orphan in &report.orphans {
-        append_orphan_summary(&mut out, orphan, is_preview);
-        if orphan_needs_remediation_hint(orphan, report.dry_run) {
-            has_dash_target |= orphan.rel_path.as_str().starts_with('-');
-            drifted_paths.push(quote_remediation_arg(orphan.rel_path.as_str()));
-        }
-    }
-
-    if !drifted_paths.is_empty() {
-        let separator = if has_dash_target { " -- " } else { " " };
-        let joined: String = drifted_paths
-            .iter()
-            .map(Cow::as_ref)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let _ = writeln!(
-            out,
-            "\nRun `{}{separator}{joined}` to reset drifted targets.",
-            report.remediation_command
-        );
-    }
-
     out
 }
 
-fn quote_remediation_arg(arg: &str) -> Cow<'_, str> {
-    let is_shell_safe = !arg.is_empty()
-        && arg.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(byte, b'.' | b'_' | b'/' | b'@' | b':' | b'+' | b'-')
-        });
-    if is_shell_safe {
-        return Cow::Borrowed(arg);
+/// Formats a fatal, usage, or mid-commit failure including any partial commit progress.
+#[must_use]
+pub fn render_failure(view: &FailureView<'_>) -> String {
+    let mut out = render_diagnostics(view.diagnostics);
+    if let Some(partial) = view.partial {
+        append_partial_summary(&mut out, partial);
     }
-    let mut quoted = String::with_capacity(arg.len() + 2);
-    quoted.push('\'');
-    for character in arg.chars() {
-        if character == '\'' {
-            quoted.push_str("'\\''");
-        } else {
-            quoted.push(character);
-        }
+    out
+}
+
+fn render_check(view: &ReconcileView<'_>, verbosity: Verbosity) -> String {
+    if view.executed.summary().verdict != Verdict::Drift && verbosity != Verbosity::Verbose {
+        return String::new();
     }
-    quoted.push('\'');
-    Cow::Owned(quoted)
-}
-
-const fn needs_remediation_hint(file: &FileEvaluation, dry_run: bool) -> bool {
-    matches!(file.outcome, FileOutcome::Drift(_))
-        || (dry_run && matches!(file.outcome, FileOutcome::Reset { backed_up: true }))
-}
-
-const fn orphan_needs_remediation_hint(orphan: &OrphanEvaluation, dry_run: bool) -> bool {
-    matches!(orphan.outcome, OrphanOutcome::Drift(_))
-        || (dry_run && matches!(orphan.outcome, OrphanOutcome::Reset { backed_up: true }))
-}
-
-fn append_orphan_summary(out: &mut String, orphan: &OrphanEvaluation, is_preview: bool) {
-    let path_label = orphan.rel_path.as_str();
-    match &orphan.outcome {
-        OrphanOutcome::PartialRetired => {
-            let label = if is_preview {
-                "pending (retire partial orphan)"
-            } else {
-                "retired partial orphan (kept live file)"
-            };
-            let _ = writeln!(out, "{path_label}: {label}");
-        }
-        OrphanOutcome::AbsentOrSymlink => {
-            let label = if is_preview {
-                "pending (drop stale orphan baseline)"
-            } else {
-                "dropped stale orphan baseline"
-            };
-            let _ = writeln!(out, "{path_label}: {label}");
-        }
-        OrphanOutcome::CleanWholeFile => {
-            let label = if is_preview {
-                "pending (remove whole-file orphan)"
-            } else {
-                "removed whole-file orphan"
-            };
-            let _ = writeln!(out, "{path_label}: {label}");
-        }
-        OrphanOutcome::Reset { backed_up } => {
-            let prefix = if is_preview { PREFIX_PENDING } else { "" };
-            let detail = if *backed_up { SUFFIX_BACKUP_0600 } else { "" };
-            let _ = writeln!(out, "{path_label}: {prefix}reset orphan removed{detail}");
-        }
-        OrphanOutcome::Drift(detail) => {
-            let _ = writeln!(out, "{path_label}: orphan {STATUS_DRIFT}");
-            append_drift_detail(out, detail);
+    let mut out = String::new();
+    for executed in &view.executed.items {
+        if verbosity == Verbosity::Verbose || matches!(executed.condition, Condition::Drifted(_)) {
+            append_executed_item(&mut out, executed);
         }
     }
+    append_next_steps(&mut out, view.next_steps);
+    out
 }
 
-fn append_file_summary(out: &mut String, file: &FileEvaluation, is_preview: bool) {
-    let path_label = file.rel_path.as_str();
-    match &file.outcome {
-        FileOutcome::Clean => {
-            let _ = writeln!(out, "{path_label}: {STATUS_CLEAN}");
+fn render_diff(view: &ReconcileView<'_>, verbosity: Verbosity) -> String {
+    let mut out = String::new();
+    let show_pending = verbosity != Verbosity::Quiet;
+    let show_all = verbosity == Verbosity::Verbose;
+
+    for executed in &view.executed.items {
+        let path = executed.target.path.as_str();
+        match &executed.condition {
+            Condition::Drifted(drift) => {
+                append_blocked_drift(&mut out, path, drift, executed.target.retired);
+            }
+            Condition::Pending(change) if !executed.action.is_target() && show_all => {
+                let _ = writeln!(out, "{path}: {}", pending_change_noun(change));
+            }
+            Condition::Pending(change) if show_pending && executed.action.is_target() => {
+                let _ = writeln!(out, "{path}: {}", pending_change_noun(change));
+                if let Change::Update(forward_patch) = change {
+                    for patch_op in forward_patch.as_slice() {
+                        append_patch_line(&mut out, patch_op);
+                    }
+                }
+            }
+            Condition::Converged if show_all => {
+                append_converged_item(&mut out, path, &executed.action, false);
+            }
+            Condition::Converged | Condition::Pending(_) => {}
         }
-        FileOutcome::Chmod { target_mode } => {
-            let target = target_mode.format_octal();
-            if is_preview {
-                let _ = writeln!(out, "{path_label}: chmod (needs {target})");
-            } else {
-                let _ = writeln!(out, "{path_label}: chmod ({target})");
+    }
+
+    append_next_steps(&mut out, view.next_steps);
+    out
+}
+
+fn render_standard(view: &ReconcileView<'_>, verbosity: Verbosity) -> String {
+    let mut out = String::new();
+    let mut rendered_any = false;
+
+    for executed in &view.executed.items {
+        let should_render = match verbosity {
+            Verbosity::Verbose => true,
+            Verbosity::Normal => !matches!(executed.condition, Condition::Converged),
+            Verbosity::Quiet => {
+                matches!(executed.condition, Condition::Drifted(_))
+                    && !matches!(executed.result, EntryResult::Applied)
+            }
+        };
+        if !should_render {
+            continue;
+        }
+        append_executed_item(&mut out, executed);
+        rendered_any = true;
+    }
+
+    if !rendered_any && verbosity != Verbosity::Quiet {
+        let active_count = view
+            .executed
+            .items
+            .iter()
+            .filter(|executed| !executed.target.retired)
+            .count();
+        match active_count {
+            0 => {
+                let _ = writeln!(out, "No managed targets.");
+            }
+            1 => {
+                let _ = writeln!(out, "All 1 target clean.");
+            }
+            total => {
+                let _ = writeln!(out, "All {total} targets clean.");
             }
         }
-        FileOutcome::Create => {
-            let label = if is_preview {
-                "pending (create)"
-            } else {
-                "created"
-            };
-            let _ = writeln!(out, "{path_label}: {label}");
+    }
+
+    append_next_steps(&mut out, view.next_steps);
+    out
+}
+
+fn append_partial_summary(out: &mut String, partial: &ExecutedPlan) {
+    let mut skipped_targets = 0usize;
+    let mut skipped_baselines = 0usize;
+    for executed in &partial.items {
+        let path = executed.target.path.as_str();
+        match &executed.result {
+            EntryResult::Applied => {
+                let _ = writeln!(out, "  applied: {path}");
+            }
+            EntryResult::Partial {
+                diagnostic: Some(diagnostic),
+            } => {
+                let _ = writeln!(out, "  partial: {path} ({})", diagnostic.code.as_str());
+            }
+            EntryResult::Partial { diagnostic: None } => {
+                let _ = writeln!(out, "  partial: {path} (baseline incomplete)");
+            }
+            EntryResult::Failed(diagnostic) => {
+                let _ = writeln!(out, "  failed: {path} ({})", diagnostic.code.as_str());
+            }
+            EntryResult::NotAttempted => match &executed.action {
+                ExecutedAction::Target { .. } => skipped_targets += 1,
+                ExecutedAction::Baseline(_) => skipped_baselines += 1,
+                ExecutedAction::None | ExecutedAction::Blocked => {}
+            },
         }
-        FileOutcome::Update => {
-            let label = if is_preview {
-                "pending (update)"
-            } else {
-                "updated"
-            };
-            let _ = writeln!(out, "{path_label}: {label}");
+    }
+    if skipped_targets > 0 {
+        let _ = writeln!(out, "  not attempted: {skipped_targets} target(s)");
+    }
+    if skipped_baselines > 0 {
+        let _ = writeln!(out, "  not attempted: {skipped_baselines} baseline(s)");
+    }
+}
+
+fn append_executed_item(out: &mut String, executed: &ExecutedItem) {
+    let path = executed.target.path.as_str();
+    let applied = matches!(executed.result, EntryResult::Applied);
+    match &executed.condition {
+        Condition::Converged => append_converged_item(out, path, &executed.action, applied),
+        Condition::Pending(change) => append_pending_item(out, path, change, applied),
+        Condition::Drifted(drift) => append_drifted_item(out, executed, drift, applied),
+    }
+}
+
+fn append_converged_item(out: &mut String, path: &str, action: &ExecutedAction, applied: bool) {
+    match action {
+        ExecutedAction::Baseline(summary) => {
+            let _ = writeln!(
+                out,
+                "{path}: {} ({})",
+                Verdict::Clean.as_str(),
+                baseline_summary_label(summary, applied)
+            );
         }
-        FileOutcome::RetireSymlink => {
-            let label = if is_preview {
-                "pending (retire-symlink)"
-            } else {
-                "retired symlink"
-            };
-            let _ = writeln!(out, "{path_label}: {label}");
-        }
-        FileOutcome::Reset { backed_up } => {
-            let prefix = if is_preview { PREFIX_PENDING } else { "" };
-            let detail = if *backed_up { SUFFIX_BACKUP_0600 } else { "" };
-            let _ = writeln!(out, "{path_label}: {prefix}reset{detail}");
-        }
-        FileOutcome::Drift(detail) => {
-            let _ = writeln!(out, "{path_label}: {STATUS_DRIFT}");
-            append_drift_detail(out, detail);
+        ExecutedAction::None | ExecutedAction::Target { .. } | ExecutedAction::Blocked => {
+            let _ = writeln!(out, "{path}: {}", Verdict::Clean.as_str());
         }
     }
 }
 
-fn append_drift_detail(out: &mut String, detail: &DriftDetail) {
-    match detail {
-        DriftDetail::ParseError(message) => {
+const fn baseline_summary_label(summary: &BaselineActionSummary, applied: bool) -> &'static str {
+    match (summary, applied) {
+        (BaselineActionSummary::Upsert, false) => "pending baseline update",
+        (BaselineActionSummary::Upsert, true) => "baseline updated",
+        (BaselineActionSummary::Remove(_), false) => "pending baseline removal",
+        (BaselineActionSummary::Remove(_), true) => "baseline removed",
+        (BaselineActionSummary::Migrate { .. }, false) => "pending baseline migration",
+        (BaselineActionSummary::Migrate { .. }, true) => "baseline migrated",
+    }
+}
+
+fn append_pending_item(out: &mut String, path: &str, change: &Change, applied: bool) {
+    if !applied {
+        let _ = writeln!(out, "{path}: pending ({})", pending_change_noun(change));
+        return;
+    }
+    match change {
+        Change::Create => {
+            let _ = writeln!(out, "{path}: created");
+        }
+        Change::Update(_) => {
+            let _ = writeln!(out, "{path}: updated");
+        }
+        Change::RetireSymlink => {
+            let _ = writeln!(out, "{path}: retired symlink");
+        }
+        Change::Chmod { to, .. } => {
+            let _ = writeln!(out, "{path}: chmod ({})", to.format_octal());
+        }
+        Change::Unlink => {
+            let _ = writeln!(out, "{path}: removed whole-file orphan");
+        }
+        Change::DropBaseline(DropReason::PartialOrphan) => {
+            let _ = writeln!(out, "{path}: retired partial orphan (kept live file)");
+        }
+        Change::DropBaseline(DropReason::AbsentOrSymlink) => {
+            let _ = writeln!(out, "{path}: dropped stale orphan baseline");
+        }
+    }
+}
+
+fn pending_change_noun(change: &Change) -> Cow<'static, str> {
+    match change {
+        Change::Create => Cow::Borrowed("create"),
+        Change::Update(_) => Cow::Borrowed("update"),
+        Change::RetireSymlink => Cow::Borrowed("retire-symlink"),
+        Change::Chmod { from, to } => Cow::Owned(format!(
+            "chmod {} -> {}",
+            from.format_octal(),
+            to.format_octal()
+        )),
+        Change::Unlink => Cow::Borrowed("remove whole-file orphan"),
+        Change::DropBaseline(DropReason::PartialOrphan) => Cow::Borrowed("retire partial orphan"),
+        Change::DropBaseline(DropReason::AbsentOrSymlink) => {
+            Cow::Borrowed("drop stale orphan baseline")
+        }
+    }
+}
+
+fn append_drifted_item(out: &mut String, executed: &ExecutedItem, drift: &Drift, applied: bool) {
+    let path = executed.target.path.as_str();
+    if executed.action.needs_backup() {
+        let label = match (executed.target.retired, applied) {
+            (true, true) => "reset orphan removed",
+            (true, false) => "pending reset (remove orphan)",
+            (false, true) => "reset",
+            (false, false) => "pending reset",
+        };
+        let _ = writeln!(out, "{path}: {label}{SUFFIX_BACKUP_0600}");
+        if !applied {
+            append_drift_detail(out, drift, executed.target.retired);
+        }
+        return;
+    }
+    append_blocked_drift(out, path, drift, executed.target.retired);
+}
+
+fn append_blocked_drift(out: &mut String, path: &str, drift: &Drift, retired: bool) {
+    let prefix = if retired { PREFIX_ORPHAN } else { "" };
+    let _ = writeln!(out, "{path}: {prefix}{}", Verdict::Drift.as_str());
+    append_drift_detail(out, drift, retired);
+}
+
+fn append_next_steps(out: &mut String, next_steps: &[NextStep]) {
+    for step in next_steps {
+        let _ = writeln!(out, "\nRun `{}` to reset drifted targets.", step.command);
+    }
+}
+
+fn append_drift_detail(out: &mut String, drift: &Drift, retired: bool) {
+    match drift {
+        Drift::ParseError(message) => {
             let _ = writeln!(out, "  ! parse error: {message}");
         }
-        DriftDetail::AmbiguousAlias(alias) => {
+        Drift::AmbiguousAlias(alias) => {
             let location = display_pointer(&alias.pointer);
             let _ = writeln!(
                 out,
                 "  ! ambiguous alias at {location}: both `{}` and `{}` exist",
-                alias.canonical, alias.alias
+                escape_control_chars(&alias.canonical),
+                escape_control_chars(&alias.alias)
             );
         }
-        DriftDetail::Structural(entries) => {
-            for entry in entries {
-                append_diff_line(out, entry);
+        Drift::Structural(conflict) => {
+            for entry in conflict.as_slice() {
+                append_conflict_line(out, entry, conflict.has_base(), retired);
             }
         }
     }
 }
 
-fn append_diff_line(out: &mut String, entry: &DiffEntry) {
+fn append_conflict_line(out: &mut String, entry: &ConflictEntry, has_base: bool, retired: bool) {
     let pointer = display_pointer(&entry.pointer);
-    match &entry.change {
-        DiffChange::Added { actual } => {
-            let preview = format_preview(actual);
-            let _ = writeln!(out, "  + {pointer}: live has {preview}");
-        }
-        DiffChange::Removed { expected } => {
-            let preview = format_preview(expected);
-            let _ = writeln!(out, "  - {pointer}: expected {preview} (missing on disk)");
-        }
-        DiffChange::Changed { expected, actual } => {
-            let expected_preview = format_preview(expected);
-            let actual_preview = format_preview(actual);
+    let (base, desired, live) = (
+        entry.base.as_ref(),
+        entry.desired.as_ref(),
+        entry.live.as_ref(),
+    );
+    let marker = match (base, desired, live) {
+        (None, None, Some(_)) => '+',
+        (Some(_), _, None) | (_, Some(_), None) => '-',
+        _ => '~',
+    };
+    let mut sides = Vec::new();
+    if let Some(base_val) = base
+        && desired != Some(base_val)
+    {
+        sides.push(format!("base {}", format_preview(base_val)));
+    }
+    if let Some(desired_val) = desired {
+        sides.push(format!("desired {}", format_preview(desired_val)));
+    }
+    if let Some(live_val) = live {
+        sides.push(format!("live {}", format_preview(live_val)));
+    }
+    let mut notes = Vec::new();
+    if has_base && base.is_none() && desired.is_some() {
+        notes.push("absent in base");
+    }
+    if !retired && base.is_some() && desired.is_none() {
+        notes.push("removed in desired");
+    }
+    if live.is_none() && (base.is_some() || desired.is_some()) {
+        notes.push("missing on disk");
+    }
+    let summary = if sides.is_empty() {
+        "absent on all sides".to_owned()
+    } else if notes.is_empty() {
+        sides.join(LIST_SEPARATOR)
+    } else {
+        format!(
+            "{} ({})",
+            sides.join(LIST_SEPARATOR),
+            notes.join(LIST_SEPARATOR)
+        )
+    };
+    let _ = writeln!(out, "  {marker} {pointer}: {summary}");
+}
+
+fn append_patch_line(out: &mut String, patch_op: &PatchOp) {
+    match patch_op {
+        PatchOp::Add { pointer, value } => {
             let _ = writeln!(
                 out,
-                "  ~ {pointer}: expected {expected_preview}, live has {actual_preview}"
+                "  + {}: {}",
+                display_pointer(pointer),
+                format_preview(value)
+            );
+        }
+        PatchOp::Remove { pointer, old } => {
+            let _ = writeln!(
+                out,
+                "  - {}: {}",
+                display_pointer(pointer),
+                format_preview(old)
+            );
+        }
+        PatchOp::Replace { pointer, old, new } => {
+            let _ = writeln!(
+                out,
+                "  ~ {}: {} -> {}",
+                display_pointer(pointer),
+                format_preview(old),
+                format_preview(new)
             );
         }
     }
 }
 
-const fn display_pointer(pointer: &str) -> &str {
+fn display_pointer(pointer: &str) -> Cow<'_, str> {
     if pointer.is_empty() {
-        ROOT_POINTER_LABEL
+        Cow::Borrowed(ROOT_POINTER_LABEL)
     } else {
-        pointer
+        escape_control_chars(pointer)
     }
+}
+
+fn escape_control_chars(text: &str) -> Cow<'_, str> {
+    if !text.bytes().any(|byte| byte.is_ascii_control()) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len() + 8);
+    for character in text.chars() {
+        match character {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            control if control.is_ascii_control() => {
+                let _ = write!(escaped, "\\u{:04x}", control as u32);
+            }
+            other => escaped.push(other),
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 fn format_preview(value: &Val) -> String {
-    if let Val::Datetime(temporal) = value {
-        return truncate_preview(temporal.as_str(), PREVIEW_CHAR_LIMIT);
-    }
-    let single_line = serde_json::to_string(&to_json_value(value))
-        .unwrap_or_else(|_| "<unrenderable>".to_owned());
-    truncate_preview(&single_line, PREVIEW_CHAR_LIMIT)
+    let mut preview = BoundedPreview::new(PREVIEW_CHAR_LIMIT);
+    write_preview_val(&mut preview, value);
+    preview.finish()
 }
 
-fn truncate_preview(text: &str, max_chars: usize) -> String {
-    let char_count = text.chars().count();
-    if char_count <= max_chars {
-        return text.to_owned();
+struct BoundedPreview {
+    buffer: String,
+    char_count: usize,
+    cut_offset: usize,
+    prefix_limit: usize,
+    max_chars: usize,
+    truncated: bool,
+}
+
+impl BoundedPreview {
+    fn new(max_chars: usize) -> Self {
+        Self {
+            buffer: String::with_capacity(max_chars),
+            char_count: 0,
+            cut_offset: 0,
+            prefix_limit: max_chars.saturating_sub(TRUNCATION_SUFFIX.len()),
+            max_chars,
+            truncated: false,
+        }
     }
-    let prefix_len = max_chars.saturating_sub(TRUNCATION_SUFFIX.len());
-    let mut clipped: String = text.chars().take(prefix_len).collect();
-    clipped.push_str(TRUNCATION_SUFFIX);
-    clipped
+
+    const fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    fn push_str(&mut self, text: &str) {
+        for character in text.chars() {
+            self.push_char(character);
+            if self.truncated {
+                return;
+            }
+        }
+    }
+
+    fn push_char(&mut self, character: char) {
+        if self.truncated {
+            return;
+        }
+        if self.char_count == self.max_chars {
+            self.truncated = true;
+            return;
+        }
+        self.buffer.push(character);
+        self.char_count += 1;
+        if self.char_count == self.prefix_limit {
+            self.cut_offset = self.buffer.len();
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if self.truncated {
+            self.buffer.truncate(self.cut_offset);
+            self.buffer.push_str(TRUNCATION_SUFFIX);
+        }
+        self.buffer
+    }
+}
+
+fn write_preview_val(preview: &mut BoundedPreview, value: &Val) {
+    if preview.is_truncated() {
+        return;
+    }
+    match value {
+        Val::Null => preview.push_str("null"),
+        Val::Bool(flag) => preview.push_str(if *flag { "true" } else { "false" }),
+        Val::Int(integer) => preview.push_str(&integer.to_string()),
+        Val::Float(float) => {
+            let formatted =
+                serde_json::to_string(&float.get()).unwrap_or_else(|_| "<unrenderable>".to_owned());
+            preview.push_str(&formatted);
+        }
+        Val::String(text) => push_json_string(preview, text),
+        Val::Datetime(temporal) => preview.push_str(temporal.as_str()),
+        Val::Array(items) => {
+            preview.push_char('[');
+            for (index, item) in items.iter().enumerate() {
+                if preview.is_truncated() {
+                    return;
+                }
+                if index > 0 {
+                    preview.push_char(',');
+                }
+                write_preview_val(preview, item);
+            }
+            preview.push_char(']');
+        }
+        Val::Map(entries) => {
+            preview.push_char('{');
+            for (index, (key, entry_value)) in entries.iter().enumerate() {
+                if preview.is_truncated() {
+                    return;
+                }
+                if index > 0 {
+                    preview.push_char(',');
+                }
+                push_json_string(preview, key);
+                preview.push_char(':');
+                write_preview_val(preview, entry_value);
+            }
+            preview.push_char('}');
+        }
+    }
+}
+
+fn push_json_string(preview: &mut BoundedPreview, text: &str) {
+    preview.push_char('"');
+    for character in text.chars() {
+        if preview.is_truncated() {
+            return;
+        }
+        match character {
+            '"' => preview.push_str("\\\""),
+            '\\' => preview.push_str("\\\\"),
+            '\x08' => preview.push_str("\\b"),
+            '\x0c' => preview.push_str("\\f"),
+            '\n' => preview.push_str("\\n"),
+            '\r' => preview.push_str("\\r"),
+            '\t' => preview.push_str("\\t"),
+            control if (control as u32) < 0x20 => {
+                preview.push_str(&format!("\\u{:04x}", control as u32));
+            }
+            plain => preview.push_char(plain),
+        }
+    }
+    preview.push_char('"');
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-    use crate::domain::{ExitCode, FileMode, IntVal, RelPath, StateKey};
+    use crate::diff::{Conflict, Patch};
+    use crate::domain::{
+        DiagnosticCode, DiagnosticSubject, FileMode, ObservedMode, RelPath, Scope, StateKey,
+        Temporal, TemporalKind,
+    };
+    use crate::locate::HostContext;
+    use crate::plan::{ExecutionMode, TargetId, TargetOpKind};
 
-    fn make_report(
-        command: CommandKind,
-        dry_run: bool,
-        outcomes: Vec<(&str, FileOutcome)>,
-    ) -> EvaluationReport {
-        EvaluationReport {
-            command,
-            exit_code: ExitCode::Clean,
-            dry_run,
-            home_dir: PathBuf::from("/home/alice"),
-            state_dir: PathBuf::from("/home/alice/.local/state/cohabity"),
-            remediation_command: "cohabity reset".to_owned(),
-            files: outcomes
-                .into_iter()
-                .map(|(path, outcome)| FileEvaluation {
-                    rel_path: RelPath::parse(path).unwrap(),
-                    state_key: StateKey::parse("cfg").unwrap(),
-                    outcome,
-                })
-                .collect(),
-            orphans: Vec::new(),
+    fn make_item(
+        path: &str,
+        key: &str,
+        condition: Condition,
+        action: ExecutedAction,
+        result: EntryResult,
+    ) -> ExecutedItem {
+        ExecutedItem {
+            target: TargetId {
+                path: RelPath::parse(path).unwrap(),
+                key: StateKey::parse(key).unwrap(),
+                group: None,
+                retired: false,
+            },
+            condition,
+            action,
+            result,
+        }
+    }
+
+    fn render(
+        verb: Verb,
+        mode: ExecutionMode,
+        items: Vec<ExecutedItem>,
+        next_steps: &[NextStep],
+        verbosity: Verbosity,
+    ) -> String {
+        let host = HostContext::default();
+        let executed = ExecutedPlan { items, mode };
+        render_reconcile(
+            &ReconcileView {
+                verb,
+                host: &host,
+                scope: &Scope::All,
+                executed: &executed,
+                next_steps,
+            },
+            verbosity,
+        )
+    }
+
+    fn create_action() -> ExecutedAction {
+        ExecutedAction::Target {
+            kind: TargetOpKind::Create,
+            backup: false,
+            baseline: None,
+        }
+    }
+
+    fn chmod_action() -> ExecutedAction {
+        ExecutedAction::Target {
+            kind: TargetOpKind::ChmodRegular,
+            backup: false,
+            baseline: None,
         }
     }
 
     #[test]
-    fn renders_concise_diffs_truncated_at_88_chars_with_remediation_footer() {
-        let long_text = "x".repeat(120);
-        let diff = DiffEntry {
-            pointer: "/userSettings/theme".to_owned(),
-            change: DiffChange::Changed {
-                expected: Val::String("dark".to_owned()),
-                actual: Val::String(long_text),
-            },
-        };
-        let report = EvaluationReport {
-            command: CommandKind::Check,
-            exit_code: ExitCode::Drift,
-            dry_run: false,
-            home_dir: PathBuf::from("/home/alice"),
-            state_dir: PathBuf::from("/home/alice/.local/state/cohabity"),
-            remediation_command: "cohabity reset".to_owned(),
-            files: vec![FileEvaluation {
-                rel_path: RelPath::parse("config.json").unwrap(),
-                state_key: StateKey::parse("cfg").unwrap(),
-                outcome: FileOutcome::Drift(DriftDetail::Structural(vec![diff])),
+    fn check_is_silent_when_safe_and_renders_three_way_conflict_with_next_step() {
+        let clean = make_item(
+            "ok.json",
+            "ok",
+            Condition::Pending(Change::Create),
+            create_action(),
+            EntryResult::NotAttempted,
+        );
+        let conflict = Conflict::from_entries(
+            true,
+            vec![ConflictEntry {
+                pointer: "/theme".to_owned(),
+                base: Some(Val::String("base".to_owned())),
+                desired: Some(Val::String("dark".to_owned())),
+                live: Some(Val::String("x".repeat(120))),
             }],
-            orphans: Vec::new(),
-        };
+        );
+        let drifted = make_item(
+            "app.json",
+            "app",
+            Condition::Drifted(Drift::Structural(conflict)),
+            ExecutedAction::Blocked,
+            EntryResult::NotAttempted,
+        );
+        let steps = [NextStep {
+            action: "reset",
+            argv: vec!["cohabity", "reset", "-k", "app"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            command: "cohabity reset -k app".to_owned(),
+        }];
 
-        let rendered = render_plain(&report);
-        assert!(rendered.contains("config.json: drift"));
-        assert!(rendered.contains("..."));
-        assert!(rendered.contains("Run `cohabity reset config.json` to reset drifted targets."));
+        let clean_text = render(
+            Verb::Check,
+            ExecutionMode::Inspect,
+            vec![clean],
+            &[],
+            Verbosity::Normal,
+        );
+        let text = render(
+            Verb::Check,
+            ExecutionMode::Inspect,
+            vec![drifted],
+            &steps,
+            Verbosity::Normal,
+        );
+        assert_eq!(clean_text, "");
+        assert!(text.contains("base \"base\", desired \"dark\", live "));
+        assert!(text.contains(TRUNCATION_SUFFIX));
+        assert!(text.contains("Run `cohabity reset -k app` to reset drifted targets."));
     }
 
     #[test]
-    fn distinguishes_preview_and_applied_action_wording() {
-        let chmod = FileOutcome::Chmod {
-            target_mode: FileMode::from_u32(0o600).unwrap(),
-        };
-        let preview = render_plain(&make_report(
-            CommandKind::Status,
-            false,
-            vec![
-                ("a.json", chmod.clone()),
-                ("b.json", FileOutcome::Create),
-                ("c.json", FileOutcome::Update),
-                ("d.json", FileOutcome::RetireSymlink),
-            ],
-        ));
-        let applied = render_plain(&make_report(
-            CommandKind::Apply,
-            false,
-            vec![
-                ("a.json", chmod),
-                ("b.json", FileOutcome::Create),
-                ("c.json", FileOutcome::Update),
-                ("d.json", FileOutcome::RetireSymlink),
-            ],
-        ));
+    fn status_honors_quiet_normal_and_verbose_modes() {
+        let items = vec![
+            make_item(
+                "a.json",
+                "a",
+                Condition::Converged,
+                ExecutedAction::None,
+                EntryResult::NotAttempted,
+            ),
+            make_item(
+                "b.json",
+                "b",
+                Condition::Pending(Change::Create),
+                create_action(),
+                EntryResult::NotAttempted,
+            ),
+        ];
 
         assert_eq!(
-            preview,
-            concat!(
-                "a.json: chmod (needs 0600)\n",
-                "b.json: pending (create)\n",
-                "c.json: pending (update)\n",
-                "d.json: pending (retire-symlink)\n",
-            )
+            render(
+                Verb::Status,
+                ExecutionMode::Inspect,
+                items.clone(),
+                &[],
+                Verbosity::Quiet
+            ),
+            ""
         );
         assert_eq!(
-            applied,
-            concat!(
-                "a.json: chmod (0600)\n",
-                "b.json: created\n",
-                "c.json: updated\n",
-                "d.json: retired symlink\n",
-            )
+            render(
+                Verb::Status,
+                ExecutionMode::Inspect,
+                items.clone(),
+                &[],
+                Verbosity::Normal
+            ),
+            "b.json: pending (create)\n"
         );
-    }
-    #[test]
-    fn truncates_preview_strictly_at_88_chars() {
-        let under_limit = "a".repeat(88);
-        let over_limit = "a".repeat(89);
-        let kept = truncate_preview(&under_limit, 88);
-        let clipped = truncate_preview(&over_limit, 88);
-        assert_eq!(kept.chars().count(), 88);
-        assert_eq!(clipped.chars().count(), 88);
-        assert!(clipped.ends_with(TRUNCATION_SUFFIX));
+        assert_eq!(
+            render(
+                Verb::Status,
+                ExecutionMode::Inspect,
+                items,
+                &[],
+                Verbosity::Verbose
+            ),
+            "a.json: clean\nb.json: pending (create)\n"
+        );
     }
 
     #[test]
-    fn renders_root_pointer_and_quotes_remediation_shell_args() {
-        let diff = DiffEntry {
-            pointer: String::new(),
-            change: DiffChange::Changed {
-                expected: Val::Int(IntVal::from_i64(1)),
-                actual: Val::Int(IntVal::from_i64(2)),
-            },
-        };
-        let mut report = make_report(
-            CommandKind::Check,
+    fn reset_dry_run_displays_conflict_details_while_applied_reset_uses_past_tense() {
+        let conflict = Conflict::from_entries(
             false,
-            vec![(
-                "dir with space/it's.json",
-                FileOutcome::Drift(DriftDetail::Structural(vec![diff])),
-            )],
+            vec![ConflictEntry {
+                pointer: "/k".to_owned(),
+                base: None,
+                desired: Some(Val::Bool(true)),
+                live: Some(Val::Bool(false)),
+            }],
         );
-        report.exit_code = ExitCode::Drift;
-
-        let rendered = render_plain(&report);
-        assert!(rendered.contains("  ~ <root>: expected 1, live has 2"));
-        assert!(rendered.contains("cohabity reset 'dir with space/it'\\''s.json'"));
-    }
-    #[test]
-    fn renders_double_dash_before_remediation_targets_starting_with_hyphen() {
-        let diff = DiffEntry {
-            pointer: "/k".to_owned(),
-            change: DiffChange::Changed {
-                expected: Val::Int(IntVal::from_i64(1)),
-                actual: Val::Int(IntVal::from_i64(2)),
-            },
+        let action = ExecutedAction::Target {
+            kind: TargetOpKind::ReplaceRegular,
+            backup: true,
+            baseline: None,
         };
-        let mut report = make_report(
-            CommandKind::Check,
-            false,
-            vec![
-                (
-                    "-dash.json",
-                    FileOutcome::Drift(DriftDetail::Structural(vec![diff.clone()])),
+        let dry = make_item(
+            "a.json",
+            "a",
+            Condition::Drifted(Drift::Structural(conflict.clone())),
+            action.clone(),
+            EntryResult::NotAttempted,
+        );
+        let applied = make_item(
+            "a.json",
+            "a",
+            Condition::Drifted(Drift::Structural(conflict)),
+            action,
+            EntryResult::Applied,
+        );
+
+        let dry_text = render(
+            Verb::Reset,
+            ExecutionMode::DryRun,
+            vec![dry],
+            &[],
+            Verbosity::Normal,
+        );
+        let applied_text = render(
+            Verb::Reset,
+            ExecutionMode::Execute,
+            vec![applied],
+            &[],
+            Verbosity::Normal,
+        );
+        assert!(dry_text.contains("a.json: pending reset (0600 backup)"));
+        assert!(dry_text.contains("  ~ /k: desired true, live false"));
+        assert_eq!(applied_text, "a.json: reset (0600 backup)\n");
+    }
+
+    #[test]
+    fn diagnostics_include_pointer_and_partial_summary_reports_baseline_entries() {
+        let diagnostic = Diagnostic::new(
+            DiagnosticCode::DesiredI2,
+            DiagnosticSubject::Manifest,
+            "missing guarded path",
+        )
+        .at("/editor/theme");
+        let rendered_diagnostic = render_diagnostics(&[diagnostic]);
+        let mut partial_text = String::new();
+        let partial = ExecutedPlan {
+            mode: ExecutionMode::Execute,
+            items: vec![
+                make_item(
+                    "a.json",
+                    "a",
+                    Condition::Pending(Change::Create),
+                    create_action(),
+                    EntryResult::Partial { diagnostic: None },
                 ),
-                (
-                    "-spaced dash.json",
-                    FileOutcome::Drift(DriftDetail::Structural(vec![diff])),
+                make_item(
+                    "b.json",
+                    "b",
+                    Condition::Converged,
+                    ExecutedAction::Baseline(BaselineActionSummary::Remove(
+                        StateKey::parse("b").unwrap(),
+                    )),
+                    EntryResult::NotAttempted,
                 ),
             ],
-        );
-        report.exit_code = ExitCode::Drift;
+        };
+        append_partial_summary(&mut partial_text, &partial);
 
-        let rendered = render_plain(&report);
-        assert!(rendered.contains("Run `cohabity reset -- -dash.json '-spaced dash.json'`"));
+        assert_eq!(
+            rendered_diagnostic,
+            "error[desired_i2]: missing guarded path (/editor/theme)\n"
+        );
+        assert!(partial_text.contains("  partial: a.json (baseline incomplete)\n"));
+        assert!(partial_text.contains("  not attempted: 1 baseline(s)\n"));
     }
 
     #[test]
-    fn renders_unquoted_temporal_diff_preview_distinct_from_plain_string() {
-        use crate::domain::{Temporal, TemporalKind};
-
+    fn diff_renders_forward_patch_and_distinguishes_temporal_from_string() {
+        let patch = Patch::from_ops(vec![PatchOp::Replace {
+            pointer: "/theme".to_owned(),
+            old: Val::String("dark".to_owned()),
+            new: Val::String("solarized".to_owned()),
+        }]);
+        let item = make_item(
+            "app.json",
+            "app",
+            Condition::Pending(Change::Update(patch)),
+            create_action(),
+            EntryResult::NotAttempted,
+        );
         let temporal = Val::Datetime(Temporal::new(
             TemporalKind::LocalDate,
             "2026-11-30".to_owned(),
         ));
-        let plain_text = Val::String("2026-11-30".to_owned());
 
+        assert_eq!(
+            render(
+                Verb::Diff,
+                ExecutionMode::Inspect,
+                vec![item],
+                &[],
+                Verbosity::Normal
+            ),
+            "app.json: update\n  ~ /theme: \"dark\" -> \"solarized\"\n"
+        );
         assert_eq!(format_preview(&temporal), "2026-11-30");
-        assert_eq!(format_preview(&plain_text), "\"2026-11-30\"");
+        assert_eq!(
+            format_preview(&Val::String("2026-11-30".to_owned())),
+            "\"2026-11-30\""
+        );
     }
 
     #[test]
-    fn renders_orphan_summaries_and_suppresses_footer_on_committed_reset() {
-        let mut dry_reset = make_report(
-            CommandKind::Reset,
+    fn plain_marks_absent_in_base_and_diff_verbose_shows_baseline_housekeeping() {
+        let conflict = Conflict::from_entries(
             true,
-            vec![("active.json", FileOutcome::Reset { backed_up: true })],
+            vec![ConflictEntry {
+                pointer: "/sub".to_owned(),
+                base: None,
+                desired: Some(Val::Map(std::collections::BTreeMap::new())),
+                live: Some(Val::Map(std::collections::BTreeMap::new())),
+            }],
         );
-        dry_reset.orphans = vec![
-            OrphanEvaluation {
-                rel_path: RelPath::parse("orphan.json").unwrap(),
-                state_key: StateKey::parse("orp").unwrap(),
-                outcome: OrphanOutcome::Reset { backed_up: true },
-            },
-            OrphanEvaluation {
-                rel_path: RelPath::parse("partial.json").unwrap(),
-                state_key: StateKey::parse("part").unwrap(),
-                outcome: OrphanOutcome::PartialRetired,
-            },
-        ];
-        let mut committed_reset = dry_reset.clone();
-        committed_reset.dry_run = false;
+        let drifted = make_item(
+            "a.json",
+            "a",
+            Condition::Drifted(Drift::Structural(conflict)),
+            ExecutedAction::Blocked,
+            EntryResult::NotAttempted,
+        );
+        let housekeeping = make_item(
+            "b.json",
+            "b",
+            Condition::Converged,
+            ExecutedAction::Baseline(BaselineActionSummary::Remove(StateKey::parse("b").unwrap())),
+            EntryResult::NotAttempted,
+        );
+        let rendered = render(
+            Verb::Diff,
+            ExecutionMode::Inspect,
+            vec![drifted, housekeeping],
+            &[],
+            Verbosity::Verbose,
+        );
 
-        let dry_rendered = render_plain(&dry_reset);
-        let committed_rendered = render_plain(&committed_reset);
+        assert!(rendered.contains("  ~ /sub: desired {}, live {} (absent in base)\n"));
+        assert!(rendered.contains("b.json: clean (pending baseline removal)\n"));
+    }
 
-        assert!(dry_rendered.contains("orphan.json: pending reset orphan removed (0600 backup)"));
-        assert!(dry_rendered.contains("Run `cohabity reset active.json orphan.json`"));
-        assert!(committed_rendered.contains("orphan.json: reset orphan removed (0600 backup)"));
-        assert!(!committed_rendered.contains("Run `cohabity reset"));
+    #[test]
+    fn pending_chmod_diff_drop_baseline_absent_missing_and_nested_temporal_preview() {
+        let chmod_item = make_item(
+            "perm.json",
+            "perm",
+            Condition::Pending(Change::Chmod {
+                from: ObservedMode::from_raw(0o644),
+                to: FileMode::from_u32(0o600).unwrap(),
+            }),
+            chmod_action(),
+            EntryResult::NotAttempted,
+        );
+        let drop_item = make_item(
+            "old.json",
+            "old",
+            Condition::Pending(Change::DropBaseline(DropReason::PartialOrphan)),
+            ExecutedAction::Baseline(BaselineActionSummary::Remove(
+                StateKey::parse("old").unwrap(),
+            )),
+            EntryResult::NotAttempted,
+        );
+        let conflict = Conflict::from_entries(
+            true,
+            vec![ConflictEntry {
+                pointer: "/added".to_owned(),
+                base: None,
+                desired: Some(Val::Bool(true)),
+                live: None,
+            }],
+        );
+        let missing_item = make_item(
+            "miss.json",
+            "miss",
+            Condition::Drifted(Drift::Structural(conflict)),
+            ExecutedAction::Blocked,
+            EntryResult::NotAttempted,
+        );
+        let nested_temporal = Val::Array(vec![Val::Datetime(Temporal::new(
+            TemporalKind::LocalDate,
+            "2026-11-30".to_owned(),
+        ))]);
+
+        let status_text = render(
+            Verb::Status,
+            ExecutionMode::Inspect,
+            vec![chmod_item],
+            &[],
+            Verbosity::Normal,
+        );
+        let diff_text = render(
+            Verb::Diff,
+            ExecutionMode::Inspect,
+            vec![drop_item, missing_item],
+            &[],
+            Verbosity::Verbose,
+        );
+        assert_eq!(status_text, "perm.json: pending (chmod 0644 -> 0600)\n");
+        assert!(diff_text.contains("old.json: retire partial orphan\n"));
+        assert!(diff_text.contains("  - /added: desired true (absent in base, missing on disk)\n"));
+        assert_eq!(format_preview(&nested_temporal), "[2026-11-30]");
     }
 }

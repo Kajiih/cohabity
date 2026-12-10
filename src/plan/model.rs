@@ -1,324 +1,790 @@
-//! Algebraic planning commands, snapshot inputs, outcome sum types, and evaluation reports.
+//! Pure semantic planning algebra: observed [`Condition`], semantic [`PlanAction`], and
+//! payload-free [`ExecutedPlan`] views for reporting.
 
-use std::collections::BTreeMap;
-use std::error::Error;
-use std::fmt;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::diff::DiffEntry;
+use crate::diff::{Conflict, Patch};
 use crate::domain::{
-    AmbiguousAlias, BaselineRecord, CommitBatch, ExitCode, FileMode, InspectedTarget,
-    OrphanLiveTarget, RelPath, ResolvedTargetLocation, StateKey,
+    AmbiguousAlias, BaselineRecord, Diagnostic, FileMode, GroupName, ManifestFile, ObservedMode,
+    RelPath, StateKey, Val,
 };
+use crate::optic::{OwnershipOptic, ValidatedDesired};
 
-/// Subcommand discriminator used across planning, reporting, and fatal envelopes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandKind {
-    /// Read-only inspection exiting `0` on valid config/IO even when drift is present.
-    Status,
-    /// Read-only preflight halting with `exit 1` on any unacknowledged drift.
-    Check,
-    /// Converges clean pending updates and self-heals baselines; halts (`exit 1`) on drift.
-    Apply,
-    /// Explicitly discards drift (saving `0600` backups first) for `--all` or `<target>...`.
-    Reset,
+/// Parsed live state of one selected active target supplied to the planner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveLiveState {
+    /// Target file does not exist on disk.
+    Missing,
+    /// Target leaf is a store symlink eligible for atomic retirement.
+    RetireSymlink,
+    /// Target leaf is a regular file with observed POSIX mode and decoded document (or parse error).
+    Regular {
+        /// Observed POSIX permission bits (`st_mode & 0o7777`).
+        mode: ObservedMode,
+        /// Parsed configuration tree, or a UTF-8/syntax error message.
+        doc: Result<Val, String>,
+    },
 }
 
-impl CommandKind {
-    /// Returns the canonical lowercase CLI/JSON subcommand name.
+/// Validated desired document paired with its manifest entry and parsed live state.
+#[derive(Debug, Clone)]
+pub struct ActiveTargetInput<'manifest> {
+    /// Manifest target definition.
+    pub file: &'manifest ManifestFile,
+    /// Desired document proven to satisfy Invariant `I2`.
+    pub validated: ValidatedDesired,
+    /// Parsed live state beneath the home directory.
+    pub live: ActiveLiveState,
+}
+
+/// Parsed live state of one selected retired orphan baseline supplied to the planner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrphanLiveState {
+    /// Retired partial-file orphan whose live file is never touched.
+    PartialOrphan,
+    /// Retired whole-file orphan whose live file is absent or replaced by a leaf symlink.
+    AbsentOrSymlink,
+    /// Retired whole-file regular file with decoded document (or parse error).
+    Regular {
+        /// Parsed configuration tree, or a UTF-8/syntax error message.
+        doc: Result<Val, String>,
+    },
+}
+
+/// Selected retired baseline paired with its parsed live state.
+#[derive(Debug, Clone)]
+pub struct OrphanTargetInput<'base> {
+    /// Persisted baseline record.
+    pub record: &'base BaselineRecord,
+    /// Parsed live state beneath the home directory.
+    pub live: OrphanLiveState,
+}
+
+/// Complete, preflight-verified inputs for one pure reconciliation planning pass.
+#[derive(Debug, Default)]
+pub struct ReconcileInputs<'a> {
+    /// Selected active targets in manifest order.
+    pub active: Vec<ActiveTargetInput<'a>>,
+    /// Selected retired baselines in `(rel_path, state_key)` order.
+    pub orphans: Vec<OrphanTargetInput<'a>>,
+}
+
+/// Identity of a managed target or retired baseline inside a [`Plan`] or [`ExecutedPlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetId {
+    /// Target path relative to the home directory.
+    pub path: RelPath,
+    /// Baseline `stateKey`.
+    pub key: StateKey,
+    /// Optional disjoint group identifier.
+    pub group: Option<GroupName>,
+    /// `true` when the entry comes from a retired baseline absent from `manifest.files`.
+    pub retired: bool,
+}
+
+/// Why a retired baseline is dropped without modifying any live target file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropReason {
+    /// Retired partial-file baseline whose live file is preserved untouched.
+    PartialOrphan,
+    /// Retired whole-file baseline whose live file is already absent or replaced by a symlink.
+    AbsentOrSymlink,
+}
+
+impl DropReason {
+    /// Returns the canonical lowercase wire string.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Status => "status",
-            Self::Check => "check",
-            Self::Apply => "apply",
-            Self::Reset => "reset",
+            Self::PartialOrphan => "partial_orphan",
+            Self::AbsentOrSymlink => "absent_or_symlink",
         }
     }
 }
 
-/// Non-empty validated list of target selectors preventing empty `reset` scopes.
+/// Clean pending change observed on disk relative to the manifest and baseline.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NonEmptyRelPaths(Vec<RelPath>);
-
-impl NonEmptyRelPaths {
-    /// Wraps at least one resolved [`RelPath`].
-    pub fn from_vec(paths: Vec<RelPath>) -> Result<Self, &'static str> {
-        if paths.is_empty() {
-            return Err("reset target selector list must contain at least one path");
-        }
-        Ok(Self(paths))
-    }
-
-    /// Returns `true` when `target` appears in this selector set.
-    #[must_use]
-    pub fn contains(&self, target: &RelPath) -> bool {
-        self.0.contains(target)
-    }
-    /// Returns all normalized target selectors in preservation order.
-    #[must_use]
-    pub fn as_slice(&self) -> &[RelPath] {
-        &self.0
-    }
-}
-
-/// Scope discriminator for `reset`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResetScope {
-    /// Resets every active managed target (`--all`).
-    All,
-    /// Resets only explicitly selected paths (`<target>...`).
-    Targets(NonEmptyRelPaths),
-}
-
-/// Sum type making invalid `(command, dry_run, reset_scope)` combinations unrepresentable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlanCommand {
-    /// Read-only status summary (`exit 0` even on drift).
-    Status,
-    /// Read-only preflight check (`exit 1` on drift).
-    Check,
-    /// Reconcile clean changes (`dry_run = true` skips disk writes while still exiting `1` on drift).
-    Apply {
-        /// Whether to skip mutating disk state and locking.
-        dry_run: bool,
+pub enum Change {
+    /// Absent target with `createIfMissing: true`.
+    Create,
+    /// Leaf symlink matching `retireSymlinkPrefixes`.
+    RetireSymlink,
+    /// Clean regular file whose POSIX permission bits differ from `manifest.mode`.
+    Chmod {
+        /// Current observed permission bits (`st_mode & 0o7777`).
+        from: ObservedMode,
+        /// Desired file mode.
+        to: FileMode,
     },
-    /// Force-reconcile drifted targets (`dry_run = true` skips disk writes).
-    Reset {
-        /// Whether to skip mutating disk state and locking.
-        dry_run: bool,
-        /// Subset of targets eligible for reset.
-        scope: ResetScope,
-    },
+    /// Clean regular file matching its compatible baseline while `desired` changed.
+    Update(Patch),
+    /// Retired whole-file regular target still matching its baseline.
+    Unlink,
+    /// Retired baseline dropped without modifying any live target file.
+    DropBaseline(DropReason),
 }
 
-impl PlanCommand {
-    /// Returns the coarse [`CommandKind`].
-    #[must_use]
-    pub const fn command_kind(&self) -> CommandKind {
-        match self {
-            Self::Status => CommandKind::Status,
-            Self::Check => CommandKind::Check,
-            Self::Apply { .. } => CommandKind::Apply,
-            Self::Reset { .. } => CommandKind::Reset,
-        }
-    }
-
-    /// Returns `true` for `--dry-run` invocations on `apply` or `reset`.
-    #[must_use]
-    pub const fn is_dry_run(&self) -> bool {
-        match self {
-            Self::Status | Self::Check => false,
-            Self::Apply { dry_run } | Self::Reset { dry_run, .. } => *dry_run,
-        }
-    }
-
-    /// Returns `true` when execution must not create `<stateDir>` or acquire `flock`.
-    #[must_use]
-    pub const fn is_read_only(&self) -> bool {
-        match self {
-            Self::Status | Self::Check => true,
-            Self::Apply { dry_run } | Self::Reset { dry_run, .. } => *dry_run,
-        }
-    }
-
-    /// Returns `true` when `rel_path` falls inside the active command scope.
-    #[must_use]
-    pub fn selects_rel_path(&self, rel_path: &RelPath) -> bool {
-        match self {
-            Self::Status
-            | Self::Check
-            | Self::Apply { .. }
-            | Self::Reset {
-                scope: ResetScope::All,
-                ..
-            } => true,
-            Self::Reset {
-                scope: ResetScope::Targets(selected),
-                ..
-            } => selected.contains(rel_path),
-        }
-    }
-}
-
-/// Complete validated planning request handed from `Cli` to `Engine` and `Plan`.
+/// Unacknowledged drift observed on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanRequest {
-    /// Active CLI command and scope.
-    pub command: PlanCommand,
-    /// Home directory root path shown in reports and used for confinement.
-    pub home_dir: PathBuf,
-    /// Resolved state directory path shown in reports and used for baseline loading.
-    pub state_dir: PathBuf,
-}
-
-/// Pure in-memory snapshot of desired texts, inspected live files, and decoded baselines.
-#[derive(Debug, Clone)]
-pub struct LoadedSnapshot {
-    /// Raw desired configuration texts keyed by target [`RelPath`].
-    pub desired_sources: BTreeMap<RelPath, String>,
-    /// Live active target inspection results keyed by [`RelPath`].
-    pub live_targets: BTreeMap<RelPath, InspectedTarget>,
-    /// Live retired whole-file orphan inspection results keyed by [`RelPath`].
-    pub orphan_targets: BTreeMap<RelPath, OrphanLiveTarget>,
-    /// Resolved physical slots and symlink-expanded paths for active and whole-file orphan entries.
-    pub target_locations: BTreeMap<RelPath, ResolvedTargetLocation>,
-    /// Validated existing baseline records keyed by [`StateKey`].
-    pub baselines: BTreeMap<StateKey, BaselineRecord>,
-    /// Home-relative path to `<stateDir>` when `<stateDir>` resides beneath `--home`.
-    pub state_dir_under_home: Option<RelPath>,
-}
-
-/// Typed root cause for non-clean drift outcomes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DriftDetail {
-    /// Guarded live projection diverged structurally from both `Desired` and `Base`.
-    Structural(Vec<DiffEntry>),
-    /// Live target file contained invalid UTF-8 or syntax errors.
+pub enum Drift {
+    /// Structural mismatch across `base`, `desired`, and `live`.
+    Structural(Conflict),
+    /// Live file is not valid UTF-8 or failed format parsing.
     ParseError(String),
-    /// Single guarded mapping held both a canonical camelCase key and its `snake_case` alias.
+    /// Live file has colliding `protojson` aliases in a guarded path or runtime hole.
     AmbiguousAlias(AmbiguousAlias),
 }
 
-/// Outcome classified for one active manifest entry.
+/// Command-free classification of one target on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FileOutcome {
-    /// Target already matches `Desired` semantics and mode (or optional file absent).
-    Clean,
-    /// Guarded content matches `Desired` cleanly, while POSIX permissions need adjustment.
-    Chmod {
-        /// Target manifest permissions.
-        target_mode: FileMode,
-    },
-    /// Absent `createIfMissing = true` target queued for creation.
+pub enum Condition {
+    /// Live target matches the manifest (and optional baseline state is healthy or self-healed).
+    Converged,
+    /// Live target or retired baseline has a clean pending change.
+    Pending(Change),
+    /// Live target has unacknowledged drift.
+    Drifted(Drift),
+}
+
+/// Discriminator for planned or executed target filesystem operations (free of byte payloads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetOpKind {
+    /// Create a previously absent target file.
     Create,
-    /// Clean live target matching `Base` queued for automatic update (`Graft(D, L)`).
-    Update,
-    /// Store symlink matching `retireSymlinkPrefixes` queued for atomic retirement.
+    /// Atomically replace a retired store symlink.
     RetireSymlink,
-    /// Unacknowledged local divergence halting `check`/`apply`.
-    Drift(DriftDetail),
-    /// Diverged or corrupted target queued for explicit `reset`.
-    Reset {
-        /// `true` when raw live bytes will be written to a `0600` backup first.
-        backed_up: bool,
-    },
+    /// Atomically replace an existing regular file.
+    ReplaceRegular,
+    /// Repair permissions on a clean regular file without touching bytes.
+    ChmodRegular,
+    /// Remove a retired whole-file regular target.
+    UnlinkRegular,
 }
 
-/// Report item produced for one active manifest entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileEvaluation {
-    /// Managed path relative to `--home`.
-    pub rel_path: RelPath,
-    /// State key tracking this entry's baseline.
-    pub state_key: StateKey,
-    /// Evaluated lifecycle outcome.
-    pub outcome: FileOutcome,
-}
-
-/// Outcome classified for one retired baseline entry no longer matched in `manifest.files`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OrphanOutcome {
-    /// Partial-file orphan metadata dropped while leaving the live target intact.
-    PartialRetired,
-    /// Retired whole-file target was already missing or replaced by a symlink.
-    AbsentOrSymlink,
-    /// Retired whole-file regular target matched `Base` cleanly and was queued for removal.
-    CleanWholeFile,
-    /// Retired whole-file regular target diverged from `Base` or failed parsing.
-    Drift(DriftDetail),
-    /// Whole-file orphan queued for explicit `reset` removal (`0600` backup written if drifted).
-    Reset {
-        /// `true` when raw live bytes will be written to a `0600` backup first.
-        backed_up: bool,
-    },
-}
-
-/// Report item produced for one retired orphan baseline record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OrphanEvaluation {
-    /// Target path formerly tracked by this retired baseline.
-    pub rel_path: RelPath,
-    /// Baseline key retiring from `<stateDir>/baselines`.
-    pub state_key: StateKey,
-    /// Evaluated retirement outcome.
-    pub outcome: OrphanOutcome,
-}
-
-/// Structured evaluation report rendered by `Report`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvaluationReport {
-    /// Active CLI command.
-    pub command: CommandKind,
-    /// Resulting exit code (`0`, `1`, or `2`).
-    pub exit_code: ExitCode,
-    /// Whether this run was `--dry-run`.
-    pub dry_run: bool,
-    /// Home directory reported in plain and JSON outputs.
-    pub home_dir: PathBuf,
-    /// State directory reported in plain and JSON outputs.
-    pub state_dir: PathBuf,
-    /// Remediation prefix configured in the manifest.
-    pub remediation_command: String,
-    /// Evaluated active manifest entries in deterministic order.
-    pub files: Vec<FileEvaluation>,
-    /// Evaluated retired orphan baseline entries in deterministic order.
-    pub orphans: Vec<OrphanEvaluation>,
-}
-
-/// Algebraic outcome guaranteeing zero disk mutation batch when read-only or halted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlanOutcome {
-    /// Side-effect-free inspection or `--dry-run` outcome.
-    ReadOnly(EvaluationReport),
-    /// Mutating `apply` halted by preflight drift (`exit 1`).
-    HaltedDrift(EvaluationReport),
-    /// Clean or explicit `reset` outcome paired with its transactional `CommitBatch`.
-    Commit {
-        /// Summary report to emit after commit.
-        report: EvaluationReport,
-        /// Staged filesystem and baseline operations.
-        batch: CommitBatch,
-    },
-}
-
-impl PlanOutcome {
-    /// Unwraps the [`EvaluationReport`] after execution completes.
+impl TargetOpKind {
+    /// Returns the canonical lowercase wire string.
     #[must_use]
-    pub fn into_report(self) -> EvaluationReport {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ReadOnly(report) | Self::HaltedDrift(report) | Self::Commit { report, .. } => {
-                report
+            Self::Create => "create",
+            Self::RetireSymlink => "retire_symlink",
+            Self::ReplaceRegular => "replace_regular",
+            Self::ChmodRegular => "chmod_regular",
+            Self::UnlinkRegular => "unlink_regular",
+        }
+    }
+}
+
+/// Semantic target file mutation produced by the planner before codec rendering or POSIX CAS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetAction {
+    /// Create a previously absent target file (`createIfMissing = true`; never backs up).
+    Create {
+        /// Structured tree to encode and write.
+        tree: Val,
+        /// Desired file mode.
+        mode: FileMode,
+    },
+    /// Atomically replace a retired store symlink (never backs up).
+    RetireSymlink {
+        /// Structured tree to encode and write.
+        tree: Val,
+        /// Desired file mode.
+        mode: FileMode,
+    },
+    /// Atomically replace an existing regular file, optionally backing up live drift (`0600`).
+    ReplaceRegular {
+        /// Structured grafted/desired tree to encode and write.
+        tree: Val,
+        /// Desired file mode.
+        mode: FileMode,
+        /// `true` on forced drift override (`reset`); `false` on convergent updates.
+        backup: bool,
+    },
+    /// Repair permissions on a clean regular file without rewriting bytes.
+    ChmodRegular {
+        /// Desired file mode.
+        mode: FileMode,
+    },
+    /// Remove a retired whole-file regular target, optionally backing up live drift (`0600`).
+    UnlinkRegular {
+        /// `true` on forced removal of drifted or unparseable orphans; `false` when clean.
+        backup: bool,
+    },
+}
+
+impl TargetAction {
+    /// Returns the payload-free wire discriminator of this target operation.
+    #[must_use]
+    pub const fn kind(&self) -> TargetOpKind {
+        match self {
+            Self::Create { .. } => TargetOpKind::Create,
+            Self::RetireSymlink { .. } => TargetOpKind::RetireSymlink,
+            Self::ReplaceRegular { .. } => TargetOpKind::ReplaceRegular,
+            Self::ChmodRegular { .. } => TargetOpKind::ChmodRegular,
+            Self::UnlinkRegular { .. } => TargetOpKind::UnlinkRegular,
+        }
+    }
+
+    /// Returns `true` when this target operation writes a `0600` pre-reset backup.
+    #[must_use]
+    pub const fn has_backup(&self) -> bool {
+        match self {
+            Self::ReplaceRegular { backup, .. } | Self::UnlinkRegular { backup } => *backup,
+            Self::Create { .. } | Self::RetireSymlink { .. } | Self::ChmodRegular { .. } => false,
+        }
+    }
+}
+
+/// Borrowed view of a [`BaselineAction`] guaranteeing `remove != upsert.state_key` on migrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaselineActionKind<'action> {
+    /// Create or update one baseline record.
+    Upsert(&'action BaselineRecord),
+    /// Remove one stale or retired baseline key.
+    Remove(&'action StateKey),
+    /// Persist a new baseline record and remove a distinct superseded key.
+    Migrate {
+        /// Replacement baseline record.
+        upsert: &'action BaselineRecord,
+        /// Superseded baseline key (`remove != upsert.state_key`).
+        remove: &'action StateKey,
+    },
+}
+
+/// Non-empty semantic baseline metadata mutation attached to a [`PlanItem`].
+///
+/// Migrations enforce `remove != upsert.state_key` at construction time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineAction(BaselineActionInner);
+
+impl BaselineAction {
+    /// Builds a single baseline removal.
+    #[must_use]
+    pub const fn remove(key: StateKey) -> Self {
+        Self(BaselineActionInner::Remove(key))
+    }
+
+    /// Builds `Upsert` when `remove` is absent or matches `upsert.state_key`, else `Migrate`.
+    #[must_use]
+    pub fn upsert_or_migrate(upsert: BaselineRecord, remove: Option<StateKey>) -> Self {
+        match remove {
+            Some(old_key) if old_key != upsert.state_key => Self(BaselineActionInner::Migrate {
+                upsert,
+                remove: old_key,
+            }),
+            _ => Self(BaselineActionInner::Upsert(upsert)),
+        }
+    }
+
+    /// Returns the structured semantic kind of this baseline mutation.
+    #[must_use]
+    pub const fn kind(&self) -> BaselineActionKind<'_> {
+        match &self.0 {
+            BaselineActionInner::Upsert(record) => BaselineActionKind::Upsert(record),
+            BaselineActionInner::Remove(key) => BaselineActionKind::Remove(key),
+            BaselineActionInner::Migrate { upsert, remove } => {
+                BaselineActionKind::Migrate { upsert, remove }
             }
         }
     }
-}
 
-/// Typed validation and serialization failures surfaced during reconciliation planning.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlanError {
-    /// Desired configuration failed parsing or violated Invariant I2.
-    InvalidDesired(String),
-    /// Manifest paths or backup suffixes collide across managed targets.
-    Collision(String),
-    /// Explicit reset selector did not match any managed manifest entry or retired whole-file baseline.
-    UnknownResetTarget(String),
-    /// Canonical document or baseline serialization failed.
-    Serialization(String),
-    /// Loaded snapshot omitted a required desired source or live inspection entry.
-    MissingSnapshotData(String),
-}
-
-impl fmt::Display for PlanError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidDesired(message)
-            | Self::Collision(message)
-            | Self::UnknownResetTarget(message)
-            | Self::Serialization(message)
-            | Self::MissingSnapshotData(message) => formatter.write_str(message),
+    /// Projects into a payload-free summary for reporting and remediation expansion.
+    #[must_use]
+    pub fn summarize(&self) -> BaselineActionSummary {
+        match &self.0 {
+            BaselineActionInner::Upsert(_) => BaselineActionSummary::Upsert,
+            BaselineActionInner::Remove(key) => BaselineActionSummary::Remove(key.clone()),
+            BaselineActionInner::Migrate { upsert, remove } => BaselineActionSummary::Migrate {
+                upsert: upsert.state_key.clone(),
+                remove: remove.clone(),
+            },
         }
     }
 }
 
-impl Error for PlanError {}
+/// Policy-derived semantic action planned for one [`PlanItem`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanAction {
+    /// Nothing to write to disk or `<stateDir>`.
+    None,
+    /// Non-empty baseline metadata write/removal only (no target file touched).
+    Baseline(BaselineAction),
+    /// Target file mutation paired with its optional baseline update.
+    Target {
+        /// Semantic target mutation.
+        op: TargetAction,
+        /// Optional baseline metadata update persisted after target commit.
+        baseline: Option<BaselineAction>,
+    },
+    /// Blocked by unacknowledged drift under [`crate::analysis::Policy::Converge`].
+    Blocked,
+}
+
+impl PlanAction {
+    /// Returns `true` when this action mutates a target file on disk.
+    #[must_use]
+    pub const fn is_target(&self) -> bool {
+        matches!(self, Self::Target { .. })
+    }
+
+    /// Returns `true` when this action is blocked by drift.
+    #[must_use]
+    pub const fn is_blocked(&self) -> bool {
+        matches!(self, Self::Blocked)
+    }
+
+    /// Returns `true` when this action performs at least one target or baseline mutation.
+    #[must_use]
+    pub const fn has_mutation(&self) -> bool {
+        matches!(self, Self::Target { .. } | Self::Baseline(_))
+    }
+
+    /// Returns `true` when this action writes a `0600` backup to discard drift.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn needs_backup(&self) -> bool {
+        matches!(self, Self::Target { op, .. } if op.has_backup())
+    }
+
+    /// Projects into a payload-free [`ExecutedAction`] dropping all structured trees and records.
+    #[must_use]
+    pub fn summarize(&self) -> ExecutedAction {
+        match self {
+            Self::None => ExecutedAction::None,
+            Self::Baseline(baseline) => ExecutedAction::Baseline(baseline.summarize()),
+            Self::Target { op, baseline } => ExecutedAction::Target {
+                kind: op.kind(),
+                backup: op.has_backup(),
+                baseline: baseline.as_ref().map(BaselineAction::summarize),
+            },
+            Self::Blocked => ExecutedAction::Blocked,
+        }
+    }
+}
+
+/// Single evaluated manifest target or retired baseline inside a [`Plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanItem {
+    /// Identity (`path`, `key`, `group`, `retired`).
+    pub target: TargetId,
+    /// Observed on-disk condition independent of the CLI verb.
+    pub condition: Condition,
+    /// Semantic action chosen under the requested [`crate::analysis::Policy`].
+    pub action: PlanAction,
+}
+
+/// Payload-free summary of a baseline mutation retained in [`ExecutedPlan`] for reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaselineActionSummary {
+    /// Create or update one baseline record.
+    Upsert,
+    /// Remove one stale or retired baseline key.
+    Remove(StateKey),
+    /// Persist replacement key `upsert` and remove superseded key `remove`.
+    Migrate {
+        /// Replacement baseline key.
+        upsert: StateKey,
+        /// Superseded baseline key.
+        remove: StateKey,
+    },
+}
+
+/// Payload-free action summary retained in [`ExecutedPlan`] for reporting (zero trees or byte buffers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutedAction {
+    /// Nothing to write to disk or `<stateDir>`.
+    None,
+    /// Baseline metadata mutation only.
+    Baseline(BaselineActionSummary),
+    /// Target file mutation paired with its backup flag and optional baseline summary.
+    Target {
+        /// Target operation kind.
+        kind: TargetOpKind,
+        /// Whether a `0600` pre-reset backup is written.
+        backup: bool,
+        /// Optional baseline metadata update.
+        baseline: Option<BaselineActionSummary>,
+    },
+    /// Blocked by unacknowledged drift under [`crate::analysis::Policy::Converge`].
+    Blocked,
+}
+
+impl ExecutedAction {
+    /// Returns `true` when this action mutates a target file on disk.
+    #[must_use]
+    pub const fn is_target(&self) -> bool {
+        matches!(self, Self::Target { .. })
+    }
+
+    /// Returns `true` when this action writes a `0600` backup to discard drift.
+    #[must_use]
+    pub const fn needs_backup(&self) -> bool {
+        matches!(self, Self::Target { backup: true, .. })
+    }
+}
+
+/// Coarse aggregate verdict folded from a [`Plan`] or [`ExecutedPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Every item is converged and no baseline write is needed.
+    Clean,
+    /// Zero target file mutations, and at least one baseline metadata write/removal.
+    Housekeeping,
+    /// At least one target file mutation is planned and nothing is blocked by drift.
+    Pending,
+    /// At least one item is blocked by unacknowledged drift.
+    Drift,
+}
+
+impl Verdict {
+    /// Returns the canonical lowercase wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Housekeeping => "housekeeping",
+            Self::Pending => "pending",
+            Self::Drift => "drift",
+        }
+    }
+}
+
+/// Exact item counts folded directly from items.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlanCounts {
+    /// Total evaluated entries (active + retired).
+    pub total: usize,
+    /// Entries with [`Condition::Converged`].
+    pub converged: usize,
+    /// Entries with [`Condition::Pending`].
+    pub pending: usize,
+    /// Entries with [`Condition::Drifted`].
+    pub drifted: usize,
+    /// Retired orphan baseline entries.
+    pub retired: usize,
+    /// Entries with a target file mutation.
+    pub target_mutations: usize,
+    /// Entries with baseline-only housekeeping.
+    pub housekeeping: usize,
+    /// Entries blocked by drift.
+    pub blocked: usize,
+}
+
+/// Derived summary projection of a [`Plan`] or [`ExecutedPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanSummary {
+    /// Aggregate verdict implied by [`Self::counts`].
+    pub verdict: Verdict,
+    /// Exact folded item counts.
+    pub counts: PlanCounts,
+}
+
+/// How the shell ran a [`Plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionMode {
+    /// Read-only inspection verb (`status`, `diff`, `check`).
+    Inspect,
+    /// Preview of a mutating verb (`apply --dry-run`, `reset --dry-run`).
+    DryRun,
+    /// Live mutating verb (`apply`, `reset`).
+    Execute,
+}
+
+impl ExecutionMode {
+    /// Returns the canonical lowercase wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inspect => "inspect",
+            Self::DryRun => "dry_run",
+            Self::Execute => "execute",
+        }
+    }
+}
+
+/// Per-entry execution status after running (or skipping) a commit.
+///
+/// Reflects the durability of each entry's own planned target and baseline steps (`NotAttempted`
+/// → `Partial` → `Applied` monotonically; never reports an un-`fsync`ed baseline mutation as
+/// `Applied`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryResult {
+    /// Not executed (read-only, dry-run, blocked, no-op, or skipped after an earlier failure).
+    NotAttempted,
+    /// Every planned target and baseline operation for this entry completed durably.
+    Applied,
+    /// Part of this entry was published on disk (backup, target write, or baseline rename/unlink),
+    /// while a later step on this entry or its directory `fsync` did not complete.
+    Partial {
+        /// Diagnostic when this entry's own post-mutation target or baseline step failed (`None`
+        /// when skipped or waiting on an unfinished directory `fsync`).
+        diagnostic: Option<Diagnostic>,
+    },
+    /// Failed before publishing any mutation for this entry's own planned operations.
+    Failed(Diagnostic),
+}
+
+/// One payload-free planned entry paired with its execution [`EntryResult`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutedItem {
+    /// Identity (`path`, `key`, `group`, `retired`).
+    pub target: TargetId,
+    /// Observed on-disk condition independent of the CLI verb.
+    pub condition: Condition,
+    /// Payload-free summary of the planned action.
+    pub action: ExecutedAction,
+    /// Observed commit result for this entry.
+    pub result: EntryResult,
+}
+
+/// Pure reconciliation plan containing no invocation paths, CLI flags, byte payloads, or exit codes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// Active entries in manifest order followed by retired baselines sorted by `(path, key)`.
+    pub items: Vec<PlanItem>,
+}
+
+impl Plan {
+    /// Returns `true` when no item is [`PlanAction::Blocked`].
+    #[must_use]
+    pub fn is_committable(&self) -> bool {
+        !self.items.iter().any(|item| item.action.is_blocked())
+    }
+
+    /// Returns `true` when the plan is committable and has at least one target or baseline write.
+    #[must_use]
+    pub fn has_committable_mutations(&self) -> bool {
+        self.is_committable() && self.items.iter().any(|item| item.action.has_mutation())
+    }
+
+    /// Folds exact counts and aggregate [`Verdict`] across [`Self::items`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn summary(&self) -> PlanSummary {
+        summarize_rows(self.items.iter().map(|item| SummaryRow {
+            retired: item.target.retired,
+            condition: &item.condition,
+            action_bucket: match &item.action {
+                PlanAction::None => ActionBucket::None,
+                PlanAction::Baseline(_) => ActionBucket::Baseline,
+                PlanAction::Target { .. } => ActionBucket::Target,
+                PlanAction::Blocked => ActionBucket::Blocked,
+            },
+        }))
+    }
+
+    /// Projects this plan into a payload-free [`ExecutedPlan`] with every entry marked `NotAttempted`.
+    #[must_use]
+    pub fn into_executed_not_run(self, mode: ExecutionMode) -> ExecutedPlan {
+        self.into_executed_with(mode, |_| EntryResult::NotAttempted)
+    }
+
+    /// Projects this plan into a payload-free [`ExecutedPlan`] after a full clean commit.
+    #[must_use]
+    pub fn into_executed_committed(self, mode: ExecutionMode) -> ExecutedPlan {
+        self.into_executed_with(mode, |item| {
+            if item.action.has_mutation() {
+                EntryResult::Applied
+            } else {
+                EntryResult::NotAttempted
+            }
+        })
+    }
+
+    /// Projects this plan into a payload-free [`ExecutedPlan`] using `classify` per item.
+    #[must_use]
+    pub fn into_executed_with(
+        self,
+        mode: ExecutionMode,
+        mut classify: impl FnMut(&PlanItem) -> EntryResult,
+    ) -> ExecutedPlan {
+        let items = self
+            .items
+            .into_iter()
+            .map(|item| {
+                let result = classify(&item);
+                let action = item.action.summarize();
+                ExecutedItem {
+                    target: item.target,
+                    condition: item.condition,
+                    action,
+                    result,
+                }
+            })
+            .collect();
+        ExecutedPlan { items, mode }
+    }
+}
+
+/// Payload-free execution-annotated plan passed from `Engine` through `Cli` into `Report`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutedPlan {
+    /// Evaluated items paired with their execution results.
+    pub items: Vec<ExecutedItem>,
+    /// Execution mode requested for this run.
+    pub mode: ExecutionMode,
+}
+
+impl ExecutedPlan {
+    /// Folds exact counts and aggregate [`Verdict`] across [`Self::items`].
+    #[must_use]
+    pub fn summary(&self) -> PlanSummary {
+        summarize_rows(self.items.iter().map(|item| SummaryRow {
+            retired: item.target.retired,
+            condition: &item.condition,
+            action_bucket: match &item.action {
+                ExecutedAction::None => ActionBucket::None,
+                ExecutedAction::Baseline(_) => ActionBucket::Baseline,
+                ExecutedAction::Target { .. } => ActionBucket::Target,
+                ExecutedAction::Blocked => ActionBucket::Blocked,
+            },
+        }))
+    }
+
+    /// Returns deduplicated state keys needed to reset unapplied drifted entries, expanding through
+    /// active baseline migrations and reset-eligible baseline removals so emitted `reset -k`
+    /// commands never hit `scope_collision`.
+    #[must_use]
+    pub fn unapplied_drift_keys(&self) -> Vec<&StateKey> {
+        let mut keys = Vec::new();
+        let mut seen = BTreeSet::new();
+        for executed in &self.items {
+            if matches!(executed.condition, Condition::Drifted(_))
+                && executed.result != EntryResult::Applied
+            {
+                let key = &executed.target.key;
+                if seen.insert(key) {
+                    keys.push(key);
+                }
+            }
+        }
+        if keys.is_empty() {
+            return keys;
+        }
+        let releases: BTreeMap<String, &StateKey> = self
+            .items
+            .iter()
+            .filter(|executed| {
+                !matches!(
+                    executed.condition,
+                    Condition::Pending(Change::DropBaseline(DropReason::PartialOrphan))
+                )
+            })
+            .filter_map(|executed| {
+                let summary = match &executed.action {
+                    ExecutedAction::Baseline(summary) => Some(summary),
+                    ExecutedAction::Target { baseline, .. } => baseline.as_ref(),
+                    ExecutedAction::None | ExecutedAction::Blocked => None,
+                }?;
+                match summary {
+                    BaselineActionSummary::Migrate { remove, .. }
+                    | BaselineActionSummary::Remove(remove) => {
+                        Some((remove.lowercase_key(), &executed.target.key))
+                    }
+                    BaselineActionSummary::Upsert => None,
+                }
+            })
+            .collect();
+        let mut cursor = 0usize;
+        while cursor < keys.len() {
+            let current_lower = keys[cursor].lowercase_key();
+            if let Some(&dependent_key) = releases.get(&current_lower)
+                && seen.insert(dependent_key)
+            {
+                keys.push(dependent_key);
+            }
+            cursor += 1;
+        }
+        keys
+    }
+}
+
+/// Classified condition/action pair shared by active and orphan evaluators.
+pub(super) struct ClassifiedOutcome {
+    pub(super) condition: Condition,
+    pub(super) action: PlanAction,
+}
+
+/// Projects a decoded live document through `optic` or converts parse/alias failures into [`Drift`].
+pub(super) enum LiveProjection {
+    Ready { tree: Val, projection: Option<Val> },
+    Drifted { drift: Drift, tree: Option<Val> },
+}
+
+pub(super) fn project_live_doc(doc: Result<Val, String>, optic: &OwnershipOptic) -> LiveProjection {
+    let live_tree = match doc {
+        Ok(tree) => tree,
+        Err(message) => {
+            return LiveProjection::Drifted {
+                drift: Drift::ParseError(message),
+                tree: None,
+            };
+        }
+    };
+    match optic.get(&live_tree) {
+        Ok(projection) => LiveProjection::Ready {
+            tree: live_tree,
+            projection,
+        },
+        Err(alias_conflict) => LiveProjection::Drifted {
+            drift: Drift::AmbiguousAlias(alias_conflict),
+            tree: Some(live_tree),
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BaselineActionInner {
+    Upsert(BaselineRecord),
+    Remove(StateKey),
+    Migrate {
+        upsert: BaselineRecord,
+        remove: StateKey,
+    },
+}
+
+struct SummaryRow<'a> {
+    retired: bool,
+    condition: &'a Condition,
+    action_bucket: ActionBucket,
+}
+
+#[derive(Clone, Copy)]
+enum ActionBucket {
+    None,
+    Baseline,
+    Target,
+    Blocked,
+}
+
+fn summarize_rows<'a>(rows: impl Iterator<Item = SummaryRow<'a>>) -> PlanSummary {
+    let mut counts = PlanCounts::default();
+    for row in rows {
+        counts.total += 1;
+        if row.retired {
+            counts.retired += 1;
+        }
+        match row.condition {
+            Condition::Converged => counts.converged += 1,
+            Condition::Pending(_) => counts.pending += 1,
+            Condition::Drifted(_) => counts.drifted += 1,
+        }
+        match row.action_bucket {
+            ActionBucket::None => {}
+            ActionBucket::Baseline => counts.housekeeping += 1,
+            ActionBucket::Target => counts.target_mutations += 1,
+            ActionBucket::Blocked => counts.blocked += 1,
+        }
+    }
+    let verdict = if counts.blocked > 0 {
+        Verdict::Drift
+    } else if counts.target_mutations > 0 {
+        Verdict::Pending
+    } else if counts.housekeeping > 0 {
+        Verdict::Housekeeping
+    } else {
+        Verdict::Clean
+    };
+    PlanSummary { verdict, counts }
+}

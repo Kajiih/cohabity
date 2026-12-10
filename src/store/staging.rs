@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{AtFlags, Mode, OFlags, fstat, linkat, openat, readlinkat, renameat, unlinkat};
 
-use crate::domain::{BackupWrite, Cancel, DevIno, FileToken, RelPath, TargetOp};
+use crate::domain::{Cancel, DevIno, RelPath};
 
 use super::confinement::{
     ConfinedHome, TargetParentHandle, ensure_target_parent, traverse_existing_target_parent,
@@ -18,7 +18,9 @@ use super::io::{
     read_capped_regular_file, rustix_mode, sha256_bytes, stat_dev_ino, statat_optional,
     verify_uid_when_root,
 };
-use super::txn::{CommitFailure, IoFault, TargetCommitFault};
+use super::txn::{
+    BackupWrite, CommitFailure, FileToken, IoFault, TargetCommitFault, TargetFailureStage, TargetOp,
+};
 
 pub(super) const COHABITY_TMP_PREFIX: &str = ".cohabity-tmp-";
 const MAX_TEMP_EEXIST_RETRIES: usize = 32;
@@ -113,8 +115,14 @@ pub(super) fn stage_and_commit_target_ops(
     let staged_ops = stage_all_ops(home, ops, forbidden_state_dirs, cancel)?;
     cancel.checkpoint()?;
 
-    for staged in staged_ops {
-        commit_staged_op(staged).map_err(CommitFailure::Target)?;
+    for (committed, staged) in staged_ops.into_iter().enumerate() {
+        let rel_path = staged.rel_path.clone();
+        commit_staged_op(staged).map_err(|error| CommitFailure::Target {
+            committed,
+            rel_path,
+            stage: error.stage,
+            fault: error.fault,
+        })?;
     }
 
     Ok(())
@@ -198,10 +206,16 @@ fn stage_all_ops<'op>(
 ) -> Result<Vec<StagedOp<'op>>, CommitFailure> {
     let preflight = preflight_target_ops(home, ops, forbidden_state_dirs, cancel)?;
     let mut staged_ops = Vec::with_capacity(preflight.len());
-    for entry in preflight {
+    for (index, entry) in preflight.into_iter().enumerate() {
         cancel.checkpoint()?;
-        let staged = stage_preflight_entry(home, entry, forbidden_state_dirs)
-            .map_err(CommitFailure::Staging)?;
+        let rel_path = entry.rel_path().clone();
+        let staged = stage_preflight_entry(home, entry, forbidden_state_dirs).map_err(|fault| {
+            CommitFailure::Staging {
+                target_index: index,
+                rel_path,
+                fault,
+            }
+        })?;
         staged_ops.push(staged);
     }
     Ok(staged_ops)
@@ -216,6 +230,14 @@ enum PreflightParent<'op> {
         op: &'op TargetOp,
         parent: TargetParentHandle,
     },
+}
+
+impl<'op> PreflightParent<'op> {
+    const fn rel_path(&self) -> &'op RelPath {
+        match self {
+            Self::MissingParent { op, .. } | Self::ExistingParent { op, .. } => op.rel_path(),
+        }
+    }
 }
 
 fn stage_preflight_entry<'op>(
@@ -247,10 +269,15 @@ fn preflight_target_ops<'op>(
     cancel: &dyn Cancel,
 ) -> Result<Vec<PreflightParent<'op>>, CommitFailure> {
     let mut preflight = Vec::with_capacity(ops.len());
-    for op in ops {
+    for (index, op) in ops.iter().enumerate() {
         cancel.checkpoint()?;
-        let entry =
-            preflight_single_op(home, op, forbidden_state_dirs).map_err(CommitFailure::Staging)?;
+        let entry = preflight_single_op(home, op, forbidden_state_dirs).map_err(|fault| {
+            CommitFailure::Staging {
+                target_index: index,
+                rel_path: op.rel_path().clone(),
+                fault,
+            }
+        })?;
         preflight.push(entry);
     }
     Ok(preflight)
@@ -437,7 +464,33 @@ fn stage_optional_backup(
     }))
 }
 
-fn commit_staged_op(staged: StagedOp<'_>) -> Result<(), TargetCommitFault> {
+struct TargetCommitError {
+    stage: TargetFailureStage,
+    fault: TargetCommitFault,
+}
+
+impl TargetCommitError {
+    const fn before_io(fault: IoFault) -> Self {
+        Self::before(TargetCommitFault::Io(fault))
+    }
+
+    const fn before(fault: TargetCommitFault) -> Self {
+        Self::at(TargetFailureStage::BeforeMutation, fault)
+    }
+
+    const fn after_io(fault: IoFault) -> Self {
+        Self::at(
+            TargetFailureStage::AfterMutation,
+            TargetCommitFault::Io(fault),
+        )
+    }
+
+    const fn at(stage: TargetFailureStage, fault: TargetCommitFault) -> Self {
+        Self { stage, fault }
+    }
+}
+
+fn commit_staged_op(staged: StagedOp<'_>) -> Result<(), TargetCommitError> {
     let StagedOp {
         parent,
         rel_path,
@@ -475,13 +528,14 @@ fn commit_create(
     parent: &TargetParentHandle,
     label: &str,
     mut guard: TempFileGuard,
-) -> Result<(), TargetCommitFault> {
+) -> Result<(), TargetCommitError> {
     verify_target_token_in_dir(
         parent.dir_fd.as_fd(),
         &parent.leaf_name,
         TargetTokenRef::Missing,
         label,
-    )?;
+    )
+    .map_err(TargetCommitError::before)?;
     linkat(
         parent.dir_fd.as_ref(),
         guard.temp_name(),
@@ -490,21 +544,21 @@ fn commit_create(
         AtFlags::empty(),
     )
     .map_err(|error| {
-        if error == rustix::io::Errno::EXIST {
+        TargetCommitError::before(if error == rustix::io::Errno::EXIST {
             TargetCommitFault::conflict(format!(
                 "concurrent creation conflict while creating `{label}`: {error}"
             ))
         } else {
             TargetCommitFault::io(format!("cannot link staged target `{label}`: {error}"))
-        }
+        })
     })?;
     unlinkat(parent.dir_fd.as_ref(), guard.temp_name(), AtFlags::empty()).map_err(|error| {
-        TargetCommitFault::io(format!(
+        TargetCommitError::after_io(IoFault::new(format!(
             "cannot remove staged link temp for `{label}`: {error}"
-        ))
+        )))
     })?;
     guard.disarm();
-    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitFault::from)
+    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitError::after_io)
 }
 
 fn commit_retire_symlink(
@@ -512,22 +566,27 @@ fn commit_retire_symlink(
     label: &str,
     expected_link: &str,
     mut guard: TempFileGuard,
-) -> Result<(), TargetCommitFault> {
+) -> Result<(), TargetCommitError> {
     verify_target_token_in_dir(
         parent.dir_fd.as_fd(),
         &parent.leaf_name,
         TargetTokenRef::Symlink(expected_link),
         label,
-    )?;
+    )
+    .map_err(TargetCommitError::before)?;
     renameat(
         parent.dir_fd.as_ref(),
         guard.temp_name(),
         parent.dir_fd.as_ref(),
         &parent.leaf_name,
     )
-    .map_err(|error| TargetCommitFault::io(format!("cannot retire symlink `{label}`: {error}")))?;
+    .map_err(|error| {
+        TargetCommitError::before_io(IoFault::new(format!(
+            "cannot retire symlink `{label}`: {error}"
+        )))
+    })?;
     guard.disarm();
-    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitFault::from)
+    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitError::after_io)
 }
 
 fn commit_replace_regular(
@@ -536,8 +595,8 @@ fn commit_replace_regular(
     expected: &FileToken,
     backup: Option<StagedBackup>,
     mut guard: TempFileGuard,
-) -> Result<(), TargetCommitFault> {
-    publish_backup_and_verify(
+) -> Result<(), TargetCommitError> {
+    let stage = publish_backup_and_verify(
         parent.dir_fd.as_fd(),
         &parent.leaf_name,
         expected,
@@ -551,10 +610,13 @@ fn commit_replace_regular(
         &parent.leaf_name,
     )
     .map_err(|error| {
-        TargetCommitFault::io(format!("cannot atomically replace `{label}`: {error}"))
+        TargetCommitError::at(
+            stage,
+            TargetCommitFault::io(format!("cannot atomically replace `{label}`: {error}")),
+        )
     })?;
     guard.disarm();
-    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitFault::from)
+    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitError::after_io)
 }
 
 fn commit_unlink_regular(
@@ -562,8 +624,8 @@ fn commit_unlink_regular(
     label: &str,
     expected: &FileToken,
     backup: Option<StagedBackup>,
-) -> Result<(), TargetCommitFault> {
-    publish_backup_and_verify(
+) -> Result<(), TargetCommitError> {
+    let stage = publish_backup_and_verify(
         parent.dir_fd.as_fd(),
         &parent.leaf_name,
         expected,
@@ -571,15 +633,16 @@ fn commit_unlink_regular(
         label,
     )?;
     unlinkat(parent.dir_fd.as_ref(), &parent.leaf_name, AtFlags::empty()).map_err(|error| {
-        if error == rustix::io::Errno::NOENT {
+        let fault = if error == rustix::io::Errno::NOENT {
             TargetCommitFault::conflict(format!(
                 "concurrent modification removed `{label}` before unlink"
             ))
         } else {
             TargetCommitFault::io(format!("cannot remove `{label}`: {error}"))
-        }
+        };
+        TargetCommitError::at(stage, fault)
     })?;
-    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitFault::from)
+    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitError::after_io)
 }
 
 fn publish_backup_and_verify(
@@ -588,10 +651,12 @@ fn publish_backup_and_verify(
     expected: &FileToken,
     backup: Option<StagedBackup>,
     label: &str,
-) -> Result<(), TargetCommitFault> {
-    if let Some(mut staged_backup) = backup {
-        ensure_safe_backup_slot(dir_fd, &staged_backup.leaf_name, label)?;
-        let _ = open_verified_regular(dir_fd, leaf_name, expected, label)?;
+) -> Result<TargetFailureStage, TargetCommitError> {
+    let stage = if let Some(mut staged_backup) = backup {
+        ensure_safe_backup_slot(dir_fd, &staged_backup.leaf_name, label)
+            .map_err(TargetCommitError::before_io)?;
+        let _ = open_verified_regular(dir_fd, leaf_name, expected, label)
+            .map_err(TargetCommitError::before)?;
         renameat(
             dir_fd,
             staged_backup.guard.temp_name(),
@@ -599,17 +664,21 @@ fn publish_backup_and_verify(
             &staged_backup.leaf_name,
         )
         .map_err(|error| {
-            TargetCommitFault::io(format!(
+            TargetCommitError::before_io(IoFault::new(format!(
                 "cannot write backup `{}`: {error}",
                 staged_backup.leaf_name
-            ))
+            )))
         })?;
         staged_backup.guard.disarm();
-        fsync_fd(dir_fd, &staged_backup.leaf_name)?;
-    }
+        fsync_fd(dir_fd, &staged_backup.leaf_name).map_err(TargetCommitError::after_io)?;
+        TargetFailureStage::AfterMutation
+    } else {
+        TargetFailureStage::BeforeMutation
+    };
 
-    let _ = open_verified_regular(dir_fd, leaf_name, expected, label)?;
-    Ok(())
+    let _ = open_verified_regular(dir_fd, leaf_name, expected, label)
+        .map_err(|fault| TargetCommitError::at(stage, fault))?;
+    Ok(stage)
 }
 
 fn commit_chmod_regular(
@@ -618,10 +687,11 @@ fn commit_chmod_regular(
     expected: &FileToken,
     mode_bits: u32,
     label: &str,
-) -> Result<(), TargetCommitFault> {
-    let file = open_verified_regular(dir_fd, leaf, expected, label)?;
-    fchmod_fd(file.as_fd(), mode_bits, label)?;
-    fsync_fd(file.as_fd(), label).map_err(TargetCommitFault::from)
+) -> Result<(), TargetCommitError> {
+    let file =
+        open_verified_regular(dir_fd, leaf, expected, label).map_err(TargetCommitError::before)?;
+    fchmod_fd(file.as_fd(), mode_bits, label).map_err(TargetCommitError::before_io)?;
+    fsync_fd(file.as_fd(), label).map_err(TargetCommitError::after_io)
 }
 
 fn ensure_safe_backup_slot(
@@ -782,10 +852,10 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        AbsDir, BackupSuffix, CancelAfterPolls, FileMode, InspectedTarget, Interrupted,
-        NeverCancel, RelPath,
+        AbsDir, BackupSuffix, CancelAfterPolls, FileMode, Interrupted, NeverCancel, RelPath,
     };
     use crate::store::io::MAX_FILE_BYTES;
+    use crate::store::txn::InspectedTarget;
 
     struct TestHome {
         _temp: tempfile::TempDir,
@@ -873,7 +943,10 @@ mod tests {
         );
         assert!(matches!(
             run_ops(&env.confined, &grew_ops, &NeverCancel),
-            Err(CommitFailure::Staging(TargetCommitFault::Conflict(_)))
+            Err(CommitFailure::Staging {
+                fault: TargetCommitFault::Conflict(_),
+                ..
+            })
         ));
     }
 
@@ -946,7 +1019,11 @@ mod tests {
         let failure = run_ops(&env.confined, &ops, &NeverCancel).unwrap_err();
         assert!(matches!(
             failure,
-            CommitFailure::Staging(TargetCommitFault::Conflict(_))
+            CommitFailure::Staging {
+                target_index: 0,
+                fault: TargetCommitFault::Conflict(_),
+                ..
+            }
         ));
         assert_eq!(
             fs::metadata(&target_path).unwrap().permissions().mode() & 0o777,

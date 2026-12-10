@@ -1,6 +1,5 @@
-//! Black-box v1.0 contract conformance and adversarial test suite for the `cohabity` CLI.
+//! Black-box v2 contract conformance and adversarial test suite for the `cohabity` CLI.
 
-use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
@@ -9,10 +8,11 @@ use std::process::Command;
 use serde_json::{Value as JsonValue, json};
 
 use self::support::{
-    BACKUP_SUFFIX, CMD_APPLY, CMD_CHECK, CMD_RESET, CMD_STATUS, FLAG_ALL, FLAG_DRY_RUN,
-    FLAG_FORMAT, FORMAT_JSON, FileIdentity, Harness, NIX_PREFIX, REASON_PARSE_ERROR, dir_mode,
-    file_identity, has_temp_prefix, overwrite_desired, read_json, run_parallel_applies,
-    set_past_mtime, setup_ab_pair, write_manifest_at,
+    BACKUP_SUFFIX, CMD_APPLY, CMD_CHECK, CMD_DIFF, CMD_RESET, CMD_STATUS, COHABITY_BIN, FLAG_ALL,
+    FLAG_DRY_RUN, FLAG_FORMAT, FORMAT_JSON, FileIdentity, Harness, NIX_PREFIX, REASON_PARSE_ERROR,
+    dir_mode, file_identity, has_temp_prefix, overwrite_desired, read_json,
+    run_contended_flock_sigint, run_parallel_applies, set_past_mtime, setup_ab_pair,
+    write_manifest_at,
 };
 
 #[test]
@@ -21,7 +21,7 @@ fn cuj1_cold_creation_sets_exact_mode_and_skips_optional_missing() {
     let app_desired = harness.write_desired("app.json", "{\"theme\":\"dark\"}\n");
     let opt_desired = harness.write_desired("opt.json", "{\"enabled\":true}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [
             {
                 "relPath": ".config/app.json",
@@ -56,7 +56,7 @@ fn cuj1_repeat_apply_preserves_inode_and_mtime_zero_write() {
     let harness = Harness::new();
     let desired = harness.write_desired("app.json", "{\"theme\":\"dark\"}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": ".config/app.json", "stateKey": "app", "desiredSourcePath": desired }]
     }));
     harness.must_run(&[CMD_APPLY]);
@@ -79,7 +79,7 @@ fn cuj2_partial_subtree_halts_on_guarded_drift_and_hides_siblings() {
         "{\"userSettings\":{\"theme\":\"nord\"},\"profiles\":[{\"name\":\"Default\"}]}\n",
     );
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{
             "relPath": ".config/karabiner.json",
             "stateKey": "karabiner",
@@ -115,7 +115,7 @@ fn cuj2_partial_subtree_and_wildcard_holes_survive_reset_and_update() {
         "{\"userSettings\":{\"theme\":\"nord\"},\"profiles\":[{\"name\":\"Default\",\"selected\":false,\"devices\":[]}]}\n",
     );
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{
             "relPath": ".config/karabiner.json",
             "stateKey": "karabiner",
@@ -150,7 +150,7 @@ fn cuj3_drift_preflight_halt_leaves_other_pending_targets_untouched() {
         "{\"a\":1}\n",
         "b.json",
         "{\"b\":1}\n",
-        Some("custom-mux reset"),
+        Some(&["custom-mux", "reset"]),
     );
     harness.write_home_file("b.json", "{\"b\":99}\n");
 
@@ -159,11 +159,7 @@ fn cuj3_drift_preflight_halt_leaves_other_pending_targets_untouched() {
 
     assert_eq!(check_outcome.exit_code, 1);
     assert_eq!(apply_outcome.exit_code, 1);
-    assert!(
-        check_outcome
-            .stdout
-            .contains("Run `custom-mux reset b.json`")
-    );
+    assert!(check_outcome.stdout.contains("Run `custom-mux reset "));
     assert!(!harness.home_path("a.json").exists());
 }
 
@@ -172,7 +168,7 @@ fn cuj3_explicit_reset_writes_0600_backup_and_clean_repeat_leaves_backup_untouch
     let harness = Harness::new();
     let desired = harness.write_desired("b.json", "{\"b\":1}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "b.json", "stateKey": "b", "desiredSourcePath": desired }]
     }));
     harness.write_home_file("b.json", "{\"b\":99}\n");
@@ -194,7 +190,7 @@ fn cuj4_retire_store_symlink_converges_cleanly_without_backup() {
     let harness = Harness::new();
     let desired = harness.write_desired("app.json", "{\"theme\":\"dark\"}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "retireSymlinkPrefixes": [NIX_PREFIX],
         "files": [{ "relPath": ".config/app.json", "stateKey": "app", "desiredSourcePath": desired }]
     }));
@@ -207,27 +203,10 @@ fn cuj4_retire_store_symlink_converges_cleanly_without_backup() {
         .home_path(&format!(".config/app.json{BACKUP_SUFFIX}"))
         .exists();
 
-    assert_eq!(status_outcome.exit_code, 0);
+    assert!(status_outcome.stdout.contains("pending (retire-symlink)"));
     assert_eq!(apply_outcome.exit_code, 0);
     assert!(meta.file_type().is_file());
     assert!(!backup_exists);
-}
-
-#[test]
-fn cuj4_status_reports_pending_retire_symlink() {
-    let harness = Harness::new();
-    let desired = harness.write_desired("app.json", "{\"theme\":\"dark\"}\n");
-    harness.write_manifest(&json!({
-        "version": 1,
-        "retireSymlinkPrefixes": [NIX_PREFIX],
-        "files": [{ "relPath": ".config/app.json", "stateKey": "app", "desiredSourcePath": desired }]
-    }));
-    harness.symlink_home_file(".config/app.json", "/nix/store/0000-app/app.json");
-
-    let status_outcome = harness.run(&[CMD_STATUS]);
-
-    assert_eq!(status_outcome.exit_code, 0);
-    assert!(status_outcome.stdout.contains("pending (retire-symlink)"));
 }
 
 #[test]
@@ -235,7 +214,7 @@ fn cuj4_disallowed_dotdot_and_escaping_symlinks_fail_exit_2() {
     let harness = Harness::new();
     let desired = harness.write_desired("app.json", "{\"a\":1}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "retireSymlinkPrefixes": [NIX_PREFIX],
         "files": [{ "relPath": "sub/app.json", "stateKey": "app", "desiredSourcePath": desired }]
     }));
@@ -265,14 +244,14 @@ fn cuj5_state_key_rename_migrates_baseline_without_rewriting_target() {
     let harness = Harness::new();
     let desired = harness.write_desired("app.json", "{\"k\":1}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "app.json", "stateKey": "old_key", "desiredSourcePath": desired }]
     }));
     harness.must_run(&[CMD_APPLY]);
     let target = harness.home_path("app.json");
     let before = set_past_mtime(&target);
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "app.json", "stateKey": "new_key", "desiredSourcePath": desired }]
     }));
 
@@ -294,7 +273,7 @@ fn cuj5_drifted_whole_file_orphan_halts_preflight_leaving_clean_orphan_intact() 
         None,
     );
     harness.must_run(&[CMD_APPLY]);
-    harness.write_manifest(&json!({ "version": 1, "files": [] }));
+    harness.write_manifest(&json!({ "version": 2, "files": [] }));
     harness.write_home_file("drift.json", "{\"d\":2}\n");
 
     let halted = harness.run(&[CMD_APPLY]);
@@ -314,7 +293,7 @@ fn cuj5_targeted_orphan_reset_backs_up_drift_and_apply_removes_clean_orphan() {
         None,
     );
     harness.must_run(&[CMD_APPLY]);
-    harness.write_manifest(&json!({ "version": 1, "files": [] }));
+    harness.write_manifest(&json!({ "version": 2, "files": [] }));
     harness.write_home_file("drift.json", "{\"d\":2}\n");
     harness.must_run(&[CMD_RESET, "drift.json"]);
 
@@ -333,7 +312,7 @@ fn cuj5_partial_file_orphan_drops_baseline_only_keeping_live_file() {
     let harness = Harness::new();
     let desired = harness.write_desired("cfg.json", "{\"userSettings\":{\"a\":1}}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{
             "relPath": "cfg.json",
             "stateKey": "cfg",
@@ -343,7 +322,7 @@ fn cuj5_partial_file_orphan_drops_baseline_only_keeping_live_file() {
     }));
     harness.must_run(&[CMD_APPLY]);
     harness.write_home_file("cfg.json", "{\"userSettings\":{\"a\":999}}\n");
-    harness.write_manifest(&json!({ "version": 1, "files": [] }));
+    harness.write_manifest(&json!({ "version": 2, "files": [] }));
 
     let outcome = harness.run(&[CMD_APPLY]);
 
@@ -357,13 +336,13 @@ fn cuj5_absent_or_symlink_whole_file_orphan_exits_zero_and_drops_baseline() {
     let harness = Harness::new();
     let desired = harness.write_desired("old.json", "{\"a\":1}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "old.json", "stateKey": "old", "desiredSourcePath": desired }]
     }));
     harness.must_run(&[CMD_APPLY]);
     harness.remove_home_entry("old.json");
     harness.symlink_home_file("old.json", "/nix/store/new-tier1/old.json");
-    harness.write_manifest(&json!({ "version": 1, "files": [] }));
+    harness.write_manifest(&json!({ "version": 2, "files": [] }));
 
     let check_outcome = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
     let apply_outcome = harness.run(&[CMD_APPLY]);
@@ -371,7 +350,10 @@ fn cuj5_absent_or_symlink_whole_file_orphan_exits_zero_and_drops_baseline() {
 
     assert_eq!(check_outcome.exit_code, 0);
     assert_eq!(apply_outcome.exit_code, 0);
-    assert_eq!(report["orphans"][0]["status"], "absent_or_symlink");
+    assert_eq!(
+        report["entries"][0]["condition"]["change"]["reason"],
+        "absent_or_symlink"
+    );
     assert!(!harness.state_path("baselines/old.json").exists());
 }
 
@@ -386,7 +368,7 @@ fn optic_wildcard_ignores_literal_star_object_key() {
         ),
     );
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{
             "relPath": "star.json",
             "stateKey": "star",
@@ -406,12 +388,13 @@ fn optic_wildcard_ignores_literal_star_object_key() {
     let outcome = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
     let report: JsonValue = serde_json::from_str(&outcome.stdout).unwrap();
 
+    let conflicts = report["entries"][0]["condition"]["drift"]["conflicts"]
+        .as_array()
+        .unwrap();
+
     assert_eq!(outcome.exit_code, 1);
-    assert_eq!(report["files"][0]["diffs"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        report["files"][0]["diffs"][0]["pointer"],
-        "/literalMap/*/selected"
-    );
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["pointer"], "/literalMap/*/selected");
 }
 
 #[test]
@@ -419,14 +402,14 @@ fn optic_domain_narrowing_converges_cleanly() {
     let harness = Harness::new();
     let desired = harness.write_desired("cfg.json", "{\"a\":1,\"b\":2}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "cfg.json", "stateKey": "cfg", "desiredSourcePath": desired }]
     }));
     harness.must_run(&[CMD_APPLY]);
     harness.write_home_file("cfg.json", "{\"a\":1,\"b\":99}\n");
     overwrite_desired(&desired, "{\"a\":3,\"b\":2}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "cfg.json", "stateKey": "cfg", "guardedPaths": ["/a"], "desiredSourcePath": desired }]
     }));
 
@@ -443,13 +426,13 @@ fn optic_domain_widening_halts_when_newly_claimed_key_differs() {
     let harness = Harness::new();
     let desired = harness.write_desired("cfg.json", "{\"a\":1,\"b\":2}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "cfg.json", "stateKey": "cfg", "guardedPaths": ["/a"], "desiredSourcePath": desired }]
     }));
     harness.must_run(&[CMD_APPLY]);
     harness.write_home_file("cfg.json", "{\"a\":1,\"b\":99}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "cfg.json", "stateKey": "cfg", "guardedPaths": ["/a", "/b"], "desiredSourcePath": desired }]
     }));
 
@@ -468,7 +451,7 @@ fn optic_protojson_aliasing_converges_cleanly_with_zero_writes() {
         "{\"userSettings\":{\"autoCompact\":false},\"siblingKeep\":1}\n",
     );
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{
             "relPath": "proto.json",
             "stateKey": "proto",
@@ -500,7 +483,7 @@ fn optic_protojson_ambiguous_alias_halts_and_resets_preserving_siblings() {
         "{\"userSettings\":{\"autoCompact\":false},\"siblingKeep\":1}\n",
     );
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{
             "relPath": "proto.json",
             "stateKey": "proto",
@@ -521,7 +504,10 @@ fn optic_protojson_ambiguous_alias_halts_and_resets_preserving_siblings() {
     let live = read_json(&harness.home_path("proto.json"));
 
     assert_eq!(ambiguous.exit_code, 1);
-    assert_eq!(parsed_ambiguous["files"][0]["reason"], "ambiguous_alias");
+    assert_eq!(
+        parsed_ambiguous["entries"][0]["condition"]["drift"]["kind"],
+        "ambiguous_alias"
+    );
     assert_eq!(post_check.exit_code, 0);
     assert_eq!(
         live,
@@ -537,7 +523,7 @@ fn optic_protojson_ambiguous_alias_reset_writes_0600_backup() {
         "{\"userSettings\":{\"autoCompact\":false},\"siblingKeep\":1}\n",
     );
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{
             "relPath": "proto.json",
             "stateKey": "proto",
@@ -566,7 +552,7 @@ fn optic_protojson_snake_runtime_seed_converges_without_duplicate_keys() {
         "{\"userSettings\":{\"autoCompact\":false,\"runtimeOpt\":\"default\"}}\n",
     );
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{
             "relPath": "runtime_proto.json",
             "stateKey": "runtime_proto",
@@ -600,7 +586,7 @@ fn format_json_strict_rejects_comments_and_nan() {
     let harness = Harness::new();
     let desired = harness.write_desired("strict.json", "{\"a\":1}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "strict.json", "stateKey": "strict", "format": "json", "desiredSourcePath": desired }]
     }));
     harness.write_home_file("strict.json", "// comment\n{\"a\":1}\n");
@@ -612,7 +598,10 @@ fn format_json_strict_rejects_comments_and_nan() {
 
     assert_eq!(comment_outcome.exit_code, 1);
     assert_eq!(nan_desired.exit_code, 2);
-    assert_eq!(report["files"][0]["reason"], "parse_error");
+    assert_eq!(
+        report["entries"][0]["condition"]["drift"]["kind"],
+        REASON_PARSE_ERROR
+    );
 }
 
 #[test]
@@ -620,7 +609,7 @@ fn format_jsonc_accepts_comments_and_trailing_commas_rejects_malformed() {
     let harness = Harness::new();
     let desired = harness.write_desired("settings.jsonc", "{\"a\":1}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "settings.jsonc", "stateKey": "jsonc", "format": "jsonc", "desiredSourcePath": desired }]
     }));
     harness.write_home_file(
@@ -649,7 +638,7 @@ fn format_toml_preserves_native_temporals_across_reset() {
         concat!("created = 2026-11-30\n", "label = \"2026-11-30\"\n"),
     );
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "app.toml", "stateKey": "toml", "format": "toml", "desiredSourcePath": desired }]
     }));
     harness.must_run(&[CMD_APPLY]);
@@ -669,16 +658,24 @@ fn format_toml_preserves_native_temporals_across_reset() {
 }
 
 #[test]
-fn format_toml_rejects_null_desired_values_exit_2() {
+fn format_toml_rejects_null_desired_and_flags_zero_byte_live_target() {
     let harness = Harness::new();
+    let valid_desired = harness.write_desired("p.toml", "k = 1\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "p.toml", "stateKey": "pt", "format": "toml", "desiredSourcePath": valid_desired }]
+    }));
+    harness.write_home_file("p.toml", "");
+    let empty_live = harness.run(&[CMD_CHECK]);
+
     let json_desired = harness.write_desired("bad.json", "{\"k\":null}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "bad.toml", "stateKey": "bad", "format": "toml", "desiredSourcePath": json_desired }]
     }));
-
     let null_desired = harness.run(&[CMD_CHECK]);
 
+    assert_eq!(empty_live.exit_code, 1);
     assert_eq!(null_desired.exit_code, 2);
 }
 
@@ -687,7 +684,7 @@ fn format_yaml_1_2_preserves_yes_on_strings_and_rejects_hazards() {
     let harness = Harness::new();
     let desired = harness.write_desired("app.yaml", concat!("answer: \"yes\"\n", "flag: true\n"));
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "app.yaml", "stateKey": "yaml", "format": "yaml", "desiredSourcePath": desired }]
     }));
     harness.write_home_file("app.yaml", concat!("answer: yes\n", "flag: true\n"));
@@ -706,46 +703,38 @@ fn format_yaml_1_2_preserves_yes_on_strings_and_rejects_hazards() {
 }
 
 #[test]
-fn format_strict_json_parse_error_omits_secret_token() {
-    let harness = Harness::new();
-    let secret = "jsonStrictSecretNeverEcho321";
-    let desired = harness.write_desired("strict.json", "{\"a\":1}\n");
-    harness.write_manifest(&json!({
-        "version": 1,
-        "files": [{ "relPath": "strict.json", "stateKey": "strict", "desiredSourcePath": desired }]
-    }));
-    harness.write_home_file("strict.json", &format!("{{ unquotedKey: \"{secret}\" }}"));
-
-    let check_json = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
-    let report: JsonValue = serde_json::from_str(&check_json.stdout).unwrap();
-
-    assert_eq!(check_json.exit_code, 1);
-    assert_eq!(report["files"][0]["reason"], REASON_PARSE_ERROR);
-    assert!(!check_json.contains_text(secret));
-}
-
-#[test]
-fn format_jsonc_and_yaml_emit_parse_error_envelopes_without_secret_echo() {
+fn format_all_codecs_emit_parse_error_envelopes_without_secret_echo() {
     let harness = Harness::new();
     let secret = "parseSecretTokenNeverEcho987";
+    let desired_json = harness.write_desired("p.json", "{\"a\":1}\n");
     let desired_jsonc = harness.write_desired("p.jsonc", "{\"a\":1}\n");
     let desired_yaml = harness.write_desired("p.yaml", "k: 1\n");
+    let desired_toml = harness.write_desired("p.toml", "k = 1\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [
-            { "relPath": "p.jsonc", "stateKey": "pj", "format": "jsonc", "desiredSourcePath": desired_jsonc },
-            { "relPath": "p.yaml", "stateKey": "py", "format": "yaml", "desiredSourcePath": desired_yaml }
+            { "relPath": "p.json", "stateKey": "pjson", "format": "json", "desiredSourcePath": desired_json },
+            { "relPath": "p.jsonc", "stateKey": "pjsonc", "format": "jsonc", "desiredSourcePath": desired_jsonc },
+            { "relPath": "p.yaml", "stateKey": "pyaml", "format": "yaml", "desiredSourcePath": desired_yaml },
+            { "relPath": "p.toml", "stateKey": "ptoml", "format": "toml", "desiredSourcePath": desired_toml }
         ]
     }));
+    harness.write_home_file("p.json", &format!("{{ unquotedKey: \"{secret}\" }}"));
     harness.write_home_file("p.jsonc", &format!("{{ unquoted: \"{secret}\" }}"));
     harness.write_home_file("p.yaml", &format!("!secret \"{secret}\""));
+    harness.write_home_file("p.toml", &format!("k = \"{secret}\" [broken"));
 
     let check_json = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
     let report: JsonValue = serde_json::from_str(&check_json.stdout).unwrap();
+    let drift_kinds: Vec<&str> = report["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["condition"]["drift"]["kind"].as_str().unwrap())
+        .collect();
 
     assert_eq!(check_json.exit_code, 1);
-    assert_eq!(report["files"][0]["reason"], REASON_PARSE_ERROR);
-    assert_eq!(report["files"][1]["reason"], REASON_PARSE_ERROR);
+    assert_eq!(drift_kinds, vec![REASON_PARSE_ERROR; 4]);
     assert!(!check_json.contains_text(secret));
 }
 
@@ -755,7 +744,7 @@ fn format_yaml_rejects_alias_bomb_without_secret_echo() {
     let secret = "yamlBombSecretTokenNeverEcho777";
     let desired_yaml = harness.write_desired("bomb.yaml", "k: 1\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [
             { "relPath": "bomb.yaml", "stateKey": "bomb", "format": "yaml", "desiredSourcePath": desired_yaml }
         ]
@@ -779,32 +768,12 @@ fn format_yaml_rejects_alias_bomb_without_secret_echo() {
     let desired_bomb = harness.run(&[CMD_CHECK]);
 
     assert_eq!(live_bomb.exit_code, 1);
-    assert_eq!(live_report["files"][0]["reason"], REASON_PARSE_ERROR);
+    assert_eq!(
+        live_report["entries"][0]["condition"]["drift"]["kind"],
+        REASON_PARSE_ERROR
+    );
     assert!(!live_bomb.contains_text(secret));
     assert_eq!(desired_bomb.exit_code, 2);
-}
-
-#[test]
-fn format_toml_checks_zero_byte_target_and_emits_parse_error_without_secret_echo() {
-    let harness = Harness::new();
-    let secret = "tomlParseSecretNeverEcho654";
-    let desired_toml = harness.write_desired("p.toml", "k = 1\n");
-    harness.write_manifest(&json!({
-        "version": 1,
-        "files": [
-            { "relPath": "p.toml", "stateKey": "pt", "format": "toml", "desiredSourcePath": desired_toml }
-        ]
-    }));
-    harness.write_home_file("p.toml", "");
-    let empty_check = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
-    harness.write_home_file("p.toml", &format!("k = \"{secret}\" [broken"));
-    let malformed_check = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
-    let malformed_report: JsonValue = serde_json::from_str(&malformed_check.stdout).unwrap();
-
-    assert_eq!(empty_check.exit_code, 1);
-    assert_eq!(malformed_check.exit_code, 1);
-    assert_eq!(malformed_report["files"][0]["reason"], REASON_PARSE_ERROR);
-    assert!(!malformed_check.contains_text(secret));
 }
 
 #[test]
@@ -812,7 +781,7 @@ fn security_symlinked_state_dir_and_state_dir_target_overlap_rejected() {
     let harness = Harness::new();
     let desired = harness.write_desired("app.json", "{\"a\":1}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "app.json", "stateKey": "app", "desiredSourcePath": desired }]
     }));
 
@@ -820,14 +789,14 @@ fn security_symlinked_state_dir_and_state_dir_target_overlap_rejected() {
     fs::create_dir(&real_state).unwrap();
     let symlink_state = harness.home_path("linked_state");
     symlink(&real_state, &symlink_state).unwrap();
-    let symlink_state_outcome = harness.run_with_state_dir(&symlink_state, &[CMD_APPLY]);
+    let symlink_state_outcome = harness.cmd(&[CMD_APPLY]).state_dir(&symlink_state).run();
 
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "stateDir": ".local/state/cohabity",
         "files": [{ "relPath": ".local/state/cohabity/baselines/app.json", "stateKey": "app", "desiredSourcePath": desired }]
     }));
-    let overlap_outcome = harness.run_without_default_state(&[CMD_CHECK]);
+    let overlap_outcome = harness.cmd(&[CMD_CHECK]).no_state_dir().run();
 
     assert_eq!(symlink_state_outcome.exit_code, 2);
     assert_eq!(overlap_outcome.exit_code, 2);
@@ -838,7 +807,7 @@ fn security_fifo_target_rejected_nonblocking_exit_2() {
     let harness = Harness::new();
     let desired = harness.write_desired("pipe.json", "{\"a\":1}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "pipe.json", "stateKey": "pipe", "desiredSourcePath": desired }]
     }));
     let fifo = harness.home_path("pipe.json");
@@ -858,7 +827,7 @@ fn security_parent_dir_modes_create_private_or_shared_and_preserve_existing() {
     fs::create_dir(&pre_parent).unwrap();
     fs::set_permissions(&pre_parent, Permissions::from_mode(0o751)).unwrap();
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [
             { "relPath": "pre/priv/a.json", "stateKey": "a", "mode": "0600", "desiredSourcePath": desired },
             { "relPath": "shared/b.json", "stateKey": "b", "mode": "0644", "desiredSourcePath": desired }
@@ -878,13 +847,13 @@ fn security_read_only_and_zero_file_modes_rejected_exit_2() {
     let harness = Harness::new();
     let desired = harness.write_desired("cfg.json", "{}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "ro.json", "stateKey": "ro", "mode": "0400", "desiredSourcePath": desired }]
     }));
     let read_only_mode = harness.run(&[CMD_CHECK]);
 
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "zero.json", "stateKey": "z", "mode": "0000", "desiredSourcePath": desired }]
     }));
     let zero_mode = harness.run(&[CMD_CHECK]);
@@ -898,46 +867,30 @@ fn security_read_only_commands_and_invalid_reset_create_zero_state_files() {
     let harness = Harness::new();
     let desired = harness.write_desired("a.json", "{\"a\":1}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "a.json", "stateKey": "a", "desiredSourcePath": desired }]
     }));
     let fresh_state = harness.home_path(".local/state/cohabity");
 
-    let status_exit = harness
-        .run_with_state_dir(&fresh_state, &[CMD_STATUS])
-        .exit_code;
-    let apply_dry_exit = harness
-        .run_with_state_dir(&fresh_state, &[CMD_APPLY, FLAG_DRY_RUN])
-        .exit_code;
-    let reset_dry_exit = harness
-        .run_with_state_dir(&fresh_state, &[CMD_RESET, FLAG_DRY_RUN, FLAG_ALL])
-        .exit_code;
+    let exits = [
+        harness.cmd(&[CMD_STATUS]).state_dir(&fresh_state).run(),
+        harness.cmd(&[CMD_CHECK]).state_dir(&fresh_state).run(),
+        harness
+            .cmd(&[CMD_APPLY, FLAG_DRY_RUN])
+            .state_dir(&fresh_state)
+            .run(),
+        harness
+            .cmd(&[CMD_RESET, FLAG_DRY_RUN, FLAG_ALL])
+            .state_dir(&fresh_state)
+            .run(),
+        harness
+            .cmd(&[CMD_RESET, "unknown.json"])
+            .state_dir(&fresh_state)
+            .run(),
+    ]
+    .map(|outcome| outcome.exit_code);
 
-    assert_eq!(status_exit, 0);
-    assert_eq!(apply_dry_exit, 0);
-    assert_eq!(reset_dry_exit, 0);
-    assert!(!harness.home_path(".local").exists());
-}
-
-#[test]
-fn security_zero_state_check_and_invalid_targeted_reset_create_zero_state_files() {
-    let harness = Harness::new();
-    let desired = harness.write_desired("a.json", "{\"a\":1}\n");
-    harness.write_manifest(&json!({
-        "version": 1,
-        "files": [{ "relPath": "a.json", "stateKey": "a", "desiredSourcePath": desired }]
-    }));
-    let fresh_state = harness.home_path(".local/state/cohabity");
-
-    let check_exit = harness
-        .run_with_state_dir(&fresh_state, &[CMD_CHECK])
-        .exit_code;
-    let bad_reset_exit = harness
-        .run_with_state_dir(&fresh_state, &[CMD_RESET, "unknown.json"])
-        .exit_code;
-
-    assert_eq!(check_exit, 0);
-    assert_eq!(bad_reset_exit, 2);
+    assert_eq!(exits, [0, 0, 0, 0, 2]);
     assert!(!harness.home_path(".local").exists());
 }
 
@@ -946,30 +899,39 @@ fn security_state_dir_precedence_and_relative_manifest_state_dir_resolves_under_
     let harness = Harness::new();
     let desired = harness.write_desired("app.json", "{\"k\":1}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "app.json", "stateKey": "app", "desiredSourcePath": desired }]
     }));
     let xdg_state = harness.root_path("xdg_state");
+    let xdg_state_arg = xdg_state.to_str().unwrap();
 
-    let default_run =
-        harness.run_without_manifest_or_state(&[], &[CMD_STATUS, FLAG_FORMAT, FORMAT_JSON]);
-    let xdg_run = harness.run_without_manifest_or_state(
-        &[("XDG_STATE_HOME", xdg_state.to_str().unwrap())],
-        &[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON],
-    );
+    let default_run = harness
+        .cmd(&[CMD_STATUS, FLAG_FORMAT, FORMAT_JSON])
+        .home_env()
+        .no_state_dir()
+        .run();
+    let xdg_run = harness
+        .cmd(&[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON])
+        .home_env()
+        .no_state_dir()
+        .env("XDG_STATE_HOME", xdg_state_arg)
+        .run();
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "stateDir": ".drift_state",
         "files": [{ "relPath": "app.json", "stateKey": "app", "desiredSourcePath": desired }]
     }));
-    let rel_manifest_run = harness.run_without_manifest_or_state(
-        &[("XDG_STATE_HOME", xdg_state.to_str().unwrap())],
-        &[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON],
-    );
-    let cli_override = harness.run_with_state_dir(
-        &harness.root_path("cli_state"),
-        &[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON],
-    );
+    let rel_manifest_run = harness
+        .cmd(&[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON])
+        .home_env()
+        .no_state_dir()
+        .env("XDG_STATE_HOME", xdg_state_arg)
+        .run();
+    let cli_state = harness.root_path("cli_state");
+    let cli_override = harness
+        .cmd(&[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON])
+        .state_dir(&cli_state)
+        .run();
 
     let default_json: JsonValue = serde_json::from_str(&default_run.stdout).unwrap();
     let xdg_json: JsonValue = serde_json::from_str(&xdg_run.stdout).unwrap();
@@ -977,20 +939,20 @@ fn security_state_dir_precedence_and_relative_manifest_state_dir_resolves_under_
     let cli_json: JsonValue = serde_json::from_str(&cli_override.stdout).unwrap();
 
     assert_eq!(
-        default_json["state_dir"],
+        default_json["context"]["state_dir"]["path"],
         json!(harness.home_path(".local/state/cohabity").to_str().unwrap())
     );
     assert_eq!(
-        xdg_json["state_dir"],
+        xdg_json["context"]["state_dir"]["path"],
         json!(xdg_state.join("cohabity").to_str().unwrap())
     );
     assert_eq!(
-        rel_json["state_dir"],
+        rel_json["context"]["state_dir"]["path"],
         json!(harness.home_path(".drift_state").to_str().unwrap())
     );
     assert_eq!(
-        cli_json["state_dir"],
-        json!(harness.root_path("cli_state").to_str().unwrap())
+        cli_json["context"]["state_dir"]["path"],
+        json!(cli_state.to_str().unwrap())
     );
 }
 
@@ -999,20 +961,23 @@ fn security_relative_state_dir_cli_flag_resolves_under_home_and_rejects_escape()
     let harness = Harness::new();
     let desired = harness.write_desired("cfg.json", "{\"k\":1}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "cfg.json", "stateKey": "cfg", "desiredSourcePath": desired }]
     }));
 
-    let relative_ok = harness.run_with_state_dir(
-        Path::new("custom/state"),
-        &[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON],
-    );
-    let escaping = harness.run_with_state_dir(Path::new("../escape"), &[CMD_APPLY]);
+    let relative_ok = harness
+        .cmd(&[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON])
+        .state_dir(Path::new("custom/state"))
+        .run();
+    let escaping = harness
+        .cmd(&[CMD_APPLY])
+        .state_dir(Path::new("../escape"))
+        .run();
     let report: JsonValue = serde_json::from_str(&relative_ok.stdout).unwrap();
 
     assert_eq!(relative_ok.exit_code, 0);
     assert_eq!(
-        report["state_dir"],
+        report["context"]["state_dir"]["path"],
         json!(harness.home_path("custom/state").to_str().unwrap())
     );
     assert!(
@@ -1029,7 +994,7 @@ fn security_zero_byte_active_target_and_zero_byte_orphan_produce_zero_byte_0600_
     let desired_a = harness.desired_path("a.json");
     harness.must_run(&[CMD_APPLY]);
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "a.json", "stateKey": "a", "desiredSourcePath": desired_a }]
     }));
     harness.write_home_file("a.json", "");
@@ -1051,7 +1016,7 @@ fn security_zero_secret_leakage_across_plain_json_and_baselines() {
     let secret = "top-secret-oauth-token-never-leak";
     let desired = harness.write_desired("agent.json", "{\"userSettings\":{\"theme\":\"dark\"}}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{
             "relPath": "agent.json",
             "stateKey": "agent",
@@ -1087,17 +1052,78 @@ fn security_manifest_discovery_uses_home_and_xdg_config_fallbacks() {
 
     let xdg_config_dir = harness.root_path("xdg_config");
     let xdg_config_arg = xdg_config_dir.to_str().unwrap();
-    let home_run = harness.run_custom_env(&BTreeMap::new(), &[CMD_APPLY]);
+    let home_run = harness.cmd(&[CMD_APPLY]).home_env().no_manifest().run();
     fs::remove_dir_all(harness.root_path("state")).unwrap();
-    let xdg_run = harness.run_custom_env(
-        &BTreeMap::from([("XDG_CONFIG_HOME", xdg_config_arg)]),
-        &[CMD_APPLY],
-    );
+    let xdg_run = harness
+        .cmd(&[CMD_APPLY])
+        .home_env()
+        .no_manifest()
+        .env("XDG_CONFIG_HOME", xdg_config_arg)
+        .run();
 
     assert_eq!(home_run.exit_code, 0);
     assert_eq!(xdg_run.exit_code, 0);
     assert!(harness.home_path("from_home.json").exists());
     assert!(harness.home_path("from_xdg.json").exists());
+}
+
+#[test]
+fn security_explicit_home_flag_ignores_ambient_xdg_env_vars() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("home.json", "{\"from\":\"home\"}\n");
+    let home_manifest = harness.home_path(".config/cohabity/manifest.json");
+    let ambient_xdg_manifest = harness.root_path("ambient_xdg/cohabity/manifest.json");
+    write_manifest_at(&home_manifest, "from_home.json", &desired);
+    write_manifest_at(&ambient_xdg_manifest, "from_ambient_xdg.json", &desired);
+
+    let ambient_config = harness.root_path("ambient_xdg");
+    let ambient_state = harness.root_path("ambient_state");
+    let run = harness
+        .cmd(&[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON])
+        .no_manifest()
+        .no_state_dir()
+        .env("XDG_CONFIG_HOME", ambient_config.to_str().unwrap())
+        .env("XDG_STATE_HOME", ambient_state.to_str().unwrap())
+        .run();
+    let report: JsonValue = serde_json::from_str(&run.stdout).unwrap();
+
+    assert_eq!(run.exit_code, 0);
+    assert!(harness.home_path("from_home.json").exists());
+    assert!(!harness.home_path("from_ambient_xdg.json").exists());
+    assert_eq!(
+        report["context"]["state_dir"]["path"],
+        json!(harness.home_path(".local/state/cohabity").to_str().unwrap())
+    );
+}
+
+#[test]
+fn cuj5_group_metadata_edit_self_heals_baseline_without_rewriting_target() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("app.json", "{\"k\":1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "app.json", "stateKey": "app", "desiredSourcePath": desired }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    let target = harness.home_path("app.json");
+    let before = set_past_mtime(&target);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "app.json",
+            "stateKey": "app",
+            "group": "launcher",
+            "desiredSourcePath": desired
+        }]
+    }));
+
+    let healed = harness.run(&[CMD_APPLY]);
+    let baseline = read_json(&harness.state_path("baselines/app.json"));
+
+    assert_eq!(healed.exit_code, 0);
+    assert_eq!(file_identity(&target), before);
+    assert_eq!(baseline["version"], json!(2));
+    assert_eq!(baseline["group"], json!("launcher"));
 }
 
 #[test]
@@ -1114,19 +1140,19 @@ fn security_manifest_discovery_prefers_cli_over_env_and_fails_when_absent() {
     let xdg_config_dir = harness.root_path("xdg_config");
     let xdg_config_arg = xdg_config_dir.to_str().unwrap();
     let env_manifest_arg = env_manifest.to_str().unwrap();
-    let env_run = harness.run_custom_env(
-        &BTreeMap::from([
-            ("XDG_CONFIG_HOME", xdg_config_arg),
-            ("COHABITY_MANIFEST", env_manifest_arg),
-        ]),
-        &[CMD_APPLY],
-    );
+    let env_run = harness
+        .cmd(&[CMD_APPLY])
+        .no_manifest()
+        .env("XDG_CONFIG_HOME", xdg_config_arg)
+        .env("COHABITY_MANIFEST", env_manifest_arg)
+        .run();
     fs::remove_dir_all(harness.root_path("state")).unwrap();
-    let cli_run = harness.run_custom_env(
-        &BTreeMap::from([("COHABITY_MANIFEST", env_manifest_arg)]),
-        &["--manifest", cli_manifest.to_str().unwrap(), CMD_APPLY],
-    );
-    let missing_manifest = harness.run_custom_env(&BTreeMap::new(), &[CMD_CHECK]);
+    let cli_run = harness
+        .cmd(&[CMD_APPLY, "--manifest", cli_manifest.to_str().unwrap()])
+        .no_manifest()
+        .env("COHABITY_MANIFEST", env_manifest_arg)
+        .run();
+    let missing_manifest = harness.cmd(&[CMD_CHECK]).no_manifest().run();
 
     assert!(env_run.stdout.contains("from_env.json: created"));
     assert!(cli_run.stdout.contains("from_cli.json: created"));
@@ -1139,7 +1165,7 @@ fn concurrency_racing_mutating_runs_serialize_cleanly() {
     let harness = Harness::new();
     let desired = harness.write_desired("race.json", "{\"count\":42}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "race.json", "stateKey": "race", "desiredSourcePath": desired }]
     }));
 
@@ -1160,7 +1186,7 @@ fn collision_physical_symlink_targets_rejected_exit_2() {
     fs::create_dir(harness.home_path("real")).unwrap();
     symlink("real", harness.home_path("alias")).unwrap();
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [
             { "relPath": "real/a.json", "stateKey": "a", "desiredSourcePath": desired_a },
             { "relPath": "alias/a.json", "stateKey": "alias_a", "desiredSourcePath": desired_b }
@@ -1170,7 +1196,7 @@ fn collision_physical_symlink_targets_rejected_exit_2() {
     let outcome = harness.run(&[CMD_CHECK]);
 
     assert_eq!(outcome.exit_code, 2);
-    assert!(outcome.stderr.contains("colliding"));
+    assert!(outcome.stderr.contains("error[target_collision]:"));
 }
 
 #[test]
@@ -1186,7 +1212,8 @@ fn targeted_reset_ignores_unselected_drift_and_halts_on_unselected_invalid_desir
     harness.write_home_file("real/a.json", "{\"a\":9}\n");
     harness.write_home_file("real/b.json", "{\"b\":9}\n");
 
-    let isolated_reset = harness.run(&[CMD_RESET, "~/real/a.json"]);
+    let abs_target = harness.home_path("real/a.json");
+    let isolated_reset = harness.run(&[CMD_RESET, abs_target.to_str().unwrap()]);
     overwrite_desired(&desired_b, "{invalid");
     let fatal_unselected = harness.run(&[CMD_RESET, "real/a.json"]);
 
@@ -1203,11 +1230,11 @@ fn targeted_reset_ignores_unselected_drift_and_halts_on_unselected_invalid_desir
 }
 
 #[test]
-fn json_envelope_v1_and_status_chmod_without_rewrite() {
+fn json_v2_envelope_and_chmod_repair_without_rewrite() {
     let harness = Harness::new();
     let desired = harness.write_desired("chmod.json", "{\"mode\":\"check\"}\n");
     harness.write_manifest(&json!({
-        "version": 1,
+        "version": 2,
         "files": [{ "relPath": "chmod.json", "stateKey": "chmod", "mode": "0600", "desiredSourcePath": desired }]
     }));
     harness.must_run(&[CMD_APPLY]);
@@ -1215,13 +1242,19 @@ fn json_envelope_v1_and_status_chmod_without_rewrite() {
     fs::set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
     let before = set_past_mtime(&target);
 
-    let status_outcome = harness.run(&[CMD_STATUS, FLAG_FORMAT, FORMAT_JSON]);
+    let status_plain = harness.run(&[CMD_STATUS]);
     let apply_outcome = harness.run(&[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON]);
     let apply_json: JsonValue = serde_json::from_str(&apply_outcome.stdout).unwrap();
 
-    assert_eq!(status_outcome.exit_code, 0);
-    assert_eq!(apply_json["schema_version"], json!(1));
-    assert_eq!(apply_json["files"][0]["status"], json!("chmod"));
+    assert_eq!(
+        status_plain.stdout,
+        "chmod.json: pending (chmod 0644 -> 0600)\n"
+    );
+    assert_eq!(apply_json["schema_version"], json!(2));
+    assert_eq!(
+        apply_json["entries"][0]["condition"]["change"]["kind"],
+        json!("chmod")
+    );
     assert_eq!(
         file_identity(&target),
         FileIdentity {
@@ -1233,56 +1266,1015 @@ fn json_envelope_v1_and_status_chmod_without_rewrite() {
 }
 
 #[test]
-fn status_json_envelope_reports_chmod_before_repair() {
+fn json_v2_outcome_matches_exit_code_and_tagged_baseline() {
     let harness = Harness::new();
-    let desired = harness.write_desired("perm.json", "{\"mode\":\"check\"}\n");
+    let desired = harness.write_desired("app.json", "{\"theme\":\"dark\"}\n");
     harness.write_manifest(&json!({
-        "version": 1,
-        "files": [{ "relPath": "perm.json", "stateKey": "perm", "mode": "0600", "desiredSourcePath": desired }]
+        "version": 2,
+        "files": [{ "relPath": "app.json", "stateKey": "old_key", "desiredSourcePath": desired }]
     }));
+    let diff_json: JsonValue =
+        serde_json::from_str(&harness.run(&[CMD_DIFF, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
     harness.must_run(&[CMD_APPLY]);
-    fs::set_permissions(
-        harness.home_path("perm.json"),
-        Permissions::from_mode(0o644),
-    )
-    .unwrap();
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "app.json", "stateKey": "new_key", "desiredSourcePath": desired }]
+    }));
+    let migrate_json: JsonValue =
+        serde_json::from_str(&harness.run(&[CMD_STATUS, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
 
-    let status_outcome = harness.run(&[CMD_STATUS, FLAG_FORMAT, FORMAT_JSON]);
-    let status_json: JsonValue = serde_json::from_str(&status_outcome.stdout).unwrap();
-
-    assert_eq!(status_outcome.exit_code, 0);
-    assert_eq!(status_json["schema_version"], json!(1));
-    assert_eq!(status_json["files"][0]["status"], json!("chmod"));
+    assert_eq!(diff_json["outcome"], json!("pending"));
+    assert_eq!(
+        migrate_json["entries"][0]["action"]["baseline"],
+        json!({ "kind": "migrate", "remove_key": "old_key" })
+    );
+    assert_eq!(migrate_json["outcome"], json!("ok"));
 }
 
 #[test]
-fn json_fatal_envelope_v1_emits_structured_error_with_empty_entries() {
+fn json_fatal_envelope_v2_emits_structured_diagnostics() {
     let harness = Harness::new();
-    let fatal_outcome =
-        harness.run_custom_env(&BTreeMap::new(), &[FLAG_FORMAT, FORMAT_JSON, CMD_CHECK]);
+    let fatal_outcome = harness
+        .cmd(&[FLAG_FORMAT, FORMAT_JSON, CMD_CHECK])
+        .no_manifest()
+        .run();
     let fatal_json: JsonValue = serde_json::from_str(&fatal_outcome.stdout).unwrap();
 
     assert_eq!(fatal_outcome.exit_code, 2);
-    assert_eq!(fatal_json["command"], json!(CMD_CHECK));
-    assert_eq!(fatal_json["files"], json!([]));
-    assert_eq!(fatal_json["orphans"], json!([]));
+    assert_eq!(fatal_json["schema_version"], json!(2));
+    assert_eq!(fatal_json["outcome"], json!("error"));
+    assert_eq!(fatal_json["diagnostics"][0]["code"], json!("manifest_io"));
+}
+
+#[test]
+fn diff_exits_zero_on_clean_and_housekeeping_and_three_on_pending_update() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("app.json", "{\"theme\":\"dark\"}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "app.json", "stateKey": "app", "desiredSourcePath": desired }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+
+    // Group metadata edit only -> baseline housekeeping, zero target writes -> diff exits 0.
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "app.json", "stateKey": "app", "group": "ui", "desiredSourcePath": desired }]
+    }));
+    let housekeeping_plain = harness.run(&[CMD_DIFF]);
+    let housekeeping_json: JsonValue =
+        serde_json::from_str(&harness.run(&[CMD_DIFF, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
+
+    // Desired value update -> pending target write -> diff exits 3 with forward patch.
+    overwrite_desired(&desired, "{\"theme\":\"solarized\"}\n");
+    let pending_diff = harness.run(&[CMD_DIFF]);
+
+    assert_eq!(housekeeping_plain.exit_code, 0);
+    assert_eq!(housekeeping_plain.stdout, "");
+    assert_eq!(
+        housekeeping_json["summary"]["verdict"],
+        json!("housekeeping")
+    );
+    assert_eq!(pending_diff.exit_code, 3);
+}
+
+#[test]
+fn diff_renders_forward_patch_and_drift_takes_precedence_over_pending() {
+    let harness = Harness::new();
+    let desired_a = harness.write_desired("a.json", "{\"theme\":\"dark\"}\n");
+    let desired_b = harness.write_desired("b.json", "{\"n\":1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "a.json", "stateKey": "a", "group": "ui", "desiredSourcePath": desired_a },
+            { "relPath": "b.json", "stateKey": "b", "group": "core", "desiredSourcePath": desired_b }
+        ]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    overwrite_desired(&desired_a, "{\"theme\":\"solarized\"}\n");
+    let pending_diff = harness.run(&[CMD_DIFF]);
+    harness.write_home_file("b.json", "{\"n\":99}\n");
+    let mixed_drift = harness.run(&[CMD_DIFF]);
+
+    assert_eq!(pending_diff.exit_code, 3);
+    assert!(
+        pending_diff
+            .stdout
+            .contains("~ /theme: \"dark\" -> \"solarized\"")
+    );
+    assert_eq!(mixed_drift.exit_code, 1);
+    assert!(mixed_drift.stdout.contains("b.json: drift"));
+}
+
+#[test]
+fn check_is_silent_when_pending_or_clean_and_emits_drift_with_remediation() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("a.json", "{\"v\":1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "a.json", "stateKey": "a", "desiredSourcePath": desired }]
+    }));
+
+    let pending_check = harness.run(&[CMD_CHECK]);
+    harness.must_run(&[CMD_APPLY]);
+    let clean_check = harness.run(&[CMD_CHECK]);
+    harness.write_home_file("a.json", "{\"v\":9}\n");
+    let drifted_check = harness.run(&[CMD_CHECK]);
+
+    assert_eq!(pending_check.exit_code, 0);
+    assert_eq!(pending_check.stdout, "");
+    assert_eq!(clean_check.stdout, "");
+    assert!(drifted_check.stdout.contains("Run `cohabity reset "));
+}
+
+#[test]
+fn diff_renders_added_and_removed_pending_keys_and_respects_quiet() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("a.json", "{\"keep\":1,\"old\":2}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "a.json", "stateKey": "a", "desiredSourcePath": desired }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    overwrite_desired(&desired, "{\"keep\":1,\"added\":3}\n");
+
+    let pending_plain = harness.run(&[CMD_DIFF]);
+    let pending_quiet = harness.run(&[CMD_DIFF, "-q"]);
+
+    assert_eq!(pending_plain.exit_code, 3);
+    assert!(pending_plain.stdout.contains("+ /added: 3"));
+    assert!(pending_plain.stdout.contains("- /old: 2"));
+    assert_eq!(pending_quiet.stdout, "");
+}
+
+#[test]
+fn apply_quiet_is_silent_when_clean_and_remediation_propagates_overrides() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("a.json", "{\"v\":1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "-dash.json", "stateKey": "a", "desiredSourcePath": desired }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    let clean_quiet = harness.run(&[CMD_APPLY, "-q"]);
+    harness.write_home_file("-dash.json", "{\"v\":9}\n");
+    let drift_json: JsonValue =
+        serde_json::from_str(&harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
+    let argv: Vec<&str> = drift_json["next_steps"][0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|val| val.as_str().unwrap())
+        .collect();
+
+    assert_eq!(clean_quiet.exit_code, 0);
+    assert_eq!(clean_quiet.stdout, "");
+    assert!(argv.contains(&"--manifest"));
+    assert!(argv.ends_with(&["-k", "a"]));
+}
+
+#[test]
+fn status_concise_default_verbose_quiet_and_json_v2_summary() {
+    let harness = Harness::new();
+    let desired_a = harness.write_desired("a.json", "{\"a\":1}\n");
+    let desired_b = harness.write_desired("b.json", "{\"b\":2}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "a.json", "stateKey": "a", "group": "alpha", "desiredSourcePath": desired_a },
+            { "relPath": "b.json", "stateKey": "b", "group": "beta", "desiredSourcePath": desired_b }
+        ]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+
+    let clean_default = harness.run(&[CMD_STATUS]);
+    let clean_quiet = harness.run(&[CMD_STATUS, "-q"]);
+    let clean_verbose = harness.run(&[CMD_STATUS, "-v"]);
+    harness.write_home_file("a.json", "{\"a\":99}\n");
+    let drift_json: JsonValue =
+        serde_json::from_str(&harness.run(&[CMD_STATUS, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
+
+    assert_eq!(clean_default.stdout, "All 2 targets clean.\n");
+    assert_eq!(clean_quiet.stdout, "");
+    assert!(clean_verbose.stdout.contains("a.json: clean"));
+    assert_eq!(drift_json["summary"]["verdict"], json!("drift"));
+}
+
+#[test]
+fn status_on_drift_exits_zero_with_ok_outcome_while_check_emits_drift_outcome() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("a.json", "{\"a\":1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "a.json", "stateKey": "a", "desiredSourcePath": desired }]
+    }));
+    harness.write_home_file("a.json", "{\"a\":99}\n");
+
+    let status_run = harness.run(&[CMD_STATUS, FLAG_FORMAT, FORMAT_JSON]);
+    let check_run = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let status_json: JsonValue = serde_json::from_str(&status_run.stdout).unwrap();
+    let check_json: JsonValue = serde_json::from_str(&check_run.stdout).unwrap();
+
+    assert_eq!(status_run.exit_code, 0);
+    assert_eq!(status_json["outcome"], json!("ok"));
+    assert_eq!(check_run.exit_code, 1);
+    assert_eq!(check_json["outcome"], json!("drift"));
+}
+
+#[test]
+fn selectors_filter_apply_check_and_dir_prefix_status() {
+    let harness = Harness::new();
+    let desired_a = harness.write_desired("a.json", "{\"v\": 1}\n");
+    let desired_b = harness.write_desired("b.json", "{\"v\": 2}\n");
+    let desired_other = harness.write_desired("other.json", "{\"v\": 3}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": ".config/app/a.json", "stateKey": "app-a", "group": "app", "desiredSourcePath": desired_a },
+            { "relPath": ".config/app/b.json", "stateKey": "app-b", "group": "app", "desiredSourcePath": desired_b },
+            { "relPath": ".config/other.json", "stateKey": "other", "group": "other", "desiredSourcePath": desired_other }
+        ]
+    }));
+
+    let scoped_apply = harness.run(&[CMD_APPLY, "-g", "app"]);
+    let other_missing_after_group_apply = !harness.home_path(".config/other.json").exists();
+    let dir_status = harness.run(&[FLAG_FORMAT, FORMAT_JSON, CMD_STATUS, ".config/app/"]);
+    let dir_json: JsonValue = serde_json::from_str(&dir_status.stdout).unwrap();
+
+    assert_eq!(scoped_apply.exit_code, 0);
+    assert!(other_missing_after_group_apply);
+    assert_eq!(dir_status.exit_code, 0);
+    assert_eq!(dir_json["entries"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn selectors_isolate_check_and_reset_by_group_and_key() {
+    let harness = Harness::new();
+    let desired_a = harness.write_desired("a.json", "{\"v\": 1}\n");
+    let desired_other = harness.write_desired("other.json", "{\"v\": 3}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": ".config/app/a.json", "stateKey": "app-a", "group": "app", "desiredSourcePath": desired_a },
+            { "relPath": ".config/other.json", "stateKey": "other", "group": "other", "desiredSourcePath": desired_other }
+        ]
+    }));
+
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_home_file(".config/other.json", "{\"v\": 99}\n");
+    let clean_group_check = harness.run(&[CMD_CHECK, "-g", "app"]);
+    let drifted_key_check = harness.run(&[CMD_CHECK, "-k", "other"]);
+    let key_reset = harness.run(&[CMD_RESET, "-k", "other"]);
+
+    assert_eq!(clean_group_check.exit_code, 0);
+    assert_eq!(drifted_key_check.exit_code, 1);
+    assert_eq!(key_reset.exit_code, 0);
+    assert_eq!(
+        read_json(&harness.home_path(".config/other.json")),
+        json!({"v": 3})
+    );
+}
+
+#[test]
+fn selectors_match_retired_orphans_by_group_and_reject_partial_orphan_on_reset() {
+    let harness = Harness::new();
+    let desired_whole = harness.write_desired("whole.json", "{\"w\": 1}\n");
+    let desired_partial = harness.write_desired("partial.json", "{\"k\": 1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "whole.json", "stateKey": "whole", "group": "retired-grp", "desiredSourcePath": desired_whole },
+            { "relPath": "partial.json", "stateKey": "partial", "group": "retired-grp", "guardedPaths": ["/k"], "desiredSourcePath": desired_partial }
+        ]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_home_file("whole.json", "{\"w\": 999}\n");
+    harness.write_manifest(&json!({ "version": 2, "files": [] }));
+
+    let partial_reset = harness.run(&[CMD_RESET, "-k", "partial"]);
+    let partial_apply = harness.run(&[CMD_APPLY, "-k", "partial"]);
+    let group_reset = harness.run(&[CMD_RESET, "-g", "retired-grp"]);
+
+    assert_eq!(partial_reset.exit_code, 2);
+    assert!(partial_reset.contains_text("partial-file orphan"));
+    assert_eq!(partial_apply.exit_code, 0);
+    assert_eq!(group_reset.exit_code, 0);
+}
+
+#[test]
+fn selectors_reject_unknown_and_root_selectors_without_creating_state_dir() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("a.json", "{\"a\": 1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "a.json", "stateKey": "a", "group": "grp", "desiredSourcePath": desired }]
+    }));
+
+    let unknown_group = harness.run(&[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON, "-g", "missing"]);
+    let dot_root = harness.run(&[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON, "."]);
+    let tilde_root = harness.run(&[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON, "~"]);
+    let unknown_json: JsonValue = serde_json::from_str(&unknown_group.stdout).unwrap();
+    let dot_json: JsonValue = serde_json::from_str(&dot_root.stdout).unwrap();
+    let tilde_json: JsonValue = serde_json::from_str(&tilde_root.stdout).unwrap();
+
+    assert_eq!(
+        unknown_json["diagnostics"][0]["code"],
+        json!("selector_unmatched")
+    );
+    assert_eq!(dot_json["diagnostics"][0]["code"], json!("usage"));
+    assert_eq!(
+        tilde_json["diagnostics"][0]["code"],
+        json!("selector_unmatched")
+    );
+    assert!(!harness.state_path("").exists());
+}
+
+#[test]
+fn epipe_on_drifted_check_preserves_exit_code_1() {
+    let harness = Harness::new();
+    let desired_fields: serde_json::Map<String, JsonValue> = (0..2500)
+        .map(|index| {
+            (
+                format!("key_{index:04}"),
+                json!("desired-value-padding-1234567890"),
+            )
+        })
+        .collect();
+    let live_fields: serde_json::Map<String, JsonValue> = (0..2500)
+        .map(|index| {
+            (
+                format!("key_{index:04}"),
+                json!("live-value-padding-0987654321"),
+            )
+        })
+        .collect();
+    let desired = harness.write_desired("big.json", &JsonValue::Object(desired_fields).to_string());
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "big.json", "stateKey": "big", "desiredSourcePath": desired }]
+    }));
+    harness.write_home_file("big.json", &JsonValue::Object(live_fields).to_string());
+
+    let mut child = Command::new(COHABITY_BIN)
+        .current_dir(harness.home_dir())
+        .arg(CMD_CHECK)
+        .arg("--home")
+        .arg(harness.home_dir())
+        .arg("--manifest")
+        .arg(harness.root_path("manifest.json"))
+        .arg("--state-dir")
+        .arg(harness.state_path(""))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+#[test]
+fn json_usage_errors_emit_v2_envelope_with_usage_code() {
+    let unknown = Command::new(COHABITY_BIN)
+        .args([FLAG_FORMAT, FORMAT_JSON, CMD_STATUS, "--bogus-flag"])
+        .output()
+        .unwrap();
+    let bare_reset = Command::new(COHABITY_BIN)
+        .args([CMD_RESET, "--format=json"])
+        .output()
+        .unwrap();
+    let unknown_json: JsonValue = serde_json::from_slice(&unknown.stdout).unwrap();
+    let reset_json: JsonValue = serde_json::from_slice(&bare_reset.stdout).unwrap();
+
+    assert_eq!(unknown.status.code(), Some(2));
+    assert_eq!(unknown_json["diagnostics"][0]["code"], json!("usage"));
+    assert_eq!(reset_json["diagnostics"][0]["code"], json!("usage"));
+}
+
+#[test]
+fn json_v2_distinguishes_literal_null_from_absent_key_in_conflict_and_patch() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("nulls.json", "{\"keep\":1,\"nullable\":null}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "nulls.json", "stateKey": "nulls", "desiredSourcePath": desired }]
+    }));
+    harness.write_home_file("nulls.json", "{\"keep\":1}\n");
+
+    let check_json: JsonValue =
+        serde_json::from_str(&harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
+    let conflict = check_json["entries"][0]["condition"]["drift"]["conflicts"][0]
+        .as_object()
+        .unwrap();
+    harness.must_run(&[CMD_RESET, "nulls.json"]);
+    overwrite_desired(&desired, "{\"keep\":1,\"nullable\":null,\"added\":null}\n");
+    let diff_json: JsonValue =
+        serde_json::from_str(&harness.run(&[CMD_DIFF, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
+    let patch_op = diff_json["entries"][0]["condition"]["change"]["patch"][0]
+        .as_object()
+        .unwrap();
+
+    assert!(!conflict.contains_key("base"));
+    assert!(!conflict.contains_key("live"));
+    assert_eq!(conflict.get("desired"), Some(&JsonValue::Null));
+    assert_eq!(patch_op.get("value"), Some(&JsonValue::Null));
+}
+
+#[test]
+fn remediation_next_step_round_trips_literal_tilde_and_leading_dash_via_state_key() {
+    let harness = Harness::new();
+    let desired_tilde = harness.write_desired("t.json", "{\"v\":1}\n");
+    let desired_dash = harness.write_desired("d.json", "{\"v\":2}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "~/tilde.json", "stateKey": "tilde-key", "desiredSourcePath": desired_tilde },
+            { "relPath": "-dash.json", "stateKey": "dash-key", "desiredSourcePath": desired_dash }
+        ]
+    }));
+    harness.write_home_file("~/tilde.json", "{\"v\":9}\n");
+    harness.write_home_file("-dash.json", "{\"v\":9}\n");
+
+    let check_json: JsonValue =
+        serde_json::from_str(&harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
+    let argv: Vec<&str> = check_json["next_steps"][0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    let replay = Command::new(COHABITY_BIN)
+        .current_dir(harness.root_path(""))
+        .args(&argv[1..])
+        .output()
+        .unwrap();
+
+    assert!(argv.ends_with(&["-k", "tilde-key", "-k", "dash-key"]));
+    assert_eq!(replay.status.code(), Some(0));
+    assert_eq!(
+        read_json(&harness.home_path("~/tilde.json")),
+        json!({"v": 1})
+    );
+    assert_eq!(read_json(&harness.home_path("-dash.json")), json!({"v": 2}));
+}
+
+#[test]
+fn path_selectors_are_cwd_relative_and_exact_unless_trailing_slash() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("a.json", "{\"v\":1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": ".config/app/settings.json", "stateKey": "settings", "desiredSourcePath": desired }
+        ]
+    }));
+    let subdir = harness.home_path(".config/app");
+    fs::create_dir_all(&subdir).unwrap();
+
+    let bare_dir = harness.run(&[CMD_STATUS, ".config/app"]);
+    let trailing_slash = harness.run(&[CMD_STATUS, FLAG_FORMAT, FORMAT_JSON, ".config/app/"]);
+    let from_subdir = harness
+        .cmd(&[CMD_STATUS, FLAG_FORMAT, FORMAT_JSON, "settings.json"])
+        .cwd(&subdir)
+        .run();
+    let subdir_json: JsonValue = serde_json::from_str(&from_subdir.stdout).unwrap();
+
+    assert_eq!(bare_dir.exit_code, 2);
+    assert_eq!(trailing_slash.exit_code, 0);
+    assert_eq!(from_subdir.exit_code, 0);
+    assert_eq!(
+        subdir_json["entries"][0]["target"]["key"],
+        json!("settings")
+    );
+}
+
+#[test]
+fn three_way_conflict_preserves_base_desired_live_and_shows_on_reset_dry_run() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("app.json", "{\"theme\":\"base\"}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "app.json", "stateKey": "app", "desiredSourcePath": desired }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    overwrite_desired(&desired, "{\"theme\":\"desired\"}\n");
+    harness.write_home_file("app.json", "{\"theme\":\"live\"}\n");
+
+    let dry_json: JsonValue = serde_json::from_str(
+        &harness
+            .run(&[CMD_RESET, FLAG_DRY_RUN, FLAG_ALL, FLAG_FORMAT, FORMAT_JSON])
+            .stdout,
+    )
+    .unwrap();
+    let dry_plain = harness.run(&[CMD_RESET, FLAG_DRY_RUN, FLAG_ALL]);
+    let conflict = &dry_json["entries"][0]["condition"]["drift"]["conflicts"][0];
+
+    assert_eq!(conflict["base"], json!("base"));
+    assert_eq!(conflict["desired"], json!("desired"));
+    assert_eq!(conflict["live"], json!("live"));
+    assert!(
+        dry_plain
+            .stdout
+            .contains("base \"base\", desired \"desired\", live \"live\"")
+    );
+}
+
+#[test]
+fn bare_format_json_emits_usage_error_while_no_args_prints_help() {
+    let bare = Command::new(COHABITY_BIN).output().unwrap();
+    let json_only = Command::new(COHABITY_BIN)
+        .args([FLAG_FORMAT, FORMAT_JSON])
+        .output()
+        .unwrap();
+    let parsed: JsonValue = serde_json::from_slice(&json_only.stdout).unwrap();
+
+    assert_eq!(bare.status.code(), Some(0));
+    assert_eq!(json_only.status.code(), Some(2));
+    assert_eq!(parsed["command"], JsonValue::Null);
+    assert_eq!(parsed["diagnostics"][0]["code"], json!("usage"));
+}
+
+#[test]
+fn prescan_usage_errors_handle_missing_flag_value_and_invalid_first_positional() {
+    let missing_value = Command::new(COHABITY_BIN)
+        .args([CMD_STATUS, "--manifest", FLAG_FORMAT, FORMAT_JSON])
+        .output()
+        .unwrap();
+    let bogus_first = Command::new(COHABITY_BIN)
+        .args(["bogus", CMD_STATUS, FLAG_FORMAT, FORMAT_JSON])
+        .output()
+        .unwrap();
+    let missing_json: JsonValue = serde_json::from_slice(&missing_value.stdout).unwrap();
+    let bogus_json: JsonValue = serde_json::from_slice(&bogus_first.stdout).unwrap();
+
+    assert_eq!(missing_value.status.code(), Some(2));
+    assert_eq!(missing_json["command"], json!(CMD_STATUS));
+    assert_eq!(bogus_first.status.code(), Some(2));
+    assert_eq!(bogus_json["command"], JsonValue::Null);
+}
+
+#[test]
+fn prescan_clears_command_when_subcommand_flag_precedes_verb() {
+    let subcommand_flag_before_verb = Command::new(COHABITY_BIN)
+        .args(["--home", "/tmp/h", CMD_STATUS, FLAG_FORMAT, FORMAT_JSON])
+        .output()
+        .unwrap();
+    let root_flag_json: JsonValue =
+        serde_json::from_slice(&subcommand_flag_before_verb.stdout).unwrap();
+
+    assert_eq!(subcommand_flag_before_verb.status.code(), Some(2));
+    assert_eq!(root_flag_json["command"], JsonValue::Null);
+    assert_eq!(root_flag_json["diagnostics"][0]["code"], json!("usage"));
+}
+
+#[test]
+fn quiet_silences_pending_status() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("pending.json", "{\"v\":1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "pending.json",
+            "stateKey": "pending",
+            "desiredSourcePath": desired
+        }]
+    }));
+    let status_quiet = harness.run(&[CMD_STATUS, "-q"]);
+
+    assert_eq!(status_quiet.exit_code, 0);
+    assert_eq!(status_quiet.stdout, "");
+}
+
+#[test]
+fn empty_host_cli_flags_emit_location_diagnostics_with_typed_subjects() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("a.json", "{\"v\":1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "a.json", "stateKey": "a", "desiredSourcePath": desired }]
+    }));
+
+    let empty_home = Command::new(COHABITY_BIN)
+        .env_clear()
+        .args([FLAG_FORMAT, FORMAT_JSON, CMD_STATUS, "--home", ""])
+        .output()
+        .unwrap();
+    let empty_manifest = Command::new(COHABITY_BIN)
+        .env_clear()
+        .args([
+            FLAG_FORMAT,
+            FORMAT_JSON,
+            CMD_STATUS,
+            "--home",
+            harness.home_dir().to_str().unwrap(),
+            "--manifest",
+            "",
+        ])
+        .output()
+        .unwrap();
+    let empty_state = harness
+        .cmd(&[FLAG_FORMAT, FORMAT_JSON, CMD_STATUS])
+        .state_dir(Path::new(""))
+        .run();
+
+    let home_json: JsonValue = serde_json::from_slice(&empty_home.stdout).unwrap();
+    let manifest_json: JsonValue = serde_json::from_slice(&empty_manifest.stdout).unwrap();
+    let state_json: JsonValue = serde_json::from_str(&empty_state.stdout).unwrap();
+
+    assert_eq!(home_json["diagnostics"][0]["code"], json!("location"));
+    assert_eq!(
+        home_json["diagnostics"][0]["subject"]["kind"],
+        json!("home")
+    );
+    assert_eq!(
+        manifest_json["diagnostics"][0]["subject"]["kind"],
+        json!("manifest")
+    );
+    assert_eq!(
+        state_json["diagnostics"][0]["subject"]["kind"],
+        json!("state_dir")
+    );
+}
+
+#[test]
+fn scoped_apply_ignores_unselected_fifo_and_protojson_casing_switch_converges_cleanly() {
+    let harness = Harness::new();
+    let desired_proto = harness.write_desired(
+        "proto.json",
+        "{\"userSettings\":{\"auto_compact\":false}}\n",
+    );
+    let desired_fifo = harness.write_desired("pipe.json", "{\"a\":1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            {
+                "relPath": "proto.json",
+                "stateKey": "proto",
+                "aliasMode": "protojson",
+                "guardedPaths": ["/userSettings"],
+                "desiredSourcePath": desired_proto
+            },
+            {
+                "relPath": "pipe.json",
+                "stateKey": "pipe",
+                "desiredSourcePath": desired_fifo
+            }
+        ]
+    }));
+    let fifo = harness.home_path("pipe.json");
+    let mkfifo_status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+
+    let first_apply = harness.run(&[CMD_APPLY, "-k", "proto"]);
+    overwrite_desired(
+        &desired_proto,
+        "{\"userSettings\":{\"autoCompact\":true}}\n",
+    );
+    let casing_switch = harness.run(&[CMD_APPLY, "-k", "proto"]);
+
+    assert!(mkfifo_status.success());
+    assert_eq!(first_apply.exit_code, 0);
+    assert_eq!(casing_switch.exit_code, 0);
+    assert_eq!(
+        read_json(&harness.home_path("proto.json")),
+        json!({ "userSettings": { "autoCompact": true } })
+    );
+}
+
+#[test]
+fn native_binary_contended_flock_sigint_exits_130_silently_in_plain_mode() {
+    let outcome = run_contended_flock_sigint(&[]);
+
+    assert_eq!(outcome.exit_code, 130);
+    assert_eq!(outcome.stdout, "");
+    assert_eq!(outcome.stderr, "");
+}
+
+#[test]
+fn native_binary_contended_flock_sigint_emits_v2_interrupted_json() {
+    let outcome = run_contended_flock_sigint(&[FLAG_FORMAT, FORMAT_JSON]);
+    let payload: JsonValue = serde_json::from_str(&outcome.stdout).unwrap();
+
+    assert_eq!(outcome.exit_code, 130);
+    assert_eq!(outcome.stderr, "");
+    assert_eq!(payload["schema_version"], 2);
+    assert_eq!(payload["outcome"], "interrupted");
+}
+
+#[test]
+fn symlink_resolved_state_dir_overlap_fails_before_touching_state_dir() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cfg.json", "{\"theme\":\"dark\"}\n");
+    let app_dir = harness.home_path("app");
+    fs::create_dir(&app_dir).unwrap();
+    fs::set_permissions(&app_dir, Permissions::from_mode(0o755)).unwrap();
+    symlink("app", harness.home_path("alias")).unwrap();
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "alias/cfg.json", "stateKey": "cfg", "desiredSourcePath": desired }]
+    }));
+
+    let overlap = harness
+        .cmd(&[FLAG_FORMAT, FORMAT_JSON, CMD_APPLY])
+        .state_dir(&app_dir)
+        .run();
+    let overlap_json: JsonValue = serde_json::from_str(&overlap.stdout).unwrap();
+
+    assert_eq!(overlap.exit_code, 2);
+    assert_eq!(overlap_json["diagnostics"][0]["code"], "target_collision");
+    assert_eq!(dir_mode(&app_dir), 0o755);
+    assert!(!app_dir.join("lock").exists());
+}
+
+#[test]
+fn home_ancestor_state_dir_fails_before_chmodding_home() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cfg.json", "{\"theme\":\"dark\"}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "cfg.json", "stateKey": "cfg", "desiredSourcePath": desired }]
+    }));
+    let ancestor_home = harness.root_path("baselines");
+    fs::create_dir(&ancestor_home).unwrap();
+    fs::set_permissions(&ancestor_home, Permissions::from_mode(0o755)).unwrap();
+
+    let output = Command::new(COHABITY_BIN)
+        .env_clear()
+        .arg(CMD_APPLY)
+        .arg("--home")
+        .arg(&ancestor_home)
+        .arg("--manifest")
+        .arg(harness.root_path("manifest.json"))
+        .arg("--state-dir")
+        .arg(harness.root_path(""))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr.contains("cannot be or contain the home root"));
+    assert_eq!(dir_mode(&ancestor_home), 0o755);
+    assert!(!harness.root_path("lock").exists());
+}
+
+#[test]
+fn next_steps_replays_cleanly_under_chain_rename_and_partial_orphan_key_reuse() {
+    let harness = Harness::new();
+    let desired_a = harness.write_desired("a.json", "{\"v\":1}\n");
+    let desired_b = harness.write_desired("b.json", "{\"v\":2}\n");
+    let desired_old = harness.write_desired("old.json", "{\"k\":1}\n");
+    let desired_new = harness.write_desired("new.json", "{\"k\":2}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "a.json", "stateKey": "k1", "desiredSourcePath": desired_a },
+            { "relPath": "old.json", "stateKey": "reused", "guardedPaths": ["/k"], "desiredSourcePath": desired_old }
+        ]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_home_file("b.json", "{\"v\":99}\n");
+    harness.write_home_file("new.json", "{\"k\":99}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "a.json", "stateKey": "k2", "desiredSourcePath": desired_a },
+            { "relPath": "b.json", "stateKey": "k1", "desiredSourcePath": desired_b },
+            { "relPath": "new.json", "stateKey": "reused", "desiredSourcePath": desired_new }
+        ]
+    }));
+
+    let check_json: JsonValue =
+        serde_json::from_str(&harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
+    let argv: Vec<&str> = check_json["next_steps"][0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    let replay = Command::new(COHABITY_BIN)
+        .current_dir(harness.root_path(""))
+        .args(&argv[1..])
+        .output()
+        .unwrap();
+
+    assert_eq!(replay.status.code(), Some(0));
+    assert_eq!(read_json(&harness.home_path("b.json")), json!({"v": 2}));
+    assert_eq!(read_json(&harness.home_path("new.json")), json!({"k": 2}));
+    assert!(harness.home_path("old.json").exists());
+}
+
+#[test]
+fn non_map_root_omits_live_in_conflict_and_corrupt_reset_preserves_skeleton_keys() {
+    let harness = Harness::new();
+    let desired = harness.write_desired(
+        "partial.json",
+        "{\"userSettings\":{\"theme\":\"dark\"},\"plugins\":{\"default\":true}}\n",
+    );
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "partial.json",
+            "stateKey": "partial",
+            "guardedPaths": ["/userSettings"],
+            "desiredSourcePath": desired
+        }]
+    }));
+    harness.write_home_file("partial.json", "[1, 2, 3]\n");
+    let array_check: JsonValue =
+        serde_json::from_str(&harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
+    let conflict = array_check["entries"][0]["condition"]["drift"]["conflicts"][0]
+        .as_object()
+        .unwrap();
+    harness.write_home_file("partial.json", "{corrupt");
+    let reset = harness.run(&[CMD_RESET, "-k", "partial"]);
+
+    assert!(!conflict.contains_key("live"));
+    assert_eq!(reset.exit_code, 0);
+    assert_eq!(
+        read_json(&harness.home_path("partial.json")),
+        json!({"userSettings": {"theme": "dark"}, "plugins": {"default": true}})
+    );
+}
+
+#[test]
+fn scope_collision_rejects_unselected_key_and_optional_deleted_drops_baseline() {
+    let harness = Harness::new();
+    let desired_opt = harness.write_desired("opt.json", "{\"opt\":1}\n");
+    let desired_reclaim = harness.write_desired("reclaim.json", "{\"reclaim\":2}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "opt.json",
+            "stateKey": "k1",
+            "createIfMissing": false,
+            "desiredSourcePath": desired_opt
+        }]
+    }));
+    harness.write_home_file("opt.json", "{\"opt\":1}\n");
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "opt.json", "stateKey": "k2", "createIfMissing": false, "desiredSourcePath": desired_opt },
+            { "relPath": "reclaim.json", "stateKey": "k1", "desiredSourcePath": desired_reclaim }
+        ]
+    }));
+    let collision = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON, "-k", "k1"]);
+    let collision_json: JsonValue = serde_json::from_str(&collision.stdout).unwrap();
+    fs::remove_file(harness.home_path("opt.json")).unwrap();
+    harness.must_run(&[CMD_APPLY]);
+
+    assert_eq!(collision.exit_code, 2);
+    assert_eq!(
+        collision_json["diagnostics"][0]["code"],
+        json!("scope_collision")
+    );
+    assert!(!harness.state_path("baselines/k2.json").exists());
+    assert!(harness.state_path("baselines/k1.json").exists());
+}
+
+#[test]
+fn selectors_union_key_group_and_path() {
+    let harness = Harness::new();
+    let desired_x = harness.write_desired("x.json", "{\"x\":1}\n");
+    let desired_y = harness.write_desired("y.json", "{\"y\":2}\n");
+    let desired_z = harness.write_desired("z.json", "{\"z\":3}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "x.json", "stateKey": "kx", "group": "gx", "desiredSourcePath": desired_x },
+            { "relPath": "y.json", "stateKey": "ky", "group": "gy", "desiredSourcePath": desired_y },
+            { "relPath": "z.json", "stateKey": "kz", "group": "gz", "desiredSourcePath": desired_z }
+        ]
+    }));
+
+    let union_apply = harness.run(&[CMD_APPLY, "-k", "kx", "-g", "gy", "z.json"]);
+
+    assert_eq!(union_apply.exit_code, 0);
+    assert!(harness.home_path("x.json").exists());
+    assert!(harness.home_path("y.json").exists());
+    assert!(harness.home_path("z.json").exists());
+}
+
+#[test]
+fn selectors_fail_closed_on_partial_unmatched_without_touching_state() {
+    let harness = Harness::new();
+    let desired_only = harness.write_desired("only.json", "{\"only\":1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "only.json", "stateKey": "only", "desiredSourcePath": desired_only }]
+    }));
+
+    let partial_bad = harness.run(&[CMD_APPLY, "-k", "only", "-k", "missing"]);
+
+    assert_eq!(partial_bad.exit_code, 2);
+    assert!(!harness.home_path("only.json").exists());
+    assert!(!harness.state_path("").exists());
+}
+
+#[test]
+fn scoped_reclaim_of_case_differing_partial_orphan_key_leaves_clean_state() {
+    let harness = Harness::new();
+    let desired_old = harness.write_desired("old.json", "{\"managed\":{\"k\":1}}\n");
+    let desired_new = harness.write_desired("new.json", "{\"v\":2}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "old.json",
+            "stateKey": "Shared",
+            "guardedPaths": ["/managed"],
+            "desiredSourcePath": desired_old
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "new.json",
+            "stateKey": "shared",
+            "desiredSourcePath": desired_new
+        }]
+    }));
+
+    let scoped_apply = harness.run(&[CMD_APPLY, "-k", "shared"]);
+    let followup_status = harness.run(&[CMD_STATUS]);
+
+    assert_eq!(scoped_apply.exit_code, 0);
+    assert_eq!(followup_status.exit_code, 0);
+    assert!(harness.state_path("baselines/shared.json").exists());
+    assert!(harness.home_path("old.json").exists());
+}
+
+#[test]
+fn next_steps_replays_cleanly_for_optional_removed_and_case_differing_whole_orphan() {
+    let harness = Harness::new();
+    let desired_opt = harness.write_desired("opt.json", "{\"opt\":1}\n");
+    let desired_old = harness.write_desired("old.json", "{\"old\":1}\n");
+    let desired_reclaim = harness.write_desired("reclaim.json", "{\"v\":1}\n");
+    let desired_app = harness.write_desired("app.json", "{\"v\":2}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "opt.json", "stateKey": "k1", "createIfMissing": false, "desiredSourcePath": desired_opt },
+            { "relPath": "old.json", "stateKey": "App", "desiredSourcePath": desired_old }
+        ]
+    }));
+    harness.write_home_file("opt.json", "{\"opt\":1}\n");
+    harness.must_run(&[CMD_APPLY]);
+    fs::remove_file(harness.home_path("opt.json")).unwrap();
+    harness.write_home_file("reclaim.json", "{\"v\":99}\n");
+    harness.write_home_file("app.json", "{\"v\":99}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "opt.json", "stateKey": "k2", "createIfMissing": false, "desiredSourcePath": desired_opt },
+            { "relPath": "reclaim.json", "stateKey": "k1", "desiredSourcePath": desired_reclaim },
+            { "relPath": "app.json", "stateKey": "app", "desiredSourcePath": desired_app }
+        ]
+    }));
+
+    let check_json: JsonValue =
+        serde_json::from_str(&harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
+    let argv: Vec<&str> = check_json["next_steps"][0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    let replay = Command::new(COHABITY_BIN)
+        .current_dir(harness.home_dir())
+        .args(&argv[1..])
+        .output()
+        .unwrap();
+
+    assert_eq!(replay.status.code(), Some(0));
+    assert_eq!(
+        read_json(&harness.home_path("reclaim.json")),
+        json!({"v": 1})
+    );
+    assert_eq!(read_json(&harness.home_path("app.json")), json!({"v": 2}));
+    assert!(!harness.home_path("old.json").exists());
 }
 
 #[cfg(test)]
 mod support {
-    use std::collections::BTreeMap;
+    use std::ffi::OsString;
     use std::fs::{self, File};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::sync::{Arc, Barrier};
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, Instant, SystemTime};
 
+    use rustix::fs::{FlockOperation, flock};
+    use rustix::process::{Pid, Signal, kill_process};
     use serde_json::{Value as JsonValue, json};
     use tempfile::TempDir;
 
     pub const COHABITY_BIN: &str = env!("CARGO_BIN_EXE_cohabity");
     pub const CMD_STATUS: &str = "status";
+    pub const CMD_DIFF: &str = "diff";
     pub const CMD_CHECK: &str = "check";
     pub const CMD_APPLY: &str = "apply";
     pub const CMD_RESET: &str = "reset";
@@ -1384,72 +2376,128 @@ mod support {
         }
 
         pub fn run(&self, args: &[&str]) -> CommandResult {
-            self.run_with_state_dir(&self.state, args)
+            self.cmd(args).run()
         }
 
         pub fn must_run(&self, args: &[&str]) {
             let outcome = self.run(args);
-            assert_eq!(outcome.exit_code, 0, "setup run {args:?} failed");
+            assert_eq!(
+                outcome.exit_code, 0,
+                "setup run {args:?} failed (stdout={:?}, stderr={:?})",
+                outcome.stdout, outcome.stderr
+            );
         }
 
-        pub fn run_with_state_dir(&self, state_dir: &Path, args: &[&str]) -> CommandResult {
-            let mut cmd = Command::new(COHABITY_BIN);
-            cmd.arg("--home")
-                .arg(&self.home)
-                .arg("--manifest")
-                .arg(&self.manifest)
-                .arg("--state-dir")
-                .arg(state_dir)
-                .args(args);
-            exec_clean(&mut cmd)
+        pub fn cmd<'a>(&'a self, args: &'a [&'a str]) -> CmdBuilder<'a> {
+            CmdBuilder {
+                args,
+                cwd: &self.home,
+                home: &self.home,
+                home_flag: true,
+                home_env: false,
+                manifest_flag: Some(&self.manifest),
+                state_dir_flag: Some(&self.state),
+                extra_env: Vec::new(),
+            }
+        }
+    }
+
+    pub struct CmdBuilder<'a> {
+        args: &'a [&'a str],
+        cwd: &'a Path,
+        home: &'a Path,
+        home_flag: bool,
+        home_env: bool,
+        manifest_flag: Option<&'a Path>,
+        state_dir_flag: Option<&'a Path>,
+        extra_env: Vec<(&'a str, &'a str)>,
+    }
+
+    impl<'a> CmdBuilder<'a> {
+        pub const fn cwd(mut self, dir: &'a Path) -> Self {
+            self.cwd = dir;
+            self
         }
 
-        pub fn run_without_default_state(&self, args: &[&str]) -> CommandResult {
+        pub const fn state_dir(mut self, dir: &'a Path) -> Self {
+            self.state_dir_flag = Some(dir);
+            self
+        }
+
+        pub const fn no_state_dir(mut self) -> Self {
+            self.state_dir_flag = None;
+            self
+        }
+
+        pub const fn no_manifest(mut self) -> Self {
+            self.manifest_flag = None;
+            self
+        }
+
+        pub const fn home_env(mut self) -> Self {
+            self.home_flag = false;
+            self.home_env = true;
+            self
+        }
+
+        pub fn env(mut self, key: &'a str, value: &'a str) -> Self {
+            self.extra_env.push((key, value));
+            self
+        }
+
+        pub fn run(self) -> CommandResult {
             let mut cmd = Command::new(COHABITY_BIN);
             cmd.env_clear();
-            cmd.arg("--home")
-                .arg(&self.home)
-                .arg("--manifest")
-                .arg(&self.manifest)
-                .args(args);
-            exec_clean(&mut cmd)
-        }
-
-        pub fn run_custom_env(
-            &self,
-            extra_env: &BTreeMap<&str, &str>,
-            args: &[&str],
-        ) -> CommandResult {
-            let mut cmd = Command::new(COHABITY_BIN);
-            cmd.env_clear();
-            cmd.arg("--home")
-                .arg(&self.home)
-                .arg("--state-dir")
-                .arg(&self.state)
-                .args(args);
-            for (key, value) in extra_env {
+            cmd.current_dir(self.cwd);
+            if self.home_env {
+                cmd.env("HOME", self.home);
+            }
+            for (key, value) in self.extra_env {
                 cmd.env(key, value);
             }
-            exec_clean(&mut cmd)
-        }
-
-        pub fn run_without_manifest_or_state(
-            &self,
-            extra_env: &[(&str, &str)],
-            args: &[&str],
-        ) -> CommandResult {
-            let mut cmd = Command::new(COHABITY_BIN);
-            cmd.env_clear();
-            cmd.arg("--home")
-                .arg(&self.home)
-                .arg("--manifest")
-                .arg(&self.manifest)
-                .args(args);
-            for (key, value) in extra_env {
-                cmd.env(key, value);
+            let mut host_flags = Vec::new();
+            if self.home_flag {
+                host_flags.push(OsString::from("--home"));
+                host_flags.push(self.home.as_os_str().to_os_string());
             }
+            if let Some(manifest) = self.manifest_flag {
+                host_flags.push(OsString::from("--manifest"));
+                host_flags.push(manifest.as_os_str().to_os_string());
+            }
+            if let Some(state_dir) = self.state_dir_flag {
+                host_flags.push(OsString::from("--state-dir"));
+                host_flags.push(state_dir.as_os_str().to_os_string());
+            }
+            append_args_with_host_flags(&mut cmd, &host_flags, self.args);
             exec_clean(&mut cmd)
         }
+    }
+
+    fn append_args_with_host_flags(cmd: &mut Command, host_flags: &[OsString], args: &[&str]) {
+        let mut index = 0usize;
+        while index < args.len() {
+            let token = args[index];
+            if token == FLAG_FORMAT {
+                cmd.arg(token);
+                if let Some(value) = args.get(index + 1) {
+                    cmd.arg(value);
+                }
+                index += 2;
+                continue;
+            }
+            if token.starts_with("--format=")
+                || matches!(token, "-q" | "--quiet" | "-v" | "--verbose")
+            {
+                cmd.arg(token);
+                index += 1;
+                continue;
+            }
+            cmd.arg(token);
+            cmd.args(host_flags);
+            cmd.args(&args[index + 1..]);
+            return;
+        }
+        cmd.args(host_flags);
     }
 
     pub fn setup_ab_pair(
@@ -1457,14 +2505,15 @@ mod support {
         body_a: &str,
         rel_b: &str,
         body_b: &str,
-        remediation_command: Option<&str>,
+        remediation_command: Option<&[&str]>,
     ) -> Harness {
         let harness = Harness::new();
         let desired_a = harness.write_desired("a.json", body_a);
         let desired_b = harness.write_desired("b.json", body_b);
-        let remediation = remediation_command.unwrap_or("cohabity reset");
+        let remediation: Vec<&str> =
+            remediation_command.map_or_else(|| vec!["cohabity", "reset"], <[&str]>::to_vec);
         harness.write_manifest(&json!({
-            "version": 1,
+            "version": 2,
             "remediationCommand": remediation,
             "files": [
                 { "relPath": rel_a, "stateKey": "a", "desiredSourcePath": desired_a },
@@ -1481,7 +2530,7 @@ mod support {
     pub fn write_manifest_at(manifest_path: &Path, rel_path: &str, desired_path: &Path) {
         fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
         let payload = json!({
-            "version": 1,
+            "version": 2,
             "files": [{
                 "relPath": rel_path,
                 "stateKey": rel_path.replace('.', "_"),
@@ -1489,6 +2538,64 @@ mod support {
             }]
         });
         fs::write(manifest_path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+    }
+
+    pub fn run_contended_flock_sigint(extra_args: &[&str]) -> CommandResult {
+        let harness = Harness::new();
+        let desired = harness.write_desired("app.json", "{\"theme\":\"dark\"}\n");
+        harness.write_manifest(&json!({
+            "version": 2,
+            "files": [{ "relPath": "app.json", "stateKey": "app", "desiredSourcePath": desired }]
+        }));
+        fs::create_dir_all(&harness.state).unwrap();
+        fs::set_permissions(&harness.state, fs::Permissions::from_mode(0o700)).unwrap();
+        let lock_path = harness.state.join("lock");
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+        flock(&lock_file, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        let mut cmd = Command::new(COHABITY_BIN);
+        cmd.env_clear()
+            .current_dir(&harness.home)
+            .args(extra_args)
+            .arg(CMD_APPLY)
+            .arg("--home")
+            .arg(&harness.home)
+            .arg("--manifest")
+            .arg(&harness.manifest)
+            .arg("--state-dir")
+            .arg(&harness.state)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777) != 0o600 {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child exited unexpectedly before lock chmod"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for child to chmod contended lock file"
+            );
+            std::thread::sleep(Duration::from_millis(10)); // omni:ignore [sleep-in-tests] -- polling external child lock fchmod before blocking flock wait
+        }
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        kill_process(pid, Signal::INT).unwrap();
+        let output = child.wait_with_output().unwrap();
+        drop(lock_file);
+        CommandResult {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
     }
 
     pub fn run_parallel_applies(harness: &Harness, workers: usize) -> Vec<i32> {

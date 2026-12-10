@@ -1,179 +1,165 @@
-//! Retired orphan baseline reconciliation (partial-file metadata drop and whole-file retirement).
+//! Retired orphan baseline reconciliation into semantic [`PlanItem`]s.
 
-use crate::diff::diff_trees;
-use crate::domain::{
-    BackupWrite, BaselineMutation, BaselineRecord, CommitBatch, Manifest, OrphanLiveTarget,
-    TargetOp,
-};
+use crate::analysis::Policy;
+use crate::diff::diff_orphan_conflict;
+use crate::domain::{AliasMode, BaselineRecord};
 use crate::optic::OwnershipOptic;
 
-use super::batch::{LiveProjection, parse_and_project_live};
 use super::model::{
-    DriftDetail, LoadedSnapshot, OrphanEvaluation, OrphanOutcome, PlanCommand, PlanError,
+    BaselineAction, Change, ClassifiedOutcome, Condition, Drift, DropReason, LiveProjection,
+    OrphanLiveState, OrphanTargetInput, PlanAction, PlanItem, TargetAction, TargetId,
+    project_live_doc,
 };
 
-/// Result of evaluating all selected orphan baselines.
-pub(super) struct OrphanEvaluationBatch {
-    pub(super) evaluations: Vec<OrphanEvaluation>,
-    pub(super) saw_drift: bool,
-}
-
-/// Evaluates retired baseline records cleanly (drops partial metadata; retires/resets whole files).
+/// Evaluates selected retired baselines into command-free semantic [`PlanItem`]s.
 pub(super) fn evaluate_orphans(
-    manifest: &Manifest,
-    command: &PlanCommand,
-    orphans: &[&BaselineRecord],
-    snapshot: &LoadedSnapshot,
-    batch: &mut CommitBatch,
-) -> Result<OrphanEvaluationBatch, PlanError> {
-    let is_reset = matches!(command, PlanCommand::Reset { .. });
-    let mut evaluations = Vec::new();
-    let mut saw_drift = false;
-
-    for record in orphans {
-        if !command.selects_rel_path(&record.rel_path) {
-            continue;
-        }
-        let outcome = evaluate_single_orphan(manifest, is_reset, record, snapshot, batch)?;
-        if matches!(outcome, OrphanOutcome::Drift(_)) {
-            saw_drift = true;
-        }
-        evaluations.push(OrphanEvaluation {
-            rel_path: record.rel_path.clone(),
-            state_key: record.state_key.clone(),
-            outcome,
-        });
-    }
-
-    Ok(OrphanEvaluationBatch {
-        evaluations,
-        saw_drift,
-    })
+    policy: Policy,
+    inputs: Vec<OrphanTargetInput<'_>>,
+) -> Vec<PlanItem> {
+    inputs
+        .into_iter()
+        .map(|input| evaluate_single_orphan(policy, input))
+        .collect()
 }
 
-fn evaluate_single_orphan(
-    manifest: &Manifest,
-    is_reset: bool,
-    record: &BaselineRecord,
-    snapshot: &LoadedSnapshot,
-    batch: &mut CommitBatch,
-) -> Result<OrphanOutcome, PlanError> {
-    if !record.domain.is_whole_file() {
-        batch
-            .baseline_mutations
-            .push(BaselineMutation::Remove(record.state_key.clone()));
-        return Ok(OrphanOutcome::PartialRetired);
+fn evaluate_single_orphan(policy: Policy, input: OrphanTargetInput<'_>) -> PlanItem {
+    let record = input.record;
+    let outcome = classify_orphan(policy, record, input.live);
+    PlanItem {
+        target: TargetId {
+            path: record.rel_path.clone(),
+            key: record.state_key.clone(),
+            group: record.group.clone(),
+            retired: true,
+        },
+        condition: outcome.condition,
+        action: outcome.action,
     }
+}
 
-    let inspected = snapshot
-        .orphan_targets
-        .get(&record.rel_path)
-        .ok_or_else(|| {
-            PlanError::MissingSnapshotData(format!(
-                "missing live inspection for retired whole-file target `{}`",
-                record.rel_path.as_str()
-            ))
-        })?;
-
-    let OrphanLiveTarget::Regular { bytes, token } = inspected else {
-        batch
-            .baseline_mutations
-            .push(BaselineMutation::Remove(record.state_key.clone()));
-        return Ok(OrphanOutcome::AbsentOrSymlink);
+fn classify_orphan(
+    policy: Policy,
+    record: &BaselineRecord,
+    live: OrphanLiveState,
+) -> ClassifiedOutcome {
+    let doc = match live {
+        OrphanLiveState::PartialOrphan => {
+            return ClassifiedOutcome {
+                condition: Condition::Pending(Change::DropBaseline(DropReason::PartialOrphan)),
+                action: PlanAction::Baseline(BaselineAction::remove(record.state_key.clone())),
+            };
+        }
+        OrphanLiveState::AbsentOrSymlink => {
+            return ClassifiedOutcome {
+                condition: Condition::Pending(Change::DropBaseline(DropReason::AbsentOrSymlink)),
+                action: PlanAction::Baseline(BaselineAction::remove(record.state_key.clone())),
+            };
+        }
+        OrphanLiveState::Regular { doc } => doc,
     };
 
     let optic = OwnershipOptic::from_domain(&record.domain);
-    let live_projection = match parse_and_project_live(record.format, bytes, &optic) {
+    let live_projection = match project_live_doc(doc, &optic) {
         LiveProjection::Ready { projection, .. } => projection,
-        LiveProjection::Drift { detail, .. } => {
-            return Ok(handle_drifted_orphan(
-                manifest, is_reset, record, detail, bytes, token, batch,
-            ));
+        LiveProjection::Drifted { drift, .. } => {
+            return drifted_orphan(policy, record, drift);
         }
     };
-
-    let base_projection = if record.domain.alias_mode() == crate::domain::AliasMode::Protojson {
-        optic
-            .get(&record.base_projection)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| record.base_projection.clone())
-    } else {
-        record.base_projection.clone()
+    let canonical_base = match record.domain.alias_mode() {
+        AliasMode::None => Some(record.base_projection.clone()),
+        AliasMode::Protojson => optic.get(&record.base_projection).ok().flatten(),
     };
 
-    if live_projection == base_projection {
-        batch.target_ops.push(TargetOp::UnlinkRegular {
-            rel_path: record.rel_path.clone(),
-            expected: token.clone(),
-            backup: None,
-        });
-        batch
-            .baseline_mutations
-            .push(BaselineMutation::Remove(record.state_key.clone()));
-        return Ok(if is_reset {
-            OrphanOutcome::Reset { backed_up: false }
-        } else {
-            OrphanOutcome::CleanWholeFile
-        });
+    if canonical_base.is_some() && live_projection == canonical_base {
+        return ClassifiedOutcome {
+            condition: Condition::Pending(Change::Unlink),
+            action: PlanAction::Target {
+                op: TargetAction::UnlinkRegular { backup: false },
+                baseline: Some(BaselineAction::remove(record.state_key.clone())),
+            },
+        };
     }
 
-    let diffs = diff_trees(&record.base_projection, &live_projection);
-    Ok(handle_drifted_orphan(
-        manifest,
-        is_reset,
-        record,
-        DriftDetail::Structural(diffs),
-        bytes,
-        token,
-        batch,
-    ))
+    let conflict = diff_orphan_conflict(canonical_base.as_ref(), live_projection.as_ref());
+    drifted_orphan(policy, record, Drift::Structural(conflict))
 }
 
-fn handle_drifted_orphan(
-    manifest: &Manifest,
-    is_reset: bool,
-    record: &BaselineRecord,
-    detail: DriftDetail,
-    live_bytes: &[u8],
-    token: &crate::domain::FileToken,
-    batch: &mut CommitBatch,
-) -> OrphanOutcome {
-    if !is_reset {
-        return OrphanOutcome::Drift(detail);
+fn drifted_orphan(policy: Policy, record: &BaselineRecord, drift: Drift) -> ClassifiedOutcome {
+    let action = match policy {
+        Policy::Converge => PlanAction::Blocked,
+        Policy::Force => PlanAction::Target {
+            op: TargetAction::UnlinkRegular { backup: true },
+            baseline: Some(BaselineAction::remove(record.state_key.clone())),
+        },
+    };
+    ClassifiedOutcome {
+        condition: Condition::Drifted(drift),
+        action,
     }
-    batch.target_ops.push(TargetOp::UnlinkRegular {
-        rel_path: record.rel_path.clone(),
-        expected: token.clone(),
-        backup: Some(BackupWrite {
-            suffix: manifest.backup_suffix().clone(),
-            content_bytes: live_bytes.to_vec(),
-        }),
-    });
-    batch
-        .baseline_mutations
-        .push(BaselineMutation::Remove(record.state_key.clone()));
-    OrphanOutcome::Reset { backed_up: true }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
 
     use super::*;
-    use crate::codec;
+    use crate::analysis::{BaselineIndex, Manifest};
     use crate::domain::{
-        AliasMode, BackupSuffix, ConfigFormat, DevIno, FileToken, GuardedPath, PhysicalTargetKey,
-        RelPath, ResolvedTargetLocation, StateKey, TargetDomain,
+        AliasMode, ConfigFormat, GuardedPath, IntVal, ManifestSettings, RelPath, StateKey,
+        TargetDomain, Val,
     };
-    use crate::plan::model::{NonEmptyRelPaths, PlanOutcome, PlanRequest, ResetScope};
+    use crate::plan::{Plan, ReconcileInputs, Verdict, plan_reconciliation};
+
+    const RETIRED_TOML: &str = "old.toml";
+
+    fn map_of(entries: Vec<(&str, Val)>) -> Val {
+        Val::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+        )
+    }
+
+    fn whole_domain() -> TargetDomain {
+        TargetDomain::new(vec![GuardedPath::root()], Vec::new(), AliasMode::None).unwrap()
+    }
+
+    fn baseline_record(
+        rel: &str,
+        key: &str,
+        format: ConfigFormat,
+        domain: TargetDomain,
+        base_projection: Val,
+    ) -> BaselineRecord {
+        BaselineRecord {
+            rel_path: RelPath::parse(rel).unwrap(),
+            state_key: StateKey::parse(key).unwrap(),
+            group: None,
+            format,
+            domain,
+            base_projection,
+        }
+    }
+
+    fn run_orphan(policy: Policy, record: &BaselineRecord, live: OrphanLiveState) -> Plan {
+        let manifest = Manifest::validate_parts(ManifestSettings::default(), Vec::new()).unwrap();
+        let index = BaselineIndex::new(&manifest, [record.clone()]).unwrap();
+        plan_reconciliation(
+            policy,
+            &index,
+            ReconcileInputs {
+                active: Vec::new(),
+                orphans: vec![OrphanTargetInput { record, live }],
+            },
+        )
+    }
 
     #[test]
-    fn partial_orphan_drops_metadata_only_and_keeps_live_file_untouched() {
+    fn partial_orphan_drops_metadata_only_as_housekeeping() {
         let partial_domain = TargetDomain::new(
             vec![GuardedPath::parse("/userSettings").unwrap()],
-            vec![],
+            Vec::new(),
             AliasMode::None,
         )
         .unwrap();
@@ -182,279 +168,97 @@ mod tests {
             "retired-partial",
             ConfigFormat::Json,
             partial_domain,
-            r#"{"userSettings":{"a":1}}"#,
+            map_of(vec![(
+                "userSettings",
+                map_of(vec![("a", Val::Int(IntVal::from_i64(1)))]),
+            )]),
         );
-        let mut snapshot = base_snapshot(record, None);
-        snapshot.orphan_targets.clear();
 
-        let PlanOutcome::Commit { report, batch } =
-            crate::plan::plan_reconciliation(&empty_manifest(), &apply_req(), &snapshot).unwrap()
-        else {
-            panic!("expected commit outcome");
-        };
-        assert_eq!(report.orphans[0].outcome, OrphanOutcome::PartialRetired);
-        assert_eq!(batch.target_ops, Vec::new());
+        let plan = run_orphan(Policy::Converge, &record, OrphanLiveState::PartialOrphan);
+        assert_eq!(plan.summary().verdict, Verdict::Housekeeping);
         assert_eq!(
-            batch.baseline_mutations,
-            vec![BaselineMutation::Remove(
-                StateKey::parse("retired-partial").unwrap()
-            )]
+            plan.items[0].condition,
+            Condition::Pending(Change::DropBaseline(DropReason::PartialOrphan))
         );
+        assert!(matches!(plan.items[0].action, PlanAction::Baseline(_)));
     }
 
     #[test]
-    fn absent_or_symlink_whole_file_orphan_exits_zero_on_check_and_drops_baseline() {
+    fn absent_or_symlink_whole_file_orphan_drops_baseline_without_target_op() {
         let record = baseline_record(
-            "old.json",
-            "old",
-            ConfigFormat::Json,
-            whole_domain(),
-            r#"{"a":1}"#,
-        );
-        let snapshot = base_snapshot(record, Some(OrphanLiveTarget::AbsentOrSymlink));
-
-        let PlanOutcome::ReadOnly(check_report) =
-            crate::plan::plan_reconciliation(&empty_manifest(), &check_req(), &snapshot).unwrap()
-        else {
-            panic!("expected check read-only report");
-        };
-        let PlanOutcome::Commit { batch, .. } =
-            crate::plan::plan_reconciliation(&empty_manifest(), &apply_req(), &snapshot).unwrap()
-        else {
-            panic!("expected apply commit");
-        };
-
-        assert_eq!(check_report.exit_code, crate::domain::ExitCode::Clean);
-        assert_eq!(
-            check_report.orphans[0].outcome,
-            OrphanOutcome::AbsentOrSymlink
-        );
-        assert_eq!(batch.target_ops, Vec::new());
-        assert_eq!(
-            batch.baseline_mutations,
-            vec![BaselineMutation::Remove(StateKey::parse("old").unwrap())]
-        );
-    }
-
-    #[test]
-    fn clean_whole_file_orphan_unlinks_and_drifted_or_zero_byte_requires_reset() {
-        let record = baseline_record(
-            "old.toml",
-            "old-toml",
+            RETIRED_TOML,
+            "retired-toml",
             ConfigFormat::Toml,
             whole_domain(),
-            "k = 1\n",
-        );
-        let clean_snapshot = base_snapshot(
-            record.clone(),
-            Some(OrphanLiveTarget::Regular {
-                bytes: b"k = 1\n".to_vec(),
-                token: dummy_token(1),
-            }),
-        );
-        let zero_snapshot = base_snapshot(
-            record,
-            Some(OrphanLiveTarget::Regular {
-                bytes: Vec::new(),
-                token: dummy_token(2),
-            }),
+            map_of(vec![("k", Val::Int(IntVal::from_i64(1)))]),
         );
 
-        let PlanOutcome::Commit {
-            report: clean_report,
-            batch: clean_batch,
-        } = crate::plan::plan_reconciliation(&empty_manifest(), &apply_req(), &clean_snapshot)
-            .unwrap()
-        else {
-            panic!("expected clean orphan unlink commit");
-        };
-        let PlanOutcome::HaltedDrift(halted) =
-            crate::plan::plan_reconciliation(&empty_manifest(), &apply_req(), &zero_snapshot)
-                .unwrap()
-        else {
-            panic!("expected 0-byte orphan drift halt");
-        };
-        let PlanOutcome::Commit {
-            report: reset_report,
-            batch: reset_batch,
-        } = crate::plan::plan_reconciliation(
-            &empty_manifest(),
-            &targeted_reset_req("old.toml"),
-            &zero_snapshot,
-        )
-        .unwrap()
-        else {
-            panic!("expected targeted orphan reset commit");
-        };
-
+        let plan = run_orphan(Policy::Converge, &record, OrphanLiveState::AbsentOrSymlink);
+        assert_eq!(plan.summary().verdict, Verdict::Housekeeping);
         assert_eq!(
-            clean_report.orphans[0].outcome,
-            OrphanOutcome::CleanWholeFile
+            plan.items[0].condition,
+            Condition::Pending(Change::DropBaseline(DropReason::AbsentOrSymlink))
         );
-        assert!(matches!(
-            clean_batch.target_ops[0],
-            TargetOp::UnlinkRegular { backup: None, .. }
-        ));
-        assert!(matches!(
-            halted.orphans[0].outcome,
-            OrphanOutcome::Drift(DriftDetail::Structural(_))
-        ));
-        assert!(matches!(
-            (&reset_report.orphans[0].outcome, &reset_batch.target_ops[0]),
-            (
-                OrphanOutcome::Reset { backed_up: true },
-                TargetOp::UnlinkRegular {
-                    backup: Some(_),
-                    ..
-                }
-            )
-        ));
+        assert!(matches!(plan.items[0].action, PlanAction::Baseline(_)));
     }
 
     #[test]
-    fn protojson_whole_file_orphan_respects_aliases_and_flags_ambiguity() {
-        let domain = TargetDomain::new(
-            vec![GuardedPath::parse("").unwrap()],
-            vec![],
-            AliasMode::Protojson,
-        )
-        .unwrap();
+    fn clean_whole_file_orphan_unlinks_without_backup_and_drifted_orphan_backs_up_on_force() {
+        let base = map_of(vec![("k", Val::Int(IntVal::from_i64(1)))]);
         let record = baseline_record(
-            "cfg.json",
-            "cfg",
-            ConfigFormat::Json,
-            domain,
-            r#"{"autoCompact":false}"#,
+            RETIRED_TOML,
+            "retired-toml",
+            ConfigFormat::Toml,
+            whole_domain(),
+            base.clone(),
         );
-        let alias_clean = base_snapshot(
-            record.clone(),
-            Some(OrphanLiveTarget::Regular {
-                bytes: br#"{"auto_compact":false}"#.to_vec(),
-                token: dummy_token(3),
-            }),
+        let drifted = map_of(vec![("k", Val::Int(IntVal::from_i64(2)))]);
+
+        let clean = run_orphan(
+            Policy::Converge,
+            &record,
+            OrphanLiveState::Regular { doc: Ok(base) },
         );
-        let alias_conflict = base_snapshot(
-            record,
-            Some(OrphanLiveTarget::Regular {
-                bytes: br#"{"autoCompact":false,"auto_compact":true}"#.to_vec(),
-                token: dummy_token(4),
-            }),
+        let blocked = run_orphan(
+            Policy::Converge,
+            &record,
+            OrphanLiveState::Regular {
+                doc: Ok(drifted.clone()),
+            },
+        );
+        let forced = run_orphan(
+            Policy::Force,
+            &record,
+            OrphanLiveState::Regular { doc: Ok(drifted) },
         );
 
-        let clean = crate::plan::plan_reconciliation(&empty_manifest(), &apply_req(), &alias_clean)
-            .unwrap();
-        let conflict =
-            crate::plan::plan_reconciliation(&empty_manifest(), &apply_req(), &alias_conflict)
-                .unwrap();
+        assert_eq!(clean.items[0].condition, Condition::Pending(Change::Unlink));
+        assert!(!clean.items[0].action.needs_backup());
+        assert!(!blocked.is_committable());
+        assert!(forced.items[0].action.needs_backup());
+    }
+
+    #[test]
+    fn unparseable_whole_file_orphan_is_drifted_and_backs_up_on_force() {
+        let record = baseline_record(
+            RETIRED_TOML,
+            "retired-toml",
+            ConfigFormat::Toml,
+            whole_domain(),
+            Val::Map(BTreeMap::new()),
+        );
+        let broken = OrphanLiveState::Regular {
+            doc: Err("invalid TOML".to_owned()),
+        };
+
+        let blocked = run_orphan(Policy::Converge, &record, broken.clone());
+        let forced = run_orphan(Policy::Force, &record, broken);
 
         assert!(matches!(
-            clean,
-            PlanOutcome::Commit { ref report, .. } if report.orphans[0].outcome == OrphanOutcome::CleanWholeFile
+            blocked.items[0].condition,
+            Condition::Drifted(Drift::ParseError(_))
         ));
-        assert!(matches!(
-            conflict,
-            PlanOutcome::HaltedDrift(ref report)
-                if matches!(report.orphans[0].outcome, OrphanOutcome::Drift(DriftDetail::AmbiguousAlias(_)))
-        ));
-    }
-
-    fn empty_manifest() -> Manifest {
-        Manifest::new(
-            None,
-            BackupSuffix::default(),
-            vec![],
-            "cohabity reset".to_owned(),
-            vec![],
-        )
-        .unwrap()
-    }
-
-    fn whole_domain() -> TargetDomain {
-        TargetDomain::new(
-            vec![GuardedPath::parse("").unwrap()],
-            vec![],
-            AliasMode::None,
-        )
-        .unwrap()
-    }
-
-    fn dummy_token(seed: u8) -> FileToken {
-        FileToken {
-            dev_ino: DevIno { dev: 1, ino: 2 },
-            sha256: [seed; 32],
-        }
-    }
-
-    fn baseline_record(
-        rel: &str,
-        key: &str,
-        format: ConfigFormat,
-        domain: TargetDomain,
-        raw: &str,
-    ) -> BaselineRecord {
-        let base_projection = codec::parse(format, raw).unwrap();
-        BaselineRecord {
-            rel_path: RelPath::parse(rel).unwrap(),
-            state_key: StateKey::parse(key).unwrap(),
-            format,
-            domain,
-            base_projection,
-        }
-    }
-
-    fn base_snapshot(record: BaselineRecord, live: Option<OrphanLiveTarget>) -> LoadedSnapshot {
-        let rel = record.rel_path.clone();
-        let key = record.state_key.clone();
-        let mut orphan_targets = BTreeMap::new();
-        if let Some(target) = live {
-            orphan_targets.insert(rel.clone(), target);
-        }
-        let target_locations = BTreeMap::from([(
-            rel.clone(),
-            ResolvedTargetLocation {
-                physical: PhysicalTargetKey {
-                    anchor: DevIno { dev: 1, ino: 1 },
-                    tail: rel.clone(),
-                },
-                resolved_rel: rel,
-            },
-        )]);
-        LoadedSnapshot {
-            desired_sources: BTreeMap::new(),
-            live_targets: BTreeMap::new(),
-            orphan_targets,
-            target_locations,
-            baselines: BTreeMap::from([(key, record)]),
-            state_dir_under_home: None,
-        }
-    }
-
-    fn apply_req() -> PlanRequest {
-        PlanRequest {
-            command: PlanCommand::Apply { dry_run: false },
-            home_dir: PathBuf::from("/tmp/home"),
-            state_dir: PathBuf::from("/tmp/state"),
-        }
-    }
-
-    fn check_req() -> PlanRequest {
-        PlanRequest {
-            command: PlanCommand::Check,
-            home_dir: PathBuf::from("/tmp/home"),
-            state_dir: PathBuf::from("/tmp/state"),
-        }
-    }
-
-    fn targeted_reset_req(target: &str) -> PlanRequest {
-        PlanRequest {
-            command: PlanCommand::Reset {
-                dry_run: false,
-                scope: ResetScope::Targets(
-                    NonEmptyRelPaths::from_vec(vec![RelPath::parse(target).unwrap()]).unwrap(),
-                ),
-            },
-            home_dir: PathBuf::from("/tmp/home"),
-            state_dir: PathBuf::from("/tmp/state"),
-        }
+        assert!(!blocked.is_committable());
+        assert!(forced.items[0].action.needs_backup());
     }
 }

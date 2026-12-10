@@ -10,8 +10,8 @@ use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{Mode, OFlags, Stat, fstat, mkdirat, open, openat};
 
 use crate::domain::{
-    AbsDir, DevIno, FileToken, InspectedTarget, ObservedMode, OrphanLiveTarget, PhysicalTargetKey,
-    RelPath, ResolvedTargetLocation, RetireSymlinkPrefix,
+    AbsDir, DevIno, ObservedMode, PathMatchMode, PhysicalTargetKey, RelPath,
+    ResolvedTargetLocation, RetireSymlinkPrefix, TargetSelector, ValidationError,
 };
 
 use super::io::{
@@ -20,7 +20,7 @@ use super::io::{
     readlink_target_string, rustix_mode, sha256_bytes, stat_dev_ino, statat_optional,
     verify_uid_when_root,
 };
-use super::txn::IoFault;
+use super::txn::{FileToken, InspectedTarget, IoFault, OrphanLiveTarget};
 
 const MAX_ANCESTOR_SYMLINK_HOPS: usize = 16;
 const MAX_MKDIR_EEXIST_RETRIES: usize = 8;
@@ -119,6 +119,38 @@ impl ConfinedHome {
     #[must_use]
     pub fn canonical_home(&self) -> &Path {
         self.canonical_home.as_path()
+    }
+
+    /// Resolves a lexically normalized absolute path into a home-confined [`TargetSelector`],
+    /// accounting for verified macOS `/var`/`/tmp` root aliases cached at [`Self::open`].
+    pub fn resolve_path_selector(
+        &self,
+        normalized: &Path,
+        match_mode: PathMatchMode,
+    ) -> Result<TargetSelector, ValidationError> {
+        let raw_home_alias = self.normalize_macos_alias(self.raw_home());
+        let home_roots = self.home_roots_with(raw_home_alias.as_deref());
+        match TargetSelector::from_absolute_path(normalized, match_mode, &home_roots) {
+            Ok(selector) => Ok(selector),
+            Err(primary_error) => match self.normalize_macos_alias(normalized) {
+                Some(alias_path) => {
+                    match TargetSelector::from_absolute_path(&alias_path, match_mode, &home_roots) {
+                        Ok(selector) => Ok(selector),
+                        Err(alias_error) => {
+                            if home_roots
+                                .iter()
+                                .any(|root| alias_path.strip_prefix(root).is_ok())
+                            {
+                                Err(alias_error)
+                            } else {
+                                Err(primary_error)
+                            }
+                        }
+                    }
+                }
+                None => Err(primary_error),
+            },
+        }
     }
 
     /// Classifies `<stateDir>` lexically without dereferencing symlinks and forbids `<stateDir>`
@@ -222,6 +254,18 @@ impl ConfinedHome {
                 })
             },
         )
+    }
+
+    /// Resolves only the physical and symlink-resolved target location beneath `self` without opening the leaf.
+    pub fn resolve_target_location(
+        &self,
+        rel_path: &RelPath,
+    ) -> Result<ResolvedTargetLocation, IoFault> {
+        match traverse_read_only_target(self, rel_path)? {
+            ReadOnlyParent::MissingParent(location) | ReadOnlyParent::Found { location, .. } => {
+                Ok(location)
+            }
+        }
     }
 
     #[must_use]

@@ -9,7 +9,7 @@ use rustix::fs::{
     AtFlags, Dir, FlockOperation, Mode, OFlags, flock, fstat, openat, renameat, unlinkat,
 };
 
-use crate::domain::{BaselineMutation, BaselineWrite, Cancel, CommitBatch, DevIno, StateKey};
+use crate::domain::{Cancel, DevIno, StateKey};
 
 use super::confinement::{
     ConfinedHome, PRIVATE_DIR_MODE, StateDirLocation, enforce_private_dir_mode,
@@ -24,7 +24,10 @@ use super::io::{
 use super::staging::{
     COHABITY_TMP_PREFIX, StagedTempFile, stage_and_commit_target_ops, write_staged_temp_file,
 };
-use super::txn::{CommitFailure, IoFault, TxnError};
+use super::txn::{
+    BaselineMutation, BaselineProgress, BaselineWrite, CommitBatch, CommitFailure, IoFault,
+    RemovalOutcome, RemoveFailurePoint, TxnError, UpsertFailurePoint,
+};
 
 const BASELINES_DIR_NAME: &str = "baselines";
 const STATE_BASELINES_SUBPATH: &str = "`<stateDir>/baselines`";
@@ -162,8 +165,19 @@ impl<'home> LockedTxnStore<'home> {
                 &upsert.encoded_bytes,
                 PRIVATE_FILE_MODE,
                 &final_name,
-            )?;
-            staged_upserts.push(StagedBaseline { final_name, staged });
+            )
+            .map_err(|fault| {
+                fail_upsert_phase(
+                    BTreeSet::new(),
+                    UpsertFailurePoint::Key(upsert.state_key.clone()),
+                    fault,
+                )
+            })?;
+            staged_upserts.push(StagedBaseline {
+                state_key: &upsert.state_key,
+                final_name,
+                staged,
+            });
         }
 
         if cancel_policy == PhaseACancelPolicy::Cancellable {
@@ -172,38 +186,75 @@ impl<'home> LockedTxnStore<'home> {
 
         // Phase B1: atomically rename staged baselines in reverse-topological safety order so
         // chain renames preserve superseded keys until downstream replacements are in place.
+        let mut upserted = BTreeSet::new();
         let mut upserted_dev_inos = BTreeSet::new();
         for mut entry in staged_upserts {
-            renameat(
+            if let Err(error) = renameat(
                 self.baselines_dir_fd.as_ref(),
                 entry.staged.guard.temp_name(),
                 self.baselines_dir_fd.as_ref(),
                 &entry.final_name,
-            )
-            .map_err(|error| {
-                IoFault::new(format!(
-                    "cannot persist baseline `{}`: {error}",
-                    entry.final_name
-                ))
-            })?;
+            ) {
+                return Err(fail_upsert_phase(
+                    upserted,
+                    UpsertFailurePoint::Key(entry.state_key.clone()),
+                    IoFault::new(format!(
+                        "cannot persist baseline `{}`: {error}",
+                        entry.final_name
+                    )),
+                ));
+            }
             entry.staged.guard.disarm();
+            upserted.insert(entry.state_key.clone());
             upserted_dev_inos.insert(entry.staged.dev_ino);
         }
-        if !ordered_plan.upserts.is_empty() {
-            fsync_fd(self.baselines_dir_fd.as_fd(), BASELINES_DIR_NAME)?;
+        if !ordered_plan.upserts.is_empty()
+            && let Err(fault) = fsync_fd(self.baselines_dir_fd.as_fd(), BASELINES_DIR_NAME)
+        {
+            return Err(fail_upsert_phase(
+                upserted,
+                UpsertFailurePoint::DirFsync,
+                fault,
+            ));
         }
 
         // Phase B2: remove superseded baseline keys (including pre-existing case-differing keys
         // reclaimed from unselected partial-file orphans on case-sensitive filesystems).
         let all_removals = self.collect_phase_b2_removals(&ordered_plan);
-        let mut unlinked_any = false;
-        for removed_key in all_removals {
-            if self.remove_single_baseline(removed_key, &upserted_dev_inos)? {
-                unlinked_any = true;
+        let mut removals = BTreeMap::new();
+        for (index, &removed_key) in all_removals.iter().enumerate() {
+            match self.remove_single_baseline(removed_key, &upserted_dev_inos) {
+                Ok(outcome) => {
+                    removals.insert(removed_key.clone(), outcome);
+                }
+                Err(fault) => {
+                    let pending_removals = all_removals[index..]
+                        .iter()
+                        .map(|key| (*key).clone())
+                        .collect();
+                    return Err(fail_remove_phase(
+                        upserted,
+                        removals,
+                        pending_removals,
+                        RemoveFailurePoint::Key(removed_key.clone()),
+                        fault,
+                    ));
+                }
             }
         }
-        if unlinked_any {
-            fsync_fd(self.baselines_dir_fd.as_fd(), BASELINES_DIR_NAME)?;
+        let unlinked_any = removals
+            .values()
+            .any(|outcome| *outcome == RemovalOutcome::Unlinked);
+        if unlinked_any
+            && let Err(fault) = fsync_fd(self.baselines_dir_fd.as_fd(), BASELINES_DIR_NAME)
+        {
+            return Err(fail_remove_phase(
+                upserted,
+                removals,
+                BTreeSet::new(),
+                RemoveFailurePoint::DirFsync,
+                fault,
+            ));
         }
 
         Ok(())
@@ -235,15 +286,15 @@ impl<'home> LockedTxnStore<'home> {
         &self,
         removed_key: &StateKey,
         upserted_dev_inos: &BTreeSet<DevIno>,
-    ) -> Result<bool, IoFault> {
+    ) -> Result<RemovalOutcome, IoFault> {
         let target_name = baseline_filename(removed_key);
         let Some(existing_stat) =
             statat_optional(self.baselines_dir_fd.as_ref(), &target_name, &target_name)?
         else {
-            return Ok(false);
+            return Ok(RemovalOutcome::Skipped);
         };
         if upserted_dev_inos.contains(&stat_dev_ino(&existing_stat)) {
-            return Ok(false);
+            return Ok(RemovalOutcome::Skipped);
         }
         if !is_regular_stat(&existing_stat) {
             return Err(IoFault::new(format!(
@@ -259,7 +310,7 @@ impl<'home> LockedTxnStore<'home> {
         .map_err(|error| {
             IoFault::new(format!("cannot remove baseline `{target_name}`: {error}"))
         })?;
-        Ok(true)
+        Ok(RemovalOutcome::Unlinked)
     }
 }
 
@@ -347,9 +398,42 @@ enum VisitState {
     Done,
 }
 
-struct StagedBaseline {
+struct StagedBaseline<'batch> {
+    state_key: &'batch StateKey,
     final_name: String,
     staged: StagedTempFile,
+}
+
+fn fail_upsert_phase(
+    upserted: BTreeSet<StateKey>,
+    failed_at: UpsertFailurePoint,
+    fault: IoFault,
+) -> CommitFailure {
+    CommitFailure::Baselines {
+        progress: Box::new(BaselineProgress::UpsertPhase {
+            upserted,
+            failed_at,
+        }),
+        fault,
+    }
+}
+
+fn fail_remove_phase(
+    upserted: BTreeSet<StateKey>,
+    removals: BTreeMap<StateKey, RemovalOutcome>,
+    pending_removals: BTreeSet<StateKey>,
+    failed_at: RemoveFailurePoint,
+    fault: IoFault,
+) -> CommitFailure {
+    CommitFailure::Baselines {
+        progress: Box::new(BaselineProgress::RemovePhase {
+            upserted,
+            removals,
+            pending_removals,
+            failed_at,
+        }),
+        fault,
+    }
 }
 
 fn open_and_lock_file(state_fd: BorrowedFd<'_>, cancel: &dyn Cancel) -> Result<OwnedFd, TxnError> {

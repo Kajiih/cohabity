@@ -1,19 +1,21 @@
-//! Strict `manifest.json` (`version = 1`) schema parser and validator.
+//! Strict `manifest.json` (`version = 2`) schema parser accumulating every schema diagnostic.
+//!
+//! The parser owns per-field syntax only. Cross-entry rules (unique paths and keys, overlaps,
+//! backups, `<stateDir>`) belong to static analysis, which consumes [`ManifestDraft`].
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::domain::{
-    AliasMode, BackupSuffix, ConfigFormat, DesiredSourcePath, FileMode, GuardedPath, Manifest,
-    ManifestFile, RelPath, RetireSymlinkPrefix, RuntimePath, StateDirPath, StateKey, TargetDomain,
-    Val,
+    AliasMode, BackupSuffix, ConfigFormat, DesiredSourcePath, Diagnostic, DiagnosticCode,
+    DiagnosticSubject, FileMode, GroupName, GuardedPath, ManifestFile, ManifestSettings,
+    PointerBuilder, RelPath, RemediationArgv, RetireSymlinkPrefix, RuntimePath, StateDirSpec,
+    StateKey, TargetDomain, Val,
 };
 
-use super::CodecError;
-use super::json;
+use super::{json, map_optional_string, map_require_string_array, map_required_string};
 
-const MANIFEST_VERSION: i128 = 1;
-const DEFAULT_MODE_BITS: u32 = 0o600;
-const DEFAULT_REMEDIATION_COMMAND: &str = "cohabity reset";
+const MANIFEST_VERSION: i128 = 2;
 const MANIFEST_CONTEXT: &str = "manifest";
 const FIELD_VERSION: &str = "version";
 const FIELD_STATE_DIR: &str = "stateDir";
@@ -21,309 +23,525 @@ const FIELD_BACKUP_SUFFIX: &str = "backupSuffix";
 const FIELD_RETIRE_PREFIXES: &str = "retireSymlinkPrefixes";
 const FIELD_REMEDIATION_CMD: &str = "remediationCommand";
 const FIELD_FILES: &str = "files";
+/// Manifest entry field holding the home-relative target path (`relPath`).
+pub const FIELD_REL_PATH: &str = "relPath";
+/// Manifest entry field holding the baseline state key (`stateKey`).
+pub const FIELD_STATE_KEY: &str = "stateKey";
+const FIELD_GROUP: &str = "group";
+const FIELD_FORMAT: &str = "format";
+const FIELD_MODE: &str = "mode";
+const FIELD_CREATE_IF_MISSING: &str = "createIfMissing";
+const FIELD_ALIAS_MODE: &str = "aliasMode";
+const FIELD_GUARDED_PATHS: &str = "guardedPaths";
+const FIELD_RUNTIME_PATHS: &str = "runtimePaths";
+const FIELD_DESIRED_SOURCE_PATH: &str = "desiredSourcePath";
+const ALLOWED_ROOT_FIELDS: &[&str] = &[
+    FIELD_VERSION,
+    FIELD_STATE_DIR,
+    FIELD_BACKUP_SUFFIX,
+    FIELD_RETIRE_PREFIXES,
+    FIELD_REMEDIATION_CMD,
+    FIELD_FILES,
+];
+const ALLOWED_FILE_FIELDS: &[&str] = &[
+    FIELD_REL_PATH,
+    FIELD_STATE_KEY,
+    FIELD_GROUP,
+    FIELD_FORMAT,
+    FIELD_MODE,
+    FIELD_CREATE_IF_MISSING,
+    FIELD_ALIAS_MODE,
+    FIELD_GUARDED_PATHS,
+    FIELD_RUNTIME_PATHS,
+    FIELD_DESIRED_SOURCE_PATH,
+];
 
-/// Parses strict JSON text into a validated domain [`Manifest`].
-pub fn parse_manifest(raw: &str) -> Result<Manifest, CodecError> {
-    let root_val = json::parse(raw)
-        .map_err(|error| CodecError::Manifest(format!("invalid manifest JSON: {error}")))?;
-    let Val::Map(entries) = root_val else {
-        return Err(CodecError::Manifest(
-            "manifest root must be a JSON object".to_owned(),
-        ));
-    };
+/// Builds the canonical RFC 6901 pointer `/files/<index>/<field>`.
+#[must_use]
+pub fn manifest_entry_pointer(index: usize, field: &str) -> String {
+    PointerBuilder::root()
+        .child(FIELD_FILES)
+        .child_index(index)
+        .child(field)
+        .into_string()
+}
 
-    reject_unknown_keys(
-        &entries,
-        &[
-            FIELD_VERSION,
-            FIELD_STATE_DIR,
-            FIELD_BACKUP_SUFFIX,
-            FIELD_RETIRE_PREFIXES,
-            FIELD_REMEDIATION_CMD,
-            FIELD_FILES,
-        ],
-        "manifest root",
-    )?;
+/// One schema-valid `files[]` entry and its manifest index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedFile {
+    /// Zero-based index into `manifest.files`.
+    pub index: usize,
+    /// Parsed entry.
+    pub file: ManifestFile,
+}
 
-    validate_version(&entries)?;
-    let state_dir = optional_string(&entries, FIELD_STATE_DIR, MANIFEST_CONTEXT)?
-        .map(StateDirPath::parse)
-        .transpose()
-        .map_err(|error| CodecError::Manifest(error.to_string()))?;
+/// Three-state parse outcome for the optional root `stateDir` field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedStateDir {
+    /// `stateDir` failed schema validation (diagnostic already recorded).
+    Invalid,
+    /// `stateDir` was validly omitted from the manifest.
+    Unset,
+    /// `stateDir` was present and valid.
+    Set(StateDirSpec),
+}
 
-    let backup_suffix = match optional_string(&entries, FIELD_BACKUP_SUFFIX, MANIFEST_CONTEXT)? {
-        Some(text) => {
-            BackupSuffix::parse(text).map_err(|error| CodecError::Manifest(error.to_string()))?
+impl ParsedStateDir {
+    /// Returns the parsed specification when present and valid.
+    #[must_use]
+    pub const fn as_spec(&self) -> Option<&StateDirSpec> {
+        match self {
+            Self::Set(spec) => Some(spec),
+            Self::Invalid | Self::Unset => None,
         }
-        None => BackupSuffix::default(),
+    }
+}
+
+/// Consumed components of a [`ManifestDraft`] produced atomically by [`ManifestDraft::into_parts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestDraftParts {
+    /// Complete root settings when every root setting parsed cleanly.
+    pub settings: Option<ManifestSettings>,
+    /// Schema-valid `files[]` entries in manifest order.
+    pub files: Vec<IndexedFile>,
+    /// Every schema diagnostic, in document order.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Schema-level parse of a manifest: independent valid root fields plus every schema diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestDraft {
+    /// Parsed `stateDir` distinguishing validly omitted from invalid.
+    pub state_dir: ParsedStateDir,
+    /// Parsed `backupSuffix` (`None` when invalid; defaulted when validly omitted).
+    pub backup_suffix: Option<BackupSuffix>,
+    /// Parsed `retireSymlinkPrefixes` (`None` when invalid).
+    pub retire_symlink_prefixes: Option<Vec<RetireSymlinkPrefix>>,
+    /// Parsed `remediationCommand` (`None` when invalid).
+    pub remediation_command: Option<RemediationArgv>,
+    /// Schema-valid `files[]` entries in manifest order.
+    pub files: Vec<IndexedFile>,
+    /// Every schema diagnostic, in document order.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl ManifestDraft {
+    /// Atomically consumes this draft, assembling [`ManifestSettings`] iff every root field passed.
+    #[must_use]
+    pub fn into_parts(self) -> ManifestDraftParts {
+        let state_dir = match self.state_dir {
+            ParsedStateDir::Invalid => None,
+            ParsedStateDir::Unset => Some(None),
+            ParsedStateDir::Set(spec) => Some(Some(spec)),
+        };
+        let settings = match (
+            state_dir,
+            self.backup_suffix,
+            self.retire_symlink_prefixes,
+            self.remediation_command,
+        ) {
+            (
+                Some(state_dir),
+                Some(backup_suffix),
+                Some(retire_symlink_prefixes),
+                Some(remediation_command),
+            ) => Some(ManifestSettings {
+                state_dir,
+                backup_suffix,
+                retire_symlink_prefixes,
+                remediation_command,
+            }),
+            _ => None,
+        };
+        ManifestDraftParts {
+            settings,
+            files: self.files,
+            diagnostics: self.diagnostics,
+        }
+    }
+}
+
+/// Parses strict JSON manifest text, accumulating every root and per-entry schema diagnostic.
+#[must_use]
+pub fn parse_manifest_draft(raw: &str) -> ManifestDraft {
+    let mut issues = Issues::default();
+    let root_pointer = PointerBuilder::root();
+    let whole_manifest = |pointer: Option<String>| Location {
+        subject: DiagnosticSubject::Manifest,
+        pointer,
+    };
+    let root_value = match json::parse(raw) {
+        Ok(value) => value,
+        Err(error) => {
+            issues.push(
+                whole_manifest(None),
+                format!("invalid manifest JSON: {error}"),
+            );
+            return issues.into_empty_draft();
+        }
+    };
+    let Val::Map(entries) = root_value else {
+        issues.push(
+            whole_manifest(Some(String::new())),
+            "manifest root must be a JSON object".to_owned(),
+        );
+        return issues.into_empty_draft();
     };
 
-    let retire_symlink_prefixes = parse_retire_prefixes(&entries)?;
-    let remediation_command = parse_remediation_command(&entries)?;
-    let files = parse_manifest_files(&entries)?;
+    issues.unknown_keys(
+        &entries,
+        ALLOWED_ROOT_FIELDS,
+        "manifest root",
+        &DiagnosticSubject::Manifest,
+        &root_pointer,
+    );
+    let root_field = |field: &str| whole_manifest(Some(root_pointer.child(field).into_string()));
+    if let Err(message) = validate_version(&entries) {
+        issues.push(root_field(FIELD_VERSION), message);
+    }
+    let state_dir = match issues.record(parse_state_dir(&entries), root_field(FIELD_STATE_DIR)) {
+        None => ParsedStateDir::Invalid,
+        Some(None) => ParsedStateDir::Unset,
+        Some(Some(spec)) => ParsedStateDir::Set(spec),
+    };
+    let backup_suffix = issues.record(
+        parse_backup_suffix(&entries),
+        root_field(FIELD_BACKUP_SUFFIX),
+    );
+    let retire_symlink_prefixes = issues.record(
+        parse_retire_prefixes(&entries),
+        root_field(FIELD_RETIRE_PREFIXES),
+    );
+    let remediation_command = issues.record(
+        parse_remediation_command(&entries),
+        root_field(FIELD_REMEDIATION_CMD),
+    );
+    let files = collect_manifest_files(&entries, &mut issues);
 
-    Manifest::new(
+    ManifestDraft {
         state_dir,
         backup_suffix,
         retire_symlink_prefixes,
         remediation_command,
         files,
-    )
-    .map_err(|error| CodecError::Manifest(error.to_string()))
+        diagnostics: issues.diagnostics,
+    }
 }
 
-fn validate_version(entries: &BTreeMap<String, Val>) -> Result<(), CodecError> {
-    let Some(version_val) = entries.get(FIELD_VERSION) else {
-        return Err(CodecError::Manifest(
-            "manifest missing required `version`".to_owned(),
-        ));
+/// Accumulates schema diagnostics.
+#[derive(Default)]
+struct Issues {
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Issues {
+    fn into_empty_draft(self) -> ManifestDraft {
+        ManifestDraft {
+            state_dir: ParsedStateDir::Invalid,
+            backup_suffix: None,
+            retire_symlink_prefixes: None,
+            remediation_command: None,
+            files: Vec::new(),
+            diagnostics: self.diagnostics,
+        }
+    }
+
+    fn record<T>(&mut self, result: Result<T, String>, location: Location) -> Option<T> {
+        result.map_err(|message| self.push(location, message)).ok()
+    }
+
+    fn unknown_keys(
+        &mut self,
+        entries: &BTreeMap<String, Val>,
+        allowed: &[&str],
+        context: &str,
+        subject: &DiagnosticSubject,
+        parent: &PointerBuilder,
+    ) {
+        for key in entries.keys() {
+            if !allowed.contains(&key.as_str()) {
+                self.push(
+                    Location {
+                        subject: subject.clone(),
+                        pointer: Some(parent.child(key).into_string()),
+                    },
+                    format!("unknown field `{key}` in {context}"),
+                );
+            }
+        }
+    }
+
+    fn push(&mut self, location: Location, message: String) {
+        self.diagnostics.push(
+            Diagnostic::new(DiagnosticCode::ManifestSchema, location.subject, message)
+                .with_pointer(location.pointer),
+        );
+    }
+}
+
+/// Where a schema diagnostic points.
+struct Location {
+    subject: DiagnosticSubject,
+    pointer: Option<String>,
+}
+
+fn validate_version(entries: &BTreeMap<String, Val>) -> Result<(), String> {
+    let Some(version_value) = entries.get(FIELD_VERSION) else {
+        return Err("manifest missing required `version`".to_owned());
     };
-    let Val::Int(version) = version_val else {
-        return Err(CodecError::Manifest(
-            "manifest `version` must be integer `1`".to_owned(),
+    let Val::Int(version) = version_value else {
+        return Err(format!(
+            "manifest `version` must be integer `{MANIFEST_VERSION}`"
         ));
     };
     if version.as_i128() != MANIFEST_VERSION {
-        return Err(CodecError::Manifest(format!(
-            "unsupported manifest version `{}` (expected `1`)",
+        return Err(format!(
+            "unsupported manifest version `{}` (expected `{MANIFEST_VERSION}`)",
             version.as_i128()
-        )));
+        ));
     }
     Ok(())
+}
+
+fn parse_state_dir(entries: &BTreeMap<String, Val>) -> Result<Option<StateDirSpec>, String> {
+    map_optional_string(entries, FIELD_STATE_DIR, MANIFEST_CONTEXT)?
+        .map(|text| StateDirSpec::parse(Path::new(text)))
+        .transpose()
+        .map_err(|error| error.to_string())
+}
+
+fn parse_backup_suffix(entries: &BTreeMap<String, Val>) -> Result<BackupSuffix, String> {
+    map_optional_string(entries, FIELD_BACKUP_SUFFIX, MANIFEST_CONTEXT)?.map_or_else(
+        || Ok(BackupSuffix::default()),
+        |text| BackupSuffix::parse(text).map_err(|error| error.to_string()),
+    )
 }
 
 fn parse_retire_prefixes(
     entries: &BTreeMap<String, Val>,
-) -> Result<Vec<RetireSymlinkPrefix>, CodecError> {
-    let Some(raw_val) = entries.get(FIELD_RETIRE_PREFIXES) else {
+) -> Result<Vec<RetireSymlinkPrefix>, String> {
+    let Some(raw_value) = entries.get(FIELD_RETIRE_PREFIXES) else {
         return Ok(Vec::new());
     };
-    let items = require_string_array(raw_val, FIELD_RETIRE_PREFIXES)?;
-    items
+    map_require_string_array(raw_value, FIELD_RETIRE_PREFIXES)?
         .into_iter()
-        .map(|text| {
-            RetireSymlinkPrefix::parse(text)
-                .map_err(|error| CodecError::Manifest(error.to_string()))
-        })
+        .map(|text| RetireSymlinkPrefix::parse(text).map_err(|error| error.to_string()))
         .collect()
 }
 
-fn parse_remediation_command(entries: &BTreeMap<String, Val>) -> Result<String, CodecError> {
-    let Some(text) = optional_string(entries, FIELD_REMEDIATION_CMD, MANIFEST_CONTEXT)? else {
-        return Ok(DEFAULT_REMEDIATION_COMMAND.to_owned());
+fn parse_remediation_command(entries: &BTreeMap<String, Val>) -> Result<RemediationArgv, String> {
+    let Some(raw_value) = entries.get(FIELD_REMEDIATION_CMD) else {
+        return Ok(RemediationArgv::default());
     };
-    if text.is_empty() || text.contains('\0') {
-        return Err(CodecError::Manifest(
-            "manifest `remediationCommand` must be non-empty without NUL bytes".to_owned(),
-        ));
-    }
-    Ok(text.to_owned())
+    let items = map_require_string_array(raw_value, FIELD_REMEDIATION_CMD)?;
+    RemediationArgv::parse(items.into_iter().map(str::to_owned).collect())
+        .map_err(|error| error.to_string())
 }
 
-fn parse_manifest_files(entries: &BTreeMap<String, Val>) -> Result<Vec<ManifestFile>, CodecError> {
-    let Some(files_val) = entries.get(FIELD_FILES) else {
-        return Err(CodecError::Manifest(
-            "manifest missing required `files` array".to_owned(),
-        ));
+fn collect_manifest_files(
+    entries: &BTreeMap<String, Val>,
+    issues: &mut Issues,
+) -> Vec<IndexedFile> {
+    let files_field = || Location {
+        subject: DiagnosticSubject::Manifest,
+        pointer: Some(format!("/{FIELD_FILES}")),
     };
-    let Val::Array(raw_files) = files_val else {
-        return Err(CodecError::Manifest(
+    let Some(files_value) = entries.get(FIELD_FILES) else {
+        issues.push(
+            files_field(),
+            "manifest missing required `files` array".to_owned(),
+        );
+        return Vec::new();
+    };
+    let Val::Array(raw_files) = files_value else {
+        issues.push(
+            files_field(),
             "manifest `files` must be an array".to_owned(),
-        ));
+        );
+        return Vec::new();
     };
     raw_files
         .iter()
         .enumerate()
-        .map(|(index, entry)| parse_single_file(index, entry))
+        .filter_map(|(index, entry)| {
+            parse_single_file(index, entry, issues).map(|file| IndexedFile { index, file })
+        })
         .collect()
 }
 
-fn parse_single_file(index: usize, entry: &Val) -> Result<ManifestFile, CodecError> {
-    const FIELD_REL_PATH: &str = "relPath";
-    const FIELD_STATE_KEY: &str = "stateKey";
-    const FIELD_FORMAT: &str = "format";
-    const FIELD_MODE: &str = "mode";
-    const FIELD_CREATE_IF_MISSING: &str = "createIfMissing";
-    const FIELD_ALIAS_MODE: &str = "aliasMode";
-    const FIELD_GUARDED_PATHS: &str = "guardedPaths";
-    const FIELD_RUNTIME_PATHS: &str = "runtimePaths";
-    const FIELD_DESIRED_SOURCE_PATH: &str = "desiredSourcePath";
-
+fn parse_single_file(index: usize, entry: &Val, issues: &mut Issues) -> Option<ManifestFile> {
     let context = format!("manifest files[{index}]");
+    let entry_pointer = PointerBuilder::root().child(FIELD_FILES).child_index(index);
     let Val::Map(entries) = entry else {
-        return Err(CodecError::Manifest(format!(
-            "{context} must be a JSON object"
-        )));
+        issues.push(
+            Location {
+                subject: DiagnosticSubject::manifest_entry(index, None, None),
+                pointer: Some(entry_pointer.into_string()),
+            },
+            format!("{context} must be a JSON object"),
+        );
+        return None;
     };
-    reject_unknown_keys(
+
+    let in_context = |error: &dyn std::fmt::Display| format!("{context}: {error}");
+    let rel_path_result = map_required_string(entries, FIELD_REL_PATH, &context)
+        .and_then(|raw| RelPath::parse(raw).map_err(|error| in_context(&error)));
+    let state_key_result = map_required_string(entries, FIELD_STATE_KEY, &context)
+        .and_then(|raw| StateKey::parse(raw).map_err(|error| in_context(&error)));
+    let subject = DiagnosticSubject::manifest_entry(
+        index,
+        rel_path_result.as_ref().ok().cloned(),
+        state_key_result.as_ref().ok().cloned(),
+    );
+    let field = |name: &str| Location {
+        subject: subject.clone(),
+        pointer: Some(entry_pointer.child(name).into_string()),
+    };
+
+    let rel_path = issues.record(rel_path_result, field(FIELD_REL_PATH));
+    let state_key = issues.record(state_key_result, field(FIELD_STATE_KEY));
+    issues.unknown_keys(
         entries,
-        &[
-            FIELD_REL_PATH,
-            FIELD_STATE_KEY,
-            FIELD_FORMAT,
-            FIELD_MODE,
-            FIELD_CREATE_IF_MISSING,
-            FIELD_ALIAS_MODE,
-            FIELD_GUARDED_PATHS,
-            FIELD_RUNTIME_PATHS,
-            FIELD_DESIRED_SOURCE_PATH,
-        ],
+        ALLOWED_FILE_FIELDS,
         &context,
-    )?;
+        &subject,
+        &entry_pointer,
+    );
 
-    let rel_path = RelPath::parse(required_string(entries, FIELD_REL_PATH, &context)?)
-        .map_err(|error| CodecError::Manifest(format!("{context}: {error}")))?;
-    let state_key = StateKey::parse(required_string(entries, FIELD_STATE_KEY, &context)?)
-        .map_err(|error| CodecError::Manifest(format!("{context}: {error}")))?;
-    let format = match optional_string(entries, FIELD_FORMAT, &context)? {
-        Some(text) => ConfigFormat::parse(text)
-            .map_err(|error| CodecError::Manifest(format!("{context}: {error}")))?,
-        None => ConfigFormat::Json,
-    };
-    let mode = parse_mode(entries.get(FIELD_MODE), &context)?;
-    let create_if_missing =
-        optional_bool(entries, FIELD_CREATE_IF_MISSING, &context)?.unwrap_or(true);
-    let alias_mode = match optional_string(entries, FIELD_ALIAS_MODE, &context)? {
-        Some(text) => AliasMode::parse(text)
-            .map_err(|error| CodecError::Manifest(format!("{context}: {error}")))?,
-        None => AliasMode::None,
-    };
-
-    let guarded_paths = match entries.get(FIELD_GUARDED_PATHS) {
-        Some(raw_val) => require_string_array(raw_val, &format!("{context}.guardedPaths"))?
-            .into_iter()
-            .map(|text| {
-                GuardedPath::parse(text)
-                    .map_err(|error| CodecError::Manifest(format!("{context}: {error}")))
+    let group = issues.record(
+        map_optional_string(entries, FIELD_GROUP, &context).and_then(|text| {
+            text.map(GroupName::parse)
+                .transpose()
+                .map_err(|error| in_context(&error))
+        }),
+        field(FIELD_GROUP),
+    );
+    let format = issues.record(
+        map_optional_string(entries, FIELD_FORMAT, &context).and_then(|text| {
+            text.map_or(Ok(ConfigFormat::Json), |label| {
+                ConfigFormat::parse(label).map_err(|error| in_context(&error))
             })
-            .collect::<Result<Vec<_>, _>>()?,
-        None => {
-            vec![GuardedPath::root()]
-        }
-    };
+        }),
+        field(FIELD_FORMAT),
+    );
+    let mode = issues.record(
+        parse_mode(entries.get(FIELD_MODE), &context),
+        field(FIELD_MODE),
+    );
+    let create_if_missing = issues.record(
+        optional_bool(entries, FIELD_CREATE_IF_MISSING, &context).map(|flag| flag.unwrap_or(true)),
+        field(FIELD_CREATE_IF_MISSING),
+    );
+    let domain = parse_file_domain(entries, &context, &subject, &entry_pointer, issues);
+    let desired_source_path = issues.record(
+        map_required_string(entries, FIELD_DESIRED_SOURCE_PATH, &context)
+            .and_then(|raw| DesiredSourcePath::parse(raw).map_err(|error| in_context(&error))),
+        field(FIELD_DESIRED_SOURCE_PATH),
+    );
 
-    let runtime_paths = match entries.get(FIELD_RUNTIME_PATHS) {
-        Some(raw_val) => require_string_array(raw_val, &format!("{context}.runtimePaths"))?
-            .into_iter()
-            .map(|text| {
-                RuntimePath::parse(text)
-                    .map_err(|error| CodecError::Manifest(format!("{context}: {error}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-        None => Vec::new(),
-    };
-
-    let domain = TargetDomain::new(guarded_paths, runtime_paths, alias_mode)
-        .map_err(|error| CodecError::Manifest(format!("{context}: {error}")))?;
-    let desired_source_path = DesiredSourcePath::parse(required_string(
-        entries,
-        FIELD_DESIRED_SOURCE_PATH,
-        &context,
-    )?)
-    .map_err(|error| CodecError::Manifest(format!("{context}: {error}")))?;
-
-    Ok(ManifestFile {
-        rel_path,
-        state_key,
-        format,
-        mode,
-        create_if_missing,
-        domain,
-        desired_source_path,
+    Some(ManifestFile {
+        rel_path: rel_path?,
+        state_key: state_key?,
+        group: group?,
+        format: format?,
+        mode: mode?,
+        create_if_missing: create_if_missing?,
+        domain: domain?,
+        desired_source_path: desired_source_path?,
     })
 }
 
-fn parse_mode(raw: Option<&Val>, context: &str) -> Result<FileMode, CodecError> {
+fn parse_file_domain(
+    entries: &BTreeMap<String, Val>,
+    context: &str,
+    subject: &DiagnosticSubject,
+    entry_pointer: &PointerBuilder,
+    issues: &mut Issues,
+) -> Option<TargetDomain> {
+    let field = |name: &str| Location {
+        subject: subject.clone(),
+        pointer: Some(entry_pointer.child(name).into_string()),
+    };
+    let alias_mode = issues.record(
+        map_optional_string(entries, FIELD_ALIAS_MODE, context).and_then(|text| {
+            text.map_or(Ok(AliasMode::None), |label| {
+                AliasMode::parse(label).map_err(|error| format!("{context}: {error}"))
+            })
+        }),
+        field(FIELD_ALIAS_MODE),
+    );
+    let guarded_paths = issues.record(
+        parse_guarded_paths(entries.get(FIELD_GUARDED_PATHS), context),
+        field(FIELD_GUARDED_PATHS),
+    );
+    let runtime_paths = issues.record(
+        parse_runtime_paths(entries.get(FIELD_RUNTIME_PATHS), context),
+        field(FIELD_RUNTIME_PATHS),
+    );
+    let (guarded, runtime, mode) = (guarded_paths?, runtime_paths?, alias_mode?);
+    issues.record(
+        TargetDomain::new(guarded, runtime, mode).map_err(|error| format!("{context}: {error}")),
+        Location {
+            subject: subject.clone(),
+            pointer: Some(entry_pointer.as_str().to_owned()),
+        },
+    )
+}
+
+fn parse_guarded_paths(raw: Option<&Val>, context: &str) -> Result<Vec<GuardedPath>, String> {
+    let Some(raw_value) = raw else {
+        return Ok(vec![GuardedPath::root()]);
+    };
+    let parsed: Vec<GuardedPath> =
+        map_require_string_array(raw_value, &format!("{context}.{FIELD_GUARDED_PATHS}"))?
+            .into_iter()
+            .map(|text| GuardedPath::parse(text).map_err(|error| format!("{context}: {error}")))
+            .collect::<Result<_, _>>()?;
+    if parsed.is_empty() {
+        return Err(format!("{context}: `guardedPaths` must not be empty"));
+    }
+    Ok(parsed)
+}
+
+fn parse_runtime_paths(raw: Option<&Val>, context: &str) -> Result<Vec<RuntimePath>, String> {
+    let Some(raw_value) = raw else {
+        return Ok(Vec::new());
+    };
+    map_require_string_array(raw_value, &format!("{context}.{FIELD_RUNTIME_PATHS}"))?
+        .into_iter()
+        .map(|text| RuntimePath::parse(text).map_err(|error| format!("{context}: {error}")))
+        .collect()
+}
+
+fn parse_mode(raw: Option<&Val>, context: &str) -> Result<FileMode, String> {
     let Some(value) = raw else {
-        return FileMode::from_u32(DEFAULT_MODE_BITS)
-            .map_err(|error| CodecError::Manifest(error.to_string()));
+        return Ok(FileMode::default());
     };
     match value {
-        Val::String(octal_text) => FileMode::from_octal_str(octal_text)
-            .map_err(|error| CodecError::Manifest(format!("{context}: {error}"))),
+        Val::String(octal_text) => {
+            FileMode::from_octal_str(octal_text).map_err(|error| format!("{context}: {error}"))
+        }
         Val::Int(raw_bits) => {
-            let bits = u32::try_from(raw_bits.as_i128()).map_err(|_| {
-                CodecError::Manifest(format!("{context}.mode integer out of POSIX mode range"))
-            })?;
-            FileMode::from_u32(bits)
-                .map_err(|error| CodecError::Manifest(format!("{context}: {error}")))
+            let bits = u32::try_from(raw_bits.as_i128())
+                .map_err(|_| format!("{context}.mode integer out of POSIX mode range"))?;
+            FileMode::from_u32(bits).map_err(|error| format!("{context}: {error}"))
         }
-        _ => Err(CodecError::Manifest(format!(
-            "{context}.mode must be an octal string or integer"
-        ))),
+        _ => Err(format!("{context}.mode must be an octal string or integer")),
     }
-}
-
-fn reject_unknown_keys(
-    entries: &BTreeMap<String, Val>,
-    allowed: &[&str],
-    context: &str,
-) -> Result<(), CodecError> {
-    for key in entries.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(CodecError::Manifest(format!(
-                "unknown field `{key}` in {context}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn required_string<'a>(
-    entries: &'a BTreeMap<String, Val>,
-    field: &str,
-    context: &str,
-) -> Result<&'a str, CodecError> {
-    optional_string(entries, field, context)?
-        .ok_or_else(|| CodecError::Manifest(format!("{context} missing required string `{field}`")))
-}
-
-fn optional_string<'a>(
-    entries: &'a BTreeMap<String, Val>,
-    field: &str,
-    context: &str,
-) -> Result<Option<&'a str>, CodecError> {
-    let Some(val) = entries.get(field) else {
-        return Ok(None);
-    };
-    let Val::String(text) = val else {
-        return Err(CodecError::Manifest(format!(
-            "{context}.{field} must be a string (null is forbidden)"
-        )));
-    };
-    Ok(Some(text.as_str()))
 }
 
 fn optional_bool(
     entries: &BTreeMap<String, Val>,
     field: &str,
     context: &str,
-) -> Result<Option<bool>, CodecError> {
-    let Some(val) = entries.get(field) else {
+) -> Result<Option<bool>, String> {
+    let Some(value) = entries.get(field) else {
         return Ok(None);
     };
-    let Val::Bool(flag) = val else {
-        return Err(CodecError::Manifest(format!(
-            "{context}.{field} must be a boolean"
-        )));
+    let Val::Bool(flag) = value else {
+        return Err(format!("{context}.{field} must be a boolean"));
     };
     Ok(Some(*flag))
-}
-
-fn require_string_array<'a>(val: &'a Val, field: &str) -> Result<Vec<&'a str>, CodecError> {
-    let Val::Array(items) = val else {
-        return Err(CodecError::Manifest(format!("{field} must be an array")));
-    };
-    items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| match item {
-            Val::String(text) => Ok(text.as_str()),
-            _ => Err(CodecError::Manifest(format!(
-                "{field}[{index}] must be a string"
-            ))),
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -331,31 +549,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_empty_files_and_integer_mode() {
-        let raw = r#"{"version": 1, "files": [{"relPath": "a.json", "stateKey": "k1", "mode": 420, "desiredSourcePath": "/d.json"}]}"#;
-        let parsed = parse_manifest(raw).unwrap();
+    fn accepts_v2_groups_remediation_argv_integer_mode_and_protojson_wildcards() {
+        let raw = r#"{"version": 2, "remediationCommand": ["nix", "run", ".#reset"], "files": [{"relPath": "a.json", "stateKey": "k1", "group": "editors", "mode": 420, "aliasMode": "protojson", "runtimePaths": ["/profiles/*/selected"], "desiredSourcePath": "/d.json"}]}"#;
+        let parts = parse_manifest_draft(raw).into_parts();
+        let file = &parts.files[0].file;
 
-        assert_eq!(parsed.files().len(), 1);
-        assert_eq!(parsed.files()[0].mode.bits(), 0o644);
-        assert!(parse_manifest(r#"{"version": 1, "files": []}"#).is_ok());
-    }
-
-    #[test]
-    fn rejects_boolean_version_unknown_keys_and_unexpected_nulls() {
-        assert!(parse_manifest(r#"{"version": true, "files": []}"#).is_err());
-        assert!(parse_manifest(r#"{"version": 1, "extra": 1, "files": []}"#).is_err());
-        assert!(parse_manifest(r#"{"version": 1, "stateDir": null, "files": []}"#).is_err());
-    }
-
-    #[test]
-    fn parses_protojson_alias_mode_and_wildcard_runtime_paths() {
-        let raw = r#"{"version": 1, "files": [{"relPath": "karabiner.json", "stateKey": "karabiner", "aliasMode": "protojson", "guardedPaths": [""], "runtimePaths": ["/profiles/*/selected"], "desiredSourcePath": "/d.json"}]}"#;
-        let parsed = parse_manifest(raw).unwrap();
-
-        assert_eq!(parsed.files()[0].domain.alias_mode(), AliasMode::Protojson);
+        assert_eq!(parts.diagnostics, Vec::new());
+        assert_eq!(file.mode.bits(), 0o644);
+        assert_eq!(file.domain.alias_mode(), AliasMode::Protojson);
         assert_eq!(
-            parsed.files()[0].domain.runtime_paths()[0].as_wire_string(),
-            "/profiles/*/selected"
+            parts.settings.unwrap().remediation_command.as_slice(),
+            ["nix", "run", ".#reset"]
         );
+    }
+
+    #[test]
+    fn rejects_v1_string_remediation_null_fields_and_invalid_entries() {
+        let results = [
+            r#"{"version": 1, "files": []}"#,
+            r#"{"version": true, "files": []}"#,
+            r#"{"version": 2, "extra": 1, "files": []}"#,
+            r#"{"version": 2, "stateDir": null, "files": []}"#,
+            r#"{"version": 2, "remediationCommand": "cohabity reset", "files": []}"#,
+            r#"{"version": 2, "files": [{"relPath": "a.json", "stateKey": "k1", "group": "BadCase", "desiredSourcePath": "/d.json"}]}"#,
+        ]
+        .map(|raw| parse_manifest_draft(raw).diagnostics.is_empty());
+        assert_eq!(results, [false; 6]);
+    }
+
+    #[test]
+    fn accumulates_root_and_entry_issues_while_keeping_valid_entries_and_dropping_settings() {
+        let raw = r#"{"version": 1, "backupSuffix": "", "files": [{"relPath": "bad.json", "stateKey": "bad", "group": "BadGroup", "desiredSourcePath": "/d.json"}, {"relPath": "good.json", "stateKey": "good", "desiredSourcePath": "/good.json"}]}"#;
+        let parts = parse_manifest_draft(raw).into_parts();
+
+        assert_eq!(parts.diagnostics.len(), 3);
+        assert_eq!(parts.files[0].index, 1);
+        assert_eq!(parts.files.len(), 1);
+        assert_eq!(parts.settings, None);
+    }
+
+    #[test]
+    fn retains_state_key_on_rel_path_error_and_keeps_entry_with_unknown_keys() {
+        let raw = r#"{"version": 2, "files": [{"relPath": "../bad", "stateKey": "k1", "desiredSourcePath": "/d.json"}, {"relPath": "ok.json", "stateKey": "k2", "extra": 1, "desiredSourcePath": "/ok.json"}]}"#;
+        let parts = parse_manifest_draft(raw).into_parts();
+
+        assert_eq!(
+            parts.diagnostics[0].subject,
+            DiagnosticSubject::manifest_entry(0, None, Some(StateKey::parse("k1").unwrap()))
+        );
+        assert_eq!(parts.files.len(), 1);
+        assert_eq!(parts.files[0].index, 1);
+    }
+
+    #[test]
+    fn escapes_unknown_keys_using_rfc6901_pointer_tokens() {
+        let raw = r#"{"version": 2, "a/b~c": 1, "files": []}"#;
+        let draft = parse_manifest_draft(raw);
+
+        assert_eq!(draft.diagnostics[0].pointer.as_deref(), Some("/a~1b~0c"));
     }
 }

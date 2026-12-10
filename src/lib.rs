@@ -14,6 +14,7 @@ macro_rules! architecture_component {
     };
 }
 
+mod analysis;
 #[doc(hidden)]
 pub mod architecture;
 pub mod cli;
@@ -21,6 +22,7 @@ mod codec;
 mod diff;
 mod domain;
 mod engine;
+mod locate;
 mod optic;
 mod plan;
 mod report;

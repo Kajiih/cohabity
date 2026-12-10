@@ -1,4 +1,5 @@
-//! Plain-text, structured JSON (`schema_version: 1`), and EPIPE-safe stream reporting.
+//! Plain-text, structured JSON (`schema_version: 2`), EPIPE-preserving stream reporting, and
+//! centralized process exit-code policies.
 
 architecture_component!(Report);
 
@@ -8,58 +9,307 @@ mod plain;
 
 pub use self::io::{StreamTarget, write_stream};
 
-use std::path::Path;
+use crate::domain::{Diagnostic, DiagnosticCode, DiagnosticSubject, Scope};
+use crate::locate::HostContext;
+use crate::plan::{ExecutedPlan, Verdict};
 
-use crate::domain::ExitCode;
-use crate::plan::{CommandKind, EvaluationReport};
+/// The complete set of process exit codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExitCode {
+    /// Success: nothing blocks convergence (`0`).
+    #[default]
+    Clean = 0,
+    /// Unacknowledged drift blocks convergence (`1`).
+    Drift = 1,
+    /// Usage, configuration, confinement, I/O, or concurrent-modification failure (`2`).
+    Fatal = 2,
+    /// Pending target writes with zero drift, on verbs that report them (`3`).
+    PendingWrites = 3,
+    /// Cancelled by a host signal (`130`).
+    Interrupted = 130,
+}
+
+impl ExitCode {
+    /// Derives `Interrupted` (`130`) when any diagnostic carries [`DiagnosticCode::Interrupted`],
+    /// and `Fatal` (`2`) otherwise.
+    #[must_use]
+    pub fn for_failure(diagnostics: &[Diagnostic]) -> Self {
+        if diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagnosticCode::Interrupted)
+        {
+            Self::Interrupted
+        } else {
+            Self::Fatal
+        }
+    }
+
+    /// Converts into process `u8` status code.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
 
 /// User-selectable report serialization format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     /// Human-readable status lines, diffs, and remediation instructions.
     Plain,
-    /// Machine-readable single-document JSON envelope (`schema_version: 1`).
+    /// Machine-readable single-document JSON envelope (`schema_version: 2`).
     Json,
 }
 
-/// Emits an [`EvaluationReport`] to stdout in `format`, mapping `BrokenPipe` cleanly to exit `0`.
-#[must_use]
-pub fn emit_report(report: &EvaluationReport, format: OutputFormat) -> ExitCode {
-    let rendered = match format {
-        OutputFormat::Plain => plain::render_plain(report),
-        OutputFormat::Json => match json::render_json_report(report) {
-            Ok(text) => text,
-            Err(error) => {
-                return emit_fatal_error(
-                    format,
-                    Some(report.command),
-                    Some(report.home_dir.as_path()),
-                    Some(report.state_dir.as_path()),
-                    &error,
-                );
-            }
-        },
-    };
-    write_stream(StreamTarget::Stdout, &rendered, report.exit_code)
+/// Plain-text output verbosity (`-q` / default / `-v`); never alters JSON or exit codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Verbosity {
+    /// Suppress routine clean/pending chatter while keeping drift diagnostics and errors.
+    Quiet,
+    /// Standard concise human output.
+    #[default]
+    Normal,
+    /// Include converged and housekeeping entries in plain-text output.
+    Verbose,
 }
 
-/// Emits a fatal diagnostic (`exit 2`), using JSON on stdout or plain text on stderr.
+/// Reconciliation verbs whose outputs and exit codes are pure projections of one [`ExecutedPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    /// Inspect managed targets without failing on drift (`exit 0`).
+    Status,
+    /// Show forward patches and 3-way conflicts (`exit 0` clean, `3` pending, `1` drift).
+    Diff,
+    /// Silent preflight gate when safe (`exit 0` clean/pending, `1` drift).
+    Check,
+    /// Converge clean updates and creations (`exit 1` on drift).
+    Apply,
+    /// Discard drift with `0600` backups (`exit 0`).
+    Reset,
+}
+
+impl Verb {
+    /// Returns the canonical lowercase CLI/wire command name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Diff => "diff",
+            Self::Check => "check",
+            Self::Apply => "apply",
+            Self::Reset => "reset",
+        }
+    }
+
+    /// Total exit-code policy mapping `(verb, verdict)` to [`ExitCode`].
+    #[must_use]
+    pub const fn exit_code(self, verdict: Verdict) -> ExitCode {
+        match (self, verdict) {
+            (Self::Diff | Self::Check | Self::Apply, Verdict::Drift) => ExitCode::Drift,
+            (Self::Diff, Verdict::Pending) => ExitCode::PendingWrites,
+            (Self::Reset, Verdict::Drift) => {
+                debug_assert!(
+                    false,
+                    "reset executes under Policy::Force and never produces Verdict::Drift"
+                );
+                ExitCode::Clean
+            }
+            (Self::Status, _)
+            | (Self::Diff, Verdict::Clean | Verdict::Housekeeping)
+            | (
+                Self::Check | Self::Apply | Self::Reset,
+                Verdict::Clean | Verdict::Housekeeping | Verdict::Pending,
+            ) => ExitCode::Clean,
+        }
+    }
+}
+
+/// Wire name for any top-level `cohabity` subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandName {
+    /// Reconciliation verb.
+    Reconcile(Verb),
+}
+
+impl CommandName {
+    /// Canonical list of every top-level CLI subcommand.
+    pub const ALL: [Self; 5] = [
+        Self::Reconcile(Verb::Status),
+        Self::Reconcile(Verb::Diff),
+        Self::Reconcile(Verb::Check),
+        Self::Reconcile(Verb::Apply),
+        Self::Reconcile(Verb::Reset),
+    ];
+
+    /// Parses a canonical lowercase CLI subcommand token.
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|command| command.as_str() == token)
+    }
+
+    /// Returns the canonical lowercase CLI/wire command name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reconcile(verb) => verb.as_str(),
+        }
+    }
+}
+
+/// Structured copy-pasteable follow-up command constructed by `Cli`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextStep {
+    /// Action tag (e.g., `"reset"`).
+    pub action: &'static str,
+    /// Exact argument vector (manifest prefix, propagated CLI overrides, `-k <stateKey>` pairs).
+    pub argv: Vec<String>,
+    /// POSIX-shell-quoted command line rendered from [`Self::argv`].
+    pub command: String,
+}
+
+/// Borrowed inputs for rendering a completed reconciliation run.
+#[derive(Debug, Clone, Copy)]
+pub struct ReconcileView<'view> {
+    /// Reconciliation verb whose exit policy and plain layout apply.
+    pub verb: Verb,
+    /// Resolved host paths (`home`, `manifest`, `state_dir`).
+    pub host: &'view HostContext,
+    /// Resolved selection scope.
+    pub scope: &'view Scope,
+    /// Execution-annotated reconciliation plan.
+    pub executed: &'view ExecutedPlan,
+    /// Follow-up commands (such as `cohabity reset -k <key>`), built by `Cli`.
+    pub next_steps: &'view [NextStep],
+}
+
+/// Borrowed inputs for rendering a fatal, usage, or interrupted failure (with optional partial plan).
+///
+/// The exit code is derived from [`Self::diagnostics`] via [`ExitCode::for_failure`].
+#[derive(Debug, Clone, Copy)]
+pub struct FailureView<'view> {
+    /// Subcommand being executed, when known.
+    pub command: Option<CommandName>,
+    /// Host paths resolved before the failure.
+    pub host: &'view HostContext,
+    /// Selection scope resolved before the failure.
+    pub scope: Option<&'view Scope>,
+    /// Structured diagnostics explaining the failure.
+    pub diagnostics: &'view [Diagnostic],
+    /// Partial execution plan when failure occurred during staging or commit.
+    pub partial: Option<&'view ExecutedPlan>,
+}
+
+impl<'view> FailureView<'view> {
+    /// Builds an invocation-level failure without a resolved scope or partial execution plan.
+    #[must_use]
+    pub const fn invocation(
+        command: Option<CommandName>,
+        host: &'view HostContext,
+        diagnostics: &'view [Diagnostic],
+    ) -> Self {
+        Self {
+            command,
+            host,
+            scope: None,
+            diagnostics,
+            partial: None,
+        }
+    }
+}
+
+/// Emits a reconciliation report, preserving the planned [`ExitCode`] on `BrokenPipe`.
 #[must_use]
-pub fn emit_fatal_error(
+pub fn emit_reconcile(
+    view: &ReconcileView<'_>,
     format: OutputFormat,
-    command: Option<CommandKind>,
-    home_dir: Option<&Path>,
-    state_dir: Option<&Path>,
-    message: &str,
+    verbosity: Verbosity,
 ) -> ExitCode {
+    let summary = view.executed.summary();
+    let planned_exit = view.verb.exit_code(summary.verdict);
     match format {
         OutputFormat::Plain => {
-            let line = format!("error: {message}\n");
-            write_stream(StreamTarget::Stderr, &line, ExitCode::Fatal)
+            let rendered = plain::render_reconcile(view, verbosity);
+            write_stream(StreamTarget::Stdout, &rendered, planned_exit)
+        }
+        OutputFormat::Json => emit_json_or_fail(
+            json::render_reconcile(view, &summary, planned_exit),
+            planned_exit,
+            Some(CommandName::Reconcile(view.verb)),
+            view.host,
+            Some(view.scope),
+        ),
+    }
+}
+
+/// Emits a fatal, usage, or interrupted failure (plain on stderr, JSON v2 on stdout).
+#[must_use]
+pub fn emit_failure(view: &FailureView<'_>, format: OutputFormat) -> ExitCode {
+    let exit_code = ExitCode::for_failure(view.diagnostics);
+    match format {
+        OutputFormat::Plain => {
+            if exit_code == ExitCode::Interrupted && view.partial.is_none() {
+                return ExitCode::Interrupted;
+            }
+            let rendered = plain::render_failure(view);
+            write_stream(StreamTarget::Stderr, &rendered, exit_code)
         }
         OutputFormat::Json => {
-            let rendered = json::render_json_fatal(command, home_dir, state_dir, message);
-            write_stream(StreamTarget::Stdout, &rendered, ExitCode::Fatal)
+            let rendered = json::render_failure(view, exit_code);
+            write_stream(StreamTarget::Stdout, &rendered, exit_code)
         }
+    }
+}
+
+fn emit_json_or_fail(
+    rendered: Result<String, String>,
+    planned_exit: ExitCode,
+    command: Option<CommandName>,
+    host: &HostContext,
+    scope: Option<&Scope>,
+) -> ExitCode {
+    match rendered {
+        Ok(text) => write_stream(StreamTarget::Stdout, &text, planned_exit),
+        Err(message) => {
+            let diagnostic =
+                Diagnostic::new(DiagnosticCode::Io, DiagnosticSubject::Invocation, message);
+            let diagnostics = [diagnostic];
+            let failure = FailureView {
+                command,
+                host,
+                scope,
+                diagnostics: &diagnostics,
+                partial: None,
+            };
+            emit_failure(&failure, OutputFormat::Json)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verb_exit_code_policy_is_centralized_and_total() {
+        assert_eq!(Verb::Status.exit_code(Verdict::Drift), ExitCode::Clean);
+        assert_eq!(
+            Verb::Diff.exit_code(Verdict::Pending),
+            ExitCode::PendingWrites
+        );
+        assert_eq!(Verb::Check.exit_code(Verdict::Drift), ExitCode::Drift);
+    }
+
+    #[test]
+    fn failure_exit_code_distinguishes_interrupted_from_fatal() {
+        let interrupted = [Diagnostic::interrupted(DiagnosticSubject::Invocation)];
+        let io_error = [Diagnostic::new(
+            DiagnosticCode::Io,
+            DiagnosticSubject::Invocation,
+            "io failed",
+        )];
+
+        assert_eq!(ExitCode::for_failure(&interrupted), ExitCode::Interrupted);
+        assert_eq!(ExitCode::for_failure(&io_error), ExitCode::Fatal);
     }
 }

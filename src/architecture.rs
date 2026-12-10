@@ -108,15 +108,17 @@ macro_rules! define_architecture {
 define_architecture! {
     /// Architectural component catalog and compile-time DAG assertions (`architecture`).
     Architecture => [],
-    /// Pure serialization-free domain values, pointers, paths, cancellation, manifest, and transaction contracts (`domain`).
+    /// Pure serialization-free domain values, pointers, paths, manifests, and diagnostics (`domain`).
     Domain => [] (owns_external: ["thiserror"]) (modules: {
-        value    => [],
-        pointer  => [],
-        path     => [],
-        cancel   => [],
-        manifest => [value, pointer, path],
-        txn      => [path],
+        value      => [],
+        pointer    => [],
+        path       => [],
+        cancel     => [],
+        diagnostic => [path, cancel],
+        manifest   => [value, pointer, path],
     }),
+    /// Pure host-location precedence for home, manifest, and `<stateDir>` (`locate`).
+    Locate => [Domain],
     /// Compiled bidirectional `OwnershipOptic` trie for projection and grafting (`optic`).
     Optic => [Domain] (modules: {
         alias   => [],
@@ -136,6 +138,13 @@ define_architecture! {
         manifest => [json],
         baseline => [seed, json, toml],
     }),
+    /// Pure static analysis shared by manifest validation and runtime preflight (`analysis`).
+    Analysis => [Domain, Optic, Codec] (modules: {
+        slots    => [],
+        desired  => [],
+        manifest => [slots],
+        scope    => [manifest],
+    }),
     /// Capability-split POSIX descriptor store (`ReadOnlyStore` and `LockedTxnStore`) (`store`).
     Store => [Domain] (owns_external: ["rustix", "sha2", "thiserror"]) (modules: {
         txn         => [],
@@ -144,23 +153,26 @@ define_architecture! {
         staging     => [txn, io, confinement],
         baselines   => [txn, io, confinement, staging],
     }),
-    /// Pure 3-way reconciliation planner (`plan`).
-    Plan => [Domain, Optic, Codec, Diff] (modules: {
+    /// Pure semantic 3-way reconciliation planner (`plan`).
+    Plan => [Domain, Optic, Diff, Analysis] (modules: {
         model  => [],
-        batch  => [model],
-        active => [model, batch],
-        orphan => [model, batch],
+        active => [model],
+        orphan => [model],
     }),
     /// Imperative shell bridging POSIX storage, format codecs, and planning (`engine`).
-    Engine => [Domain, Codec, Plan, Store],
+    Engine => [Domain, Locate, Codec, Analysis, Plan, Store],
     /// Plain-text, structured JSON, and EPIPE-safe stream reporting (`report`).
-    Report => [Domain, Diff, Codec, Plan] (owns_external: ["serde", "serde_json"]) (modules: {
+    Report => [Domain, Locate, Diff, Analysis, Plan] (owns_external: ["serde", "serde_json"]) (modules: {
         io    => [],
         plain => [],
         json  => [],
     }),
-    /// Command-line interface parsing and EPIPE-safe dispatch (`cli`).
-    Cli => [Domain, Plan, Engine, Report] (owns_external: ["clap"]),
+    /// Command-line interface parsing, next-step argv rendering, and EPIPE-safe dispatch (`cli`).
+    Cli => [Domain, Locate, Engine, Report] (owns_external: ["clap", "shlex"]) (modules: {
+        args        => [],
+        prescan     => [args],
+        remediation => [args],
+    }),
     /// Thin binary executable entrypoint (`src/bin/cohabity.rs`).
     Bin => [Cli] (owns_external: ["signal_hook"]),
 }

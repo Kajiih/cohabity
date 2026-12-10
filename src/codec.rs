@@ -10,9 +10,12 @@ mod seed;
 mod toml;
 mod yaml;
 
-pub use self::baseline::{decode_baseline, encode_baseline};
-pub use self::manifest::parse_manifest;
-pub use self::seed::to_json_value;
+pub use self::baseline::{BaselineRecordRef, decode_baseline, encode_baseline};
+pub use self::manifest::{
+    FIELD_REL_PATH, FIELD_STATE_KEY, IndexedFile, manifest_entry_pointer, parse_manifest_draft,
+};
+
+use std::collections::BTreeMap;
 
 use thiserror::Error;
 
@@ -27,15 +30,12 @@ const MAX_VALUE_NODES: usize = 100_000;
 /// Leading UTF-8 byte-order mark stripped transparently by JSON and JSONC decoders.
 const UTF8_BOM: char = '\u{FEFF}';
 
-/// Errors emitted while parsing documents, validating manifests, or reading baselines.
+/// Errors emitted while parsing documents, reading baselines, or encoding canonical syntax.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CodecError {
     /// Target document syntax, budget, or scalar constraint failure.
     #[error("{0}")]
     Parse(String),
-    /// Manifest schema validation failure.
-    #[error("{0}")]
-    Manifest(String),
     /// Private persisted baseline decoding or verification failure.
     #[error("{0}")]
     Baseline(String),
@@ -112,8 +112,8 @@ fn line_column_at(source: &str, byte_offset: usize) -> LineColumn {
     let clamped = byte_offset.min(source.len());
     let mut line = 1usize;
     let mut column = 1usize;
-    for (idx, character) in source.char_indices() {
-        if idx >= clamped {
+    for (index, character) in source.char_indices() {
+        if index >= clamped {
             break;
         }
         if character == '\n' {
@@ -332,4 +332,43 @@ enum BraceScanState {
     InPrimitive,
     LineComment,
     BlockComment,
+}
+
+fn map_required_string<'a>(
+    entries: &'a BTreeMap<String, Val>,
+    field: &str,
+    context: &str,
+) -> Result<&'a str, String> {
+    map_optional_string(entries, field, context)?
+        .ok_or_else(|| format!("{context} missing required string `{field}`"))
+}
+
+fn map_optional_string<'a>(
+    entries: &'a BTreeMap<String, Val>,
+    field: &str,
+    context: &str,
+) -> Result<Option<&'a str>, String> {
+    let Some(value) = entries.get(field) else {
+        return Ok(None);
+    };
+    let Val::String(text) = value else {
+        return Err(format!(
+            "{context}.{field} must be a string (null is forbidden)"
+        ));
+    };
+    Ok(Some(text.as_str()))
+}
+
+fn map_require_string_array<'a>(value: &'a Val, field: &str) -> Result<Vec<&'a str>, String> {
+    let Val::Array(items) = value else {
+        return Err(format!("{field} must be an array"));
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Val::String(text) => Ok(text.as_str()),
+            _ => Err(format!("{field}[{index}] must be a string")),
+        })
+        .collect()
 }
