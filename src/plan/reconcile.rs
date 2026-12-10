@@ -247,6 +247,12 @@ fn collect_partial_map(
     if live == desired {
         return;
     }
+    if guarded_present
+        && let Some(Val::Map(live_fields)) = live
+        && live_matches_guarded_partial_base(entries, live_fields)
+    {
+        return;
+    }
     if let Some(Val::Map(desired_fields)) = desired {
         if let Some(Val::Map(live_fields)) = live {
             let default_cov = if guarded_present {
@@ -297,6 +303,36 @@ fn collect_partial_map(
         desired: desired.cloned(),
         live: live.cloned(),
     });
+}
+
+fn live_matches_guarded_partial_base(
+    entries: &BTreeMap<String, BaseCoverage>,
+    live_fields: &BTreeMap<String, Val>,
+) -> bool {
+    let keys: BTreeSet<&str> = entries
+        .keys()
+        .chain(live_fields.keys())
+        .map(String::as_str)
+        .collect();
+    keys.into_iter().all(|key| {
+        let live_val = live_fields.get(key);
+        match entries.get(key).unwrap_or(&BaseCoverage::Covered(None)) {
+            BaseCoverage::Uncovered => live_val.is_none(),
+            BaseCoverage::Covered(base_opt) => live_val == base_opt.as_ref(),
+            BaseCoverage::PartialMap {
+                guarded_present: true,
+                entries: child_entries,
+            } => matches!(
+                live_val,
+                Some(Val::Map(child_live))
+                    if live_matches_guarded_partial_base(child_entries, child_live)
+            ),
+            BaseCoverage::PartialMap {
+                guarded_present: false,
+                ..
+            } => false,
+        }
+    })
 }
 
 /// Minimal 2-way structural diff over maps and strictly index-aligned arrays, shared by
@@ -500,6 +536,104 @@ mod tests {
         assert_eq!(deleted.as_slice()[0].pointer, "/u");
         assert_eq!(deleted.as_slice()[0].base, BaseObservation::Uncovered);
         assert_eq!(non_map_desired.as_slice()[0].pointer, "/u");
+    }
+
+    #[test]
+    fn guarded_present_partial_map_converges_on_upstream_replace_or_delete_when_untouched() {
+        let nested_hole = BaseCoverage::PartialMap {
+            guarded_present: true,
+            entries: BTreeMap::from([
+                ("x".to_owned(), BaseCoverage::Covered(Some(int_val(7)))),
+                ("innerHole".to_owned(), BaseCoverage::Uncovered),
+            ]),
+        };
+        let parent_cov = BaseCoverage::PartialMap {
+            guarded_present: false,
+            entries: BTreeMap::from([(
+                "u".to_owned(),
+                BaseCoverage::PartialMap {
+                    guarded_present: true,
+                    entries: BTreeMap::from([
+                        ("a".to_owned(), BaseCoverage::Covered(Some(int_val(1)))),
+                        ("h".to_owned(), BaseCoverage::Uncovered),
+                        ("sub".to_owned(), nested_hole),
+                    ]),
+                },
+            )]),
+        };
+        let untouched_live = map_of(vec![(
+            "u",
+            map_of(vec![
+                ("a", int_val(1)),
+                ("sub", map_of(vec![("x", int_val(7))])),
+            ]),
+        )]);
+
+        let replaced = reconcile_active(
+            &parent_cov,
+            &map_of(vec![("u", Val::Bool(false))]),
+            &untouched_live,
+        )
+        .unwrap();
+        let deleted = reconcile_active(&parent_cov, &map_of(Vec::new()), &untouched_live).unwrap();
+
+        assert_eq!(
+            replaced.as_slice(),
+            &[PatchOp::Replace {
+                pointer: "/u".to_owned(),
+                old: map_of(vec![
+                    ("a", int_val(1)),
+                    ("sub", map_of(vec![("x", int_val(7))]))
+                ]),
+                new: Val::Bool(false),
+            }]
+        );
+        assert_eq!(
+            deleted.as_slice(),
+            &[PatchOp::Remove {
+                pointer: "/u".to_owned(),
+                old: map_of(vec![
+                    ("a", int_val(1)),
+                    ("sub", map_of(vec![("x", int_val(7))]))
+                ]),
+            }]
+        );
+    }
+
+    #[test]
+    fn guarded_present_partial_map_halts_on_upstream_replace_when_removed_hole_is_populated() {
+        let parent_cov = BaseCoverage::PartialMap {
+            guarded_present: false,
+            entries: BTreeMap::from([(
+                "u".to_owned(),
+                BaseCoverage::PartialMap {
+                    guarded_present: true,
+                    entries: BTreeMap::from([
+                        ("a".to_owned(), BaseCoverage::Covered(Some(int_val(1)))),
+                        ("h".to_owned(), BaseCoverage::Uncovered),
+                    ]),
+                },
+            )]),
+        };
+        let live_with_hole = map_of(vec![(
+            "u",
+            map_of(vec![("a", int_val(1)), ("h", int_val(9))]),
+        )]);
+        let live_with_edit = map_of(vec![("u", map_of(vec![("a", int_val(2))]))]);
+
+        let hole_conflict = reconcile_active(
+            &parent_cov,
+            &map_of(vec![("u", Val::Bool(false))]),
+            &live_with_hole,
+        )
+        .unwrap_err();
+        let edit_conflict =
+            reconcile_active(&parent_cov, &map_of(Vec::new()), &live_with_edit).unwrap_err();
+
+        assert_eq!(hole_conflict.as_slice()[0].pointer, "/u");
+        assert_eq!(hole_conflict.as_slice()[0].base, BaseObservation::Uncovered);
+        assert_eq!(edit_conflict.as_slice()[0].pointer, "/u");
+        assert_eq!(edit_conflict.as_slice()[0].base, BaseObservation::Uncovered);
     }
 
     #[test]
