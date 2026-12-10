@@ -78,17 +78,26 @@ fn evaluate_single_orphan(
     };
 
     let optic = OwnershipOptic::from_domain(&record.domain);
-    let live_projection =
-        match parse_and_project_live(record.format, bytes, &optic, &[&record.base_projection]) {
-            LiveProjection::Ready { projection, .. } => projection,
-            LiveProjection::Drift { detail, .. } => {
-                return Ok(handle_drifted_orphan(
-                    manifest, is_reset, record, detail, bytes, token, batch,
-                ));
-            }
-        };
+    let live_projection = match parse_and_project_live(record.format, bytes, &optic) {
+        LiveProjection::Ready { projection, .. } => projection,
+        LiveProjection::Drift { detail, .. } => {
+            return Ok(handle_drifted_orphan(
+                manifest, is_reset, record, detail, bytes, token, batch,
+            ));
+        }
+    };
 
-    if live_projection == record.base_projection {
+    let base_projection = if record.domain.alias_mode() == crate::domain::AliasMode::Protojson {
+        optic
+            .get(&record.base_projection)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| record.base_projection.clone())
+    } else {
+        record.base_projection.clone()
+    };
+
+    if live_projection == base_projection {
         batch.target_ops.push(TargetOp::UnlinkRegular {
             rel_path: record.rel_path.clone(),
             expected: token.clone(),

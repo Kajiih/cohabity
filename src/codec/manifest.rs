@@ -198,7 +198,7 @@ fn parse_single_file(index: usize, entry: &Val) -> Result<ManifestFile, CodecErr
             })
             .collect::<Result<Vec<_>, _>>()?,
         None => {
-            vec![GuardedPath::parse("").map_err(|error| CodecError::Manifest(error.to_string()))?]
+            vec![GuardedPath::root()]
         }
     };
 

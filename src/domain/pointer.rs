@@ -1,8 +1,9 @@
 //! Validated RFC 6901 pointers, target ownership domains, and canonical pointer encoding.
 
+use std::borrow::Cow;
 use std::fmt;
 
-use thiserror::Error;
+use super::ValidationError;
 
 const ESCAPE_TILDE: char = '~';
 const ALIAS_NONE_LABEL: &str = "none";
@@ -22,25 +23,31 @@ pub struct AmbiguousAlias {
 
 impl fmt::Display for AmbiguousAlias {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let location = if self.pointer.is_empty() {
+            "<root>"
+        } else {
+            self.pointer.as_str()
+        };
         write!(
             formatter,
-            "ambiguous protojson alias at `{}`: both `{}` and `{}` present",
-            self.pointer, self.canonical, self.alias
+            "ambiguous protojson alias at `{location}`: both `{}` and `{}` present",
+            self.canonical, self.alias
         )
     }
 }
 
 impl std::error::Error for AmbiguousAlias {}
 
-/// Converts strict `lowerCamelCase` keys (leading lowercase, ASCII uppercase present, no `_`) to `snake_case`.
+/// Converts strict `lowerCamelCase` ASCII identifiers (leading lowercase, ASCII alphanumeric,
+/// at least one ASCII uppercase) to `snake_case`.
 #[must_use]
 pub fn protojson_camel_to_snake(key: &str) -> Option<String> {
     let mut chars = key.chars();
     let first = chars.next()?;
-    if !first.is_ascii_lowercase() || key.contains('_') {
-        return None;
-    }
-    if !key.bytes().any(|byte| byte.is_ascii_uppercase()) {
+    if !first.is_ascii_lowercase()
+        || !key.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        || !key.bytes().any(|byte| byte.is_ascii_uppercase())
+    {
         return None;
     }
 
@@ -57,6 +64,16 @@ pub fn protojson_camel_to_snake(key: &str) -> Option<String> {
     Some(snake)
 }
 
+/// Returns the canonical `lowerCamelCase` protojson equivalence key for `key`.
+///
+/// Valid round-tripping `snake_case` keys map to their unique `lowerCamelCase` form;
+/// all other keys (including existing `lowerCamelCase` keys and non-round-tripping names)
+/// map to themselves.
+#[must_use]
+pub fn protojson_canonical_key(key: &str) -> Cow<'_, str> {
+    protojson_snake_to_camel(key).map_or(Cow::Borrowed(key), Cow::Owned)
+}
+
 /// Field-casing canonicalization mode inside guarded scopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AliasMode {
@@ -69,11 +86,11 @@ pub enum AliasMode {
 
 impl AliasMode {
     /// Parses a manifest or baseline `aliasMode` wire label.
-    pub fn parse(raw: &str) -> Result<Self, PointerError> {
+    pub fn parse(raw: &str) -> Result<Self, ValidationError> {
         match raw {
             ALIAS_NONE_LABEL => Ok(Self::None),
             ALIAS_PROTOJSON_LABEL => Ok(Self::Protojson),
-            other => Err(PointerError::Validation(format!(
+            other => Err(ValidationError::new(format!(
                 "unsupported aliasMode `{other}`; expected `{ALIAS_NONE_LABEL}` or `{ALIAS_PROTOJSON_LABEL}`"
             ))),
         }
@@ -87,28 +104,37 @@ impl AliasMode {
             Self::Protojson => ALIAS_PROTOJSON_LABEL,
         }
     }
-}
 
-/// Errors produced when parsing RFC 6901 pointers or constructing a [`TargetDomain`].
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum PointerError {
-    /// Syntactic or invariant violation (`I1`) in pointer specifications.
-    #[error("{0}")]
-    Validation(String),
+    /// Returns the canonical lookup/storage key for `raw_key` under this aliasing mode.
+    #[must_use]
+    pub fn storage_key(self, raw_key: &str) -> Cow<'_, str> {
+        match self {
+            Self::None => Cow::Borrowed(raw_key),
+            Self::Protojson => protojson_canonical_key(raw_key),
+        }
+    }
 }
 
 /// Validated RFC 6901 pointer in `guardedPaths` (`""` root or `/a/b` literal object segments).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GuardedPath {
     segments: Vec<String>,
 }
 
 impl GuardedPath {
+    /// Returns the document-root guarded pointer (`""`).
+    #[must_use]
+    pub const fn root() -> Self {
+        Self {
+            segments: Vec::new(),
+        }
+    }
+
     /// Parses a guarded RFC 6901 pointer, rejecting bare `"/"`, malformed escapes, and `*` wildcards.
-    pub fn parse(raw: &str) -> Result<Self, PointerError> {
+    pub fn parse(raw: &str) -> Result<Self, ValidationError> {
         let segments = decode_rfc6901_segments(raw)?;
         if segments.iter().any(|segment| segment == WILDCARD_TOKEN) {
-            return Err(PointerError::Validation(format!(
+            return Err(ValidationError::new(format!(
                 "guardedPaths pointer `{raw}` cannot contain `*` wildcards"
             )));
         }
@@ -129,7 +155,7 @@ impl GuardedPath {
 }
 
 /// Segment inside a validated `runtimePaths` hole pointer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RuntimeSegment {
     /// Literal JSON/YAML/TOML object property name.
     Key(String),
@@ -154,18 +180,18 @@ impl RuntimeSegment {
 }
 
 /// Validated `runtimePaths` hole pointer strictly nested beneath a [`GuardedPath`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RuntimePath {
     segments: Vec<RuntimeSegment>,
 }
 
 impl RuntimePath {
     /// Parses a non-root runtime pointer supporting array `*` wildcards and ending in a literal key.
-    pub fn parse(raw: &str) -> Result<Self, PointerError> {
+    pub fn parse(raw: &str) -> Result<Self, ValidationError> {
         let raw_segments = decode_rfc6901_segments(raw)?;
         if raw_segments.is_empty() {
-            return Err(PointerError::Validation(
-                "runtimePaths cannot address the document root `\"\"`".to_owned(),
+            return Err(ValidationError::new(
+                "runtimePaths cannot address the document root `\"\"`",
             ));
         }
         let segments: Vec<RuntimeSegment> = raw_segments
@@ -179,7 +205,7 @@ impl RuntimePath {
             })
             .collect();
         if matches!(segments.last(), Some(RuntimeSegment::Wildcard)) {
-            return Err(PointerError::Validation(format!(
+            return Err(ValidationError::new(format!(
                 "runtimePaths pointer `{raw}` must end in a literal key segment, not `*` (Invariant I1)"
             )));
         }
@@ -208,49 +234,55 @@ pub struct TargetDomain {
 }
 
 impl TargetDomain {
-    /// Constructs a validated ownership domain enforcing `I1` and pairwise prefix disjointness.
+    /// Constructs a canonically ordered ownership domain enforcing `I1` and pairwise prefix disjointness.
     pub fn new(
-        guarded_paths: Vec<GuardedPath>,
-        runtime_paths: Vec<RuntimePath>,
+        mut guarded_paths: Vec<GuardedPath>,
+        mut runtime_paths: Vec<RuntimePath>,
         alias_mode: AliasMode,
-    ) -> Result<Self, PointerError> {
+    ) -> Result<Self, ValidationError> {
         if guarded_paths.is_empty() {
-            return Err(PointerError::Validation(
-                "guardedPaths must contain at least one RFC 6901 pointer".to_owned(),
+            return Err(ValidationError::new(
+                "guardedPaths must contain at least one RFC 6901 pointer",
             ));
         }
+        let guarded_overlap: fn(&String, &String) -> bool = match alias_mode {
+            AliasMode::None => |left, right| left == right,
+            AliasMode::Protojson => {
+                |left, right| protojson_canonical_key(left) == protojson_canonical_key(right)
+            }
+        };
         validate_disjoint_prefixes(
-            &guarded_paths
-                .iter()
-                .map(GuardedPath::segments)
-                .collect::<Vec<_>>(),
+            &guarded_paths,
             "guardedPaths",
-            |left, right| left == right,
+            GuardedPath::segments,
+            GuardedPath::as_wire_string,
+            guarded_overlap,
         )?;
         let runtime_overlap: fn(&RuntimeSegment, &RuntimeSegment) -> bool = match alias_mode {
             AliasMode::None => RuntimeSegment::overlaps,
             AliasMode::Protojson => segments_protojson_equivalent,
         };
         validate_disjoint_prefixes(
-            &runtime_paths
-                .iter()
-                .map(RuntimePath::segments)
-                .collect::<Vec<_>>(),
+            &runtime_paths,
             "runtimePaths",
+            RuntimePath::segments,
+            RuntimePath::as_wire_string,
             runtime_overlap,
         )?;
         validate_runtime_container_consistency(&runtime_paths, alias_mode)?;
         for runtime in &runtime_paths {
-            let matches_guarded = guarded_paths
-                .iter()
-                .any(|guarded| is_strictly_nested_under(guarded.segments(), runtime.segments()));
+            let matches_guarded = guarded_paths.iter().any(|guarded| {
+                is_strictly_nested_under(guarded.segments(), runtime.segments(), alias_mode)
+            });
             if !matches_guarded {
-                return Err(PointerError::Validation(format!(
+                return Err(ValidationError::new(format!(
                     "runtimePaths entry `{}` must be strictly nested beneath a guardedPath",
                     runtime.as_wire_string()
                 )));
             }
         }
+        guarded_paths.sort();
+        runtime_paths.sort();
         Ok(Self {
             guarded_paths,
             runtime_paths,
@@ -310,6 +342,20 @@ impl PointerBuilder {
         Self { encoded: next }
     }
 
+    /// Returns a child pointer for array element `index`.
+    #[must_use]
+    pub fn child_index(&self, index: usize) -> Self {
+        Self {
+            encoded: format!("{}/{index}", self.encoded),
+        }
+    }
+
+    /// Borrows the encoded RFC 6901 pointer string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.encoded
+    }
+
     /// Consumes the builder into an owned RFC 6901 pointer string.
     #[must_use]
     pub fn into_string(self) -> String {
@@ -317,8 +363,25 @@ impl PointerBuilder {
     }
 }
 
+fn decode_rfc6901_segments(raw: &str) -> Result<Vec<String>, ValidationError> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw == "/" {
+        return Err(ValidationError::new(
+            "bare `\"/\"` pointer is rejected as ambiguous; use `\"\"` for document root",
+        ));
+    }
+    let Some(rest) = raw.strip_prefix('/') else {
+        return Err(ValidationError::new(format!(
+            "RFC 6901 pointer `{raw}` must be empty or start with `/`"
+        )));
+    };
+    rest.split('/').map(unescape_rfc6901_segment).collect()
+}
+
 /// Unescapes a single RFC 6901 reference token (`~1` → `/`, `~0` → `~`) in one pass.
-pub fn unescape_rfc6901_segment(raw: &str) -> Result<String, PointerError> {
+fn unescape_rfc6901_segment(raw: &str) -> Result<String, ValidationError> {
     let mut out = String::with_capacity(raw.len());
     let mut characters = raw.chars();
     while let Some(character) = characters.next() {
@@ -330,36 +393,18 @@ pub fn unescape_rfc6901_segment(raw: &str) -> Result<String, PointerError> {
             Some('0') => out.push('~'),
             Some('1') => out.push('/'),
             Some(other) => {
-                return Err(PointerError::Validation(format!(
+                return Err(ValidationError::new(format!(
                     "invalid RFC 6901 escape `~{other}` in pointer token"
                 )));
             }
             None => {
-                return Err(PointerError::Validation(
-                    "dangling `~` escape at end of RFC 6901 pointer token".to_owned(),
+                return Err(ValidationError::new(
+                    "dangling `~` escape at end of RFC 6901 pointer token",
                 ));
             }
         }
     }
     Ok(out)
-}
-
-fn decode_rfc6901_segments(raw: &str) -> Result<Vec<String>, PointerError> {
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
-    if raw == "/" {
-        return Err(PointerError::Validation(
-            "bare `\"/\"` pointer is rejected as ambiguous; use `\"\"` for document root"
-                .to_owned(),
-        ));
-    }
-    let Some(rest) = raw.strip_prefix('/') else {
-        return Err(PointerError::Validation(format!(
-            "RFC 6901 pointer `{raw}` must be empty or start with `/`"
-        )));
-    };
-    rest.split('/').map(unescape_rfc6901_segment).collect()
 }
 
 fn encode_rfc6901_segments(segments: &[String]) -> String {
@@ -389,31 +434,47 @@ fn append_escaped_segment(out: &mut String, segment: &str) {
     }
 }
 
-fn is_strictly_nested_under(guarded: &[String], runtime: &[RuntimeSegment]) -> bool {
+fn is_strictly_nested_under(
+    guarded: &[String],
+    runtime: &[RuntimeSegment],
+    alias_mode: AliasMode,
+) -> bool {
     guarded.len() < runtime.len()
         && guarded
             .iter()
             .zip(runtime.iter())
-            .all(|(expected, segment)| matches!(segment, RuntimeSegment::Key(actual) if actual == expected))
+            .all(|(expected, segment)| match segment {
+                RuntimeSegment::Key(actual) => match alias_mode {
+                    AliasMode::None => actual == expected,
+                    AliasMode::Protojson => {
+                        protojson_canonical_key(actual) == protojson_canonical_key(expected)
+                    }
+                },
+                RuntimeSegment::Wildcard => false,
+            })
 }
 
-fn validate_disjoint_prefixes<T, F>(
-    paths: &[&[T]],
+fn validate_disjoint_prefixes<P, T>(
+    paths: &[P],
     label: &str,
-    segments_overlap: F,
-) -> Result<(), PointerError>
-where
-    F: Fn(&T, &T) -> bool,
-{
+    segments_of: impl Fn(&P) -> &[T],
+    wire_of: impl Fn(&P) -> String,
+    segments_overlap: impl Fn(&T, &T) -> bool,
+) -> Result<(), ValidationError> {
     for (left_index, left) in paths.iter().enumerate() {
+        let left_segments = segments_of(left);
         for right in paths.iter().skip(left_index + 1) {
-            if left
+            if left_segments
                 .iter()
-                .zip(right.iter())
-                .all(|(left_seg, right_seg)| segments_overlap(left_seg, right_seg))
+                .zip(segments_of(right).iter())
+                .all(|(left_segment, right_segment)| segments_overlap(left_segment, right_segment))
             {
-                return Err(PointerError::Validation(format!(
-                    "overlapping or duplicate entries inside `{label}` are forbidden"
+                let left_wire = wire_of(left);
+                let right_wire = wire_of(right);
+                let left_label = format_pointer_label(&left_wire);
+                let right_label = format_pointer_label(&right_wire);
+                return Err(ValidationError::new(format!(
+                    "overlapping or duplicate entries `{left_label}` and `{right_label}` inside `{label}` are forbidden",
                 )));
             }
         }
@@ -424,14 +485,15 @@ where
 fn validate_runtime_container_consistency(
     runtime_paths: &[RuntimePath],
     alias_mode: AliasMode,
-) -> Result<(), PointerError> {
+) -> Result<(), ValidationError> {
     for (left_index, left) in runtime_paths.iter().enumerate() {
         for right in runtime_paths.iter().skip(left_index + 1) {
-            for (left_seg, right_seg) in left.segments().iter().zip(right.segments().iter()) {
-                match (left_seg, right_seg) {
+            for (left_segment, right_segment) in left.segments().iter().zip(right.segments().iter())
+            {
+                match (left_segment, right_segment) {
                     (RuntimeSegment::Wildcard, RuntimeSegment::Key(_))
                     | (RuntimeSegment::Key(_), RuntimeSegment::Wildcard) => {
-                        return Err(PointerError::Validation(format!(
+                        return Err(ValidationError::new(format!(
                             "runtimePaths `{}` and `{}` cannot mix wildcard `*` and literal key at the same container",
                             left.as_wire_string(),
                             right.as_wire_string()
@@ -439,9 +501,9 @@ fn validate_runtime_container_consistency(
                     }
                     (RuntimeSegment::Key(_), RuntimeSegment::Key(_)) => {
                         let same_container = match alias_mode {
-                            AliasMode::None => left_seg == right_seg,
+                            AliasMode::None => left_segment == right_segment,
                             AliasMode::Protojson => {
-                                segments_protojson_equivalent(left_seg, right_seg)
+                                segments_protojson_equivalent(left_segment, right_segment)
                             }
                         };
                         if !same_container {
@@ -460,11 +522,34 @@ fn segments_protojson_equivalent(left: &RuntimeSegment, right: &RuntimeSegment) 
     match (left, right) {
         (RuntimeSegment::Wildcard, _) | (_, RuntimeSegment::Wildcard) => true,
         (RuntimeSegment::Key(left_key), RuntimeSegment::Key(right_key)) => {
-            left_key == right_key
-                || protojson_camel_to_snake(left_key).as_deref() == Some(right_key.as_str())
-                || protojson_camel_to_snake(right_key).as_deref() == Some(left_key.as_str())
+            protojson_canonical_key(left_key) == protojson_canonical_key(right_key)
         }
     }
+}
+
+/// Exact inverse of [`protojson_camel_to_snake`], verified by round-trip to prevent false matches.
+fn protojson_snake_to_camel(snake: &str) -> Option<String> {
+    if !snake.contains('_') {
+        return None;
+    }
+    let mut camel = String::with_capacity(snake.len());
+    let mut characters = snake.chars();
+    while let Some(character) = characters.next() {
+        if character == '_' {
+            let next = characters.next()?;
+            if !next.is_ascii_lowercase() {
+                return None;
+            }
+            camel.push(next.to_ascii_uppercase());
+        } else {
+            camel.push(character);
+        }
+    }
+    (protojson_camel_to_snake(&camel).as_deref() == Some(snake)).then_some(camel)
+}
+
+const fn format_pointer_label(wire: &str) -> &str {
+    if wire.is_empty() { "\"\"" } else { wire }
 }
 
 #[cfg(test)]
@@ -607,5 +692,80 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn target_domain_canonicalizes_entry_order_and_names_conflicting_pointers() {
+        let first = TargetDomain::new(
+            vec![
+                GuardedPath::parse("/z").unwrap(),
+                GuardedPath::parse("/a").unwrap(),
+            ],
+            vec![
+                RuntimePath::parse("/z/two").unwrap(),
+                RuntimePath::parse("/a/one").unwrap(),
+            ],
+            AliasMode::None,
+        )
+        .unwrap();
+        let reordered = TargetDomain::new(
+            vec![
+                GuardedPath::parse("/a").unwrap(),
+                GuardedPath::parse("/z").unwrap(),
+            ],
+            vec![
+                RuntimePath::parse("/a/one").unwrap(),
+                RuntimePath::parse("/z/two").unwrap(),
+            ],
+            AliasMode::None,
+        )
+        .unwrap();
+        let overlap = TargetDomain::new(
+            vec![
+                GuardedPath::parse("/settings").unwrap(),
+                GuardedPath::parse("/settings/theme").unwrap(),
+            ],
+            Vec::new(),
+            AliasMode::None,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(first, reordered);
+        assert!(overlap.contains("`/settings`"));
+        assert!(overlap.contains("`/settings/theme`"));
+    }
+
+    #[test]
+    fn protojson_canonical_key_leaves_non_identifier_keys_unchanged() {
+        assert_eq!(
+            protojson_canonical_key("editor.font_size"),
+            "editor.font_size"
+        );
+        assert_eq!(protojson_canonical_key("bin/my_tool"), "bin/my_tool");
+        assert_eq!(protojson_canonical_key("my-plugin_v2"), "my-plugin_v2");
+        assert_eq!(protojson_camel_to_snake("a*B"), None);
+    }
+
+    #[test]
+    fn root_pointer_errors_render_readable_labels() {
+        let alias = AmbiguousAlias {
+            pointer: String::new(),
+            canonical: "fooBar".to_owned(),
+            alias: "foo_bar".to_owned(),
+        };
+        let overlap = TargetDomain::new(
+            vec![
+                GuardedPath::parse("").unwrap(),
+                GuardedPath::parse("/settings").unwrap(),
+            ],
+            Vec::new(),
+            AliasMode::None,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(alias.to_string().contains("`<root>`"));
+        assert!(overlap.contains("`\"\"`"));
     }
 }

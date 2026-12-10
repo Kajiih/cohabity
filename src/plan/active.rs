@@ -8,7 +8,7 @@ use crate::domain::{
     BackupWrite, BaselineRecord, BaselineWrite, CommitBatch, ConfigFormat, FileToken,
     InspectedTarget, Manifest, ManifestFile, RelPath, TargetOp, Val,
 };
-use crate::optic::OwnershipOptic;
+use crate::optic::{OwnershipOptic, ValidatedDesired};
 
 use super::batch::{LiveProjection, parse_and_project_live};
 use super::model::{
@@ -18,9 +18,7 @@ use super::model::{
 /// Validated desired document and compiled optic cached across preflight and evaluation.
 pub(super) struct PreparedDesired<'manifest> {
     pub(super) file: &'manifest ManifestFile,
-    pub(super) optic: OwnershipOptic,
-    pub(super) desired_tree: Val,
-    pub(super) desired_projection: Val,
+    pub(super) validated: ValidatedDesired,
 }
 
 /// Pre-parses and validates every active manifest entry's desired file upfront (`Invariant I2`).
@@ -44,18 +42,19 @@ pub(super) fn validate_all_desired<'manifest>(
             PlanError::InvalidDesired(format!("invalid desired config for `{label}`: {error}"))
         })?;
         let optic = OwnershipOptic::from_domain(&file.domain);
-        optic.validate_desired(&desired_tree).map_err(|error| {
-            PlanError::InvalidDesired(format!("desired config `{label}` violates I2: {error}"))
+        let validated = optic.validate(desired_tree).map_err(|violations| {
+            let first = &violations[0];
+            let pointer = if first.pointer.is_empty() {
+                "<root>"
+            } else {
+                first.pointer.as_str()
+            };
+            PlanError::InvalidDesired(format!(
+                "desired config `{label}` violates I2 at `{pointer}`: {}",
+                first.message
+            ))
         })?;
-        let desired_projection = optic.get(&desired_tree).map_err(|error| {
-            PlanError::InvalidDesired(format!("invalid desired config for `{label}`: {error}"))
-        })?;
-        prepared.push(PreparedDesired {
-            file,
-            optic,
-            desired_tree,
-            desired_projection,
-        });
+        prepared.push(PreparedDesired { file, validated });
     }
     Ok(prepared)
 }
@@ -132,14 +131,18 @@ impl ActiveEvaluator<'_> {
 
         let outcome = match inspected {
             InspectedTarget::RetireSymlink { link_target } => {
-                let rendered_bytes = render_bytes(file.format, &prepared.desired_tree)?;
+                let rendered_bytes = render_bytes(file.format, prepared.validated.tree())?;
                 self.batch.target_ops.push(TargetOp::RetireSymlink {
                     rel_path: file.rel_path.clone(),
                     expected_link: link_target.clone(),
                     mode: file.mode,
                     content_bytes: rendered_bytes,
                 });
-                self.stage_baseline_update(file, &prepared.desired_projection, existing_baseline)?;
+                self.stage_baseline_update(
+                    file,
+                    prepared.validated.projection(),
+                    existing_baseline,
+                )?;
                 if self.is_reset {
                     FileOutcome::Reset { backed_up: false }
                 } else {
@@ -148,7 +151,7 @@ impl ActiveEvaluator<'_> {
             }
             InspectedTarget::Missing => {
                 if file.create_if_missing {
-                    let rendered_bytes = render_bytes(file.format, &prepared.desired_tree)?;
+                    let rendered_bytes = render_bytes(file.format, prepared.validated.tree())?;
                     self.batch.target_ops.push(TargetOp::Create {
                         rel_path: file.rel_path.clone(),
                         mode: file.mode,
@@ -156,7 +159,7 @@ impl ActiveEvaluator<'_> {
                     });
                     self.stage_baseline_update(
                         file,
-                        &prepared.desired_projection,
+                        prepared.validated.projection(),
                         existing_baseline,
                     )?;
                     if self.is_reset {
@@ -203,19 +206,12 @@ impl ActiveEvaluator<'_> {
         live: RegularLive<'_>,
     ) -> Result<FileOutcome, PlanError> {
         let file = prepared.file;
-        let compatible_base = compatible_base_projection(
-            existing_baseline,
-            file,
-            &prepared.optic,
-            &prepared.desired_projection,
-        );
-        let mut references = vec![&prepared.desired_projection];
-        if let Some(base_projection) = &compatible_base {
-            references.push(base_projection);
-        }
+        let optic = prepared.validated.optic();
+        let desired_projection = prepared.validated.projection();
+        let compatible_base = compatible_base_projection(existing_baseline, file, optic);
 
         let (live_tree, live_projection) =
-            match parse_and_project_live(file.format, live.bytes, &prepared.optic, &references) {
+            match parse_and_project_live(file.format, live.bytes, optic) {
                 LiveProjection::Ready { tree, projection } => (tree, projection),
                 LiveProjection::Drift { detail, tree } => {
                     return self.handle_drift(
@@ -230,9 +226,9 @@ impl ActiveEvaluator<'_> {
                 }
             };
 
-        if live_projection == prepared.desired_projection {
-            if baseline_needs_write(file, &prepared.desired_projection, existing_baseline) {
-                self.stage_baseline_update(file, &prepared.desired_projection, existing_baseline)?;
+        if live_projection == *desired_projection {
+            if baseline_needs_write(file, desired_projection, existing_baseline) {
+                self.stage_baseline_update(file, desired_projection, existing_baseline)?;
             }
             if live.raw_mode != file.mode.bits() {
                 self.batch.target_ops.push(TargetOp::ChmodRegular {
@@ -252,7 +248,7 @@ impl ActiveEvaluator<'_> {
         }
 
         if compatible_base.as_ref() == Some(&live_projection) {
-            let grafted = match prepared.optic.put(&prepared.desired_tree, Some(&live_tree)) {
+            let grafted = match prepared.validated.put(&live_tree) {
                 Ok(tree) => tree,
                 Err(alias_conflict) => {
                     return self.handle_drift(
@@ -274,7 +270,7 @@ impl ActiveEvaluator<'_> {
                 mode: file.mode,
                 content_bytes: rendered_bytes,
             });
-            self.stage_baseline_update(file, &prepared.desired_projection, existing_baseline)?;
+            self.stage_baseline_update(file, desired_projection, existing_baseline)?;
             return Ok(if self.is_reset {
                 FileOutcome::Reset { backed_up: false }
             } else {
@@ -282,7 +278,7 @@ impl ActiveEvaluator<'_> {
             });
         }
 
-        let diffs = diff_trees(&prepared.desired_projection, &live_projection);
+        let diffs = diff_trees(desired_projection, &live_projection);
         self.handle_drift(
             prepared,
             DriftDetail::Structural(diffs),
@@ -306,9 +302,10 @@ impl ActiveEvaluator<'_> {
         }
 
         let file = prepared.file;
-        let grafted = prepared
-            .optic
-            .put_for_reset(&prepared.desired_tree, live.tree);
+        let grafted = live.tree.map_or_else(
+            || prepared.validated.tree().clone(),
+            |live_doc| prepared.validated.put_for_reset(live_doc),
+        );
         let rendered_bytes = render_bytes(file.format, &grafted)?;
         let backup = BackupWrite {
             suffix: self.manifest.backup_suffix().clone(),
@@ -321,7 +318,7 @@ impl ActiveEvaluator<'_> {
             mode: file.mode,
             content_bytes: rendered_bytes,
         });
-        self.stage_baseline_update(file, &prepared.desired_projection, existing_baseline)?;
+        self.stage_baseline_update(file, prepared.validated.projection(), existing_baseline)?;
         Ok(FileOutcome::Reset { backed_up: true })
     }
 
@@ -363,13 +360,18 @@ fn compatible_base_projection(
     existing_baseline: Option<&BaselineRecord>,
     file: &ManifestFile,
     target_optic: &OwnershipOptic,
-    desired_projection: &Val,
 ) -> Option<Val> {
     let base_record = existing_baseline?;
     if base_record.format != file.format {
         return None;
     }
     if base_record.domain == file.domain {
+        if file.domain.alias_mode() == crate::domain::AliasMode::Protojson {
+            return target_optic
+                .get(&base_record.base_projection)
+                .ok()
+                .flatten();
+        }
         return Some(base_record.base_projection.clone());
     }
     let base_optic = OwnershipOptic::from_domain(&base_record.domain);
@@ -377,8 +379,9 @@ fn compatible_base_projection(
         return None;
     }
     target_optic
-        .get_with_references(&base_record.base_projection, &[desired_projection])
+        .get(&base_record.base_projection)
         .ok()
+        .flatten()
 }
 
 fn render_bytes(format: ConfigFormat, tree: &Val) -> Result<Vec<u8>, PlanError> {
@@ -633,7 +636,7 @@ mod tests {
                 state_key: key,
                 format: ConfigFormat::Json,
                 domain,
-                base_projection: optic.get(&base_tree).unwrap(),
+                base_projection: optic.get(&base_tree).unwrap().unwrap(),
             },
         )]);
         let snapshot = test_snapshot(

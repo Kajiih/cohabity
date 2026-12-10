@@ -7,9 +7,50 @@ mod graft;
 mod project;
 mod trie;
 
-pub use self::trie::{OpticError, OwnershipOptic};
+pub use self::trie::{I2Violation, OwnershipOptic};
 
-use crate::domain::{AliasMode, AmbiguousAlias, TargetDomain, Val};
+use crate::domain::{AmbiguousAlias, TargetDomain, Val};
+
+/// Desired document proven to satisfy Invariant `I2`, with its compiled optic and projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedDesired {
+    optic: OwnershipOptic,
+    tree: Val,
+    projection: Val,
+}
+
+impl ValidatedDesired {
+    /// Returns the compiled ownership optic of the target domain.
+    #[must_use]
+    pub const fn optic(&self) -> &OwnershipOptic {
+        &self.optic
+    }
+
+    /// Returns the full validated desired document.
+    #[must_use]
+    pub const fn tree(&self) -> &Val {
+        &self.tree
+    }
+
+    /// Returns the guarded projection `Project(D, G, R)`.
+    #[must_use]
+    pub const fn projection(&self) -> &Val {
+        &self.projection
+    }
+
+    /// Grafts this validated desired tree onto `live`, preserving unguarded siblings and
+    /// `runtimePaths` holes while halting on guarded/hole protojson alias collisions.
+    pub fn put(&self, live: &Val) -> Result<Val, AmbiguousAlias> {
+        graft::graft_tree(&self.optic.root, &self.tree, live, self.optic.alias_mode)
+    }
+
+    /// Grafts this validated desired tree during `reset`, dropping only colliding live branches
+    /// while preserving unguarded siblings and non-colliding holes.
+    #[must_use]
+    pub fn put_for_reset(&self, live: &Val) -> Val {
+        graft::graft_tree_for_reset(&self.optic.root, &self.tree, live, self.optic.alias_mode)
+    }
+}
 
 impl OwnershipOptic {
     /// Compiles `(guardedPaths, runtimePaths, aliasMode)` into an ownership optic trie.
@@ -18,42 +59,28 @@ impl OwnershipOptic {
         trie::compile_domain(domain)
     }
 
-    /// Validates **Invariant I2** against `desired` and rejects ambiguous protojson keys in `desired`.
-    pub fn validate_desired(&self, desired: &Val) -> Result<(), OpticError> {
-        trie::validate_desired(&self.root, desired)?;
-        if self.alias_mode == AliasMode::Protojson {
-            let _ = project::project_tree(&self.root, desired, &[desired], self.alias_mode)
-                .map_err(|conflict| OpticError::InvalidDesired(conflict.to_string()))?;
+    /// Proves Invariant `I2` (and, under protojson, alias unambiguity) for `desired`,
+    /// collecting every violation before projecting.
+    pub fn validate(self, desired: Val) -> Result<ValidatedDesired, Vec<I2Violation>> {
+        let violations = trie::collect_desired_errors(&self.root, &desired, self.alias_mode);
+        if !violations.is_empty() {
+            return Err(violations);
         }
-        Ok(())
+        let projection = project::project_tree(&self.root, &desired, self.alias_mode)
+            .map_err(|conflict| vec![I2Violation::from(conflict)])?;
+        Ok(ValidatedDesired {
+            optic: self,
+            projection: projection.unwrap_or(Val::Null),
+            tree: desired,
+        })
     }
 
     /// Projects `tree` onto owned `guardedPaths` while stripping `runtimePaths` holes and siblings.
-    pub fn get(&self, tree: &Val) -> Result<Val, AmbiguousAlias> {
-        self.get_with_references(tree, &[])
-    }
-
-    /// Projects `tree` using known canonical field names gathered from aligned `references`.
-    pub fn get_with_references(
-        &self,
-        tree: &Val,
-        references: &[&Val],
-    ) -> Result<Val, AmbiguousAlias> {
-        Ok(
-            project::project_tree(&self.root, tree, references, self.alias_mode)?
-                .unwrap_or(Val::Null),
-        )
-    }
-
-    /// Grafts `desired` onto optional `live`, preserving unguarded siblings and `runtimePaths` holes.
-    pub fn put(&self, desired: &Val, live: Option<&Val>) -> Result<Val, AmbiguousAlias> {
-        graft::graft_tree(&self.root, desired, live, self.alias_mode)
-    }
-
-    /// Grafts `desired` during `reset`, dropping only conflicting live `runtimePaths` holes while preserving siblings.
-    #[must_use]
-    pub fn put_for_reset(&self, desired: &Val, live: Option<&Val>) -> Val {
-        graft::graft_tree_for_reset(&self.root, desired, live, self.alias_mode)
+    ///
+    /// Returns `Ok(None)` when `guardedPaths` are non-root and `tree` is not a mapping container,
+    /// distinguishing an unprojectable root from a literal `null` value.
+    pub fn get(&self, tree: &Val) -> Result<Option<Val>, AmbiguousAlias> {
+        project::project_tree(&self.root, tree, self.alias_mode)
     }
 
     /// Returns `true` when `self` owns every path guarded by `narrower` under the same `AliasMode`.
@@ -70,7 +97,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::domain::{GuardedPath, IntVal, RuntimePath};
+    use crate::domain::{AliasMode, GuardedPath, IntVal, RuntimePath};
 
     fn test_optic(guarded: &[&str], runtime: &[&str], mode: AliasMode) -> OwnershipOptic {
         let domain = TargetDomain::new(
@@ -138,9 +165,9 @@ mod tests {
             ),
         ]);
 
-        let desired_proj = optic.get(&desired).unwrap();
-        let live_proj = optic.get_with_references(&live, &[&desired]).unwrap();
-        let grafted = optic.put(&desired, Some(&live)).unwrap();
+        let validated = optic.validate(desired).unwrap();
+        let live_proj = validated.optic().get(&live).unwrap();
+        let grafted = validated.put(&live).unwrap();
         let expected_graft = map_of(vec![
             (
                 "userSettings",
@@ -165,7 +192,7 @@ mod tests {
             ),
         ]);
 
-        assert_eq!(live_proj, desired_proj);
+        assert_eq!(live_proj.as_ref(), Some(validated.projection()));
         assert_eq!(grafted, expected_graft);
     }
 
@@ -196,20 +223,21 @@ mod tests {
             ]),
         )]);
 
+        let validated = optic.validate(desired).unwrap();
         assert!(matches!(
-            optic.get_with_references(&ambiguous_guarded, &[&desired]),
+            validated.optic().get(&ambiguous_guarded),
             Err(AmbiguousAlias { .. })
         ));
         assert!(matches!(
-            optic.get_with_references(&ambiguous_hole, &[&desired]),
+            validated.optic().get(&ambiguous_hole),
             Err(AmbiguousAlias { .. })
         ));
         assert!(matches!(
-            optic.put(&desired, Some(&ambiguous_guarded)),
+            validated.put(&ambiguous_guarded),
             Err(AmbiguousAlias { .. })
         ));
         assert!(matches!(
-            optic.put(&desired, Some(&ambiguous_hole)),
+            validated.put(&ambiguous_hole),
             Err(AmbiguousAlias { .. })
         ));
     }
@@ -237,7 +265,7 @@ mod tests {
             ("unguardedSibling", Val::String("preserve".to_owned())),
         ]);
 
-        let reset = optic.put_for_reset(&desired, Some(&live));
+        let reset = optic.validate(desired).unwrap().put_for_reset(&live);
         let expected = map_of(vec![
             (
                 "userSettings",
@@ -270,12 +298,14 @@ mod tests {
             map_of(vec![("localHostname", Val::String("live-host".to_owned()))]),
         )]);
 
-        let created = optic.put(&desired, None).unwrap();
-        let updated = optic.put(&desired, Some(&live)).unwrap();
-        let expected_proj = optic.get(&desired).unwrap();
+        let validated = optic.validate(desired).unwrap();
+        let missing_section = map_of(vec![]);
+        let seeded = validated.put(&missing_section).unwrap();
+        let updated = validated.put(&live).unwrap();
+        let expected_proj = Some(validated.projection().clone());
 
         assert_eq!(
-            created,
+            seeded,
             map_of(vec![(
                 "userSettings",
                 map_of(vec![
@@ -284,8 +314,8 @@ mod tests {
                 ]),
             )])
         );
-        assert_eq!(optic.get(&created).unwrap(), expected_proj);
-        assert_eq!(optic.get(&updated).unwrap(), expected_proj);
+        assert_eq!(validated.optic().get(&seeded).unwrap(), expected_proj);
+        assert_eq!(validated.optic().get(&updated).unwrap(), expected_proj);
     }
 
     #[test]
@@ -333,18 +363,15 @@ mod tests {
             ("*", Val::String("changed-star".to_owned())),
         ]);
 
-        assert!(optic.validate_desired(&invalid_desired).is_err());
-        assert!(optic.validate_desired(&valid_with_star_sibling).is_ok());
-        assert_eq!(
-            optic
-                .get(
-                    &optic
-                        .put(&valid_with_star_sibling, Some(&live_with_hole))
-                        .unwrap()
-                )
-                .unwrap(),
-            optic.get(&valid_with_star_sibling).unwrap()
-        );
+        let invalid_result = optic.clone().validate(invalid_desired);
+        let validated = optic.validate(valid_with_star_sibling).unwrap();
+        let reprojected = validated
+            .optic()
+            .get(&validated.put(&live_with_hole).unwrap())
+            .unwrap();
+
+        assert!(invalid_result.is_err());
+        assert_eq!(reprojected.as_ref(), Some(validated.projection()));
     }
 
     #[test]
@@ -367,6 +394,341 @@ mod tests {
         assert_eq!(error.alias, "foo_bar");
     }
 
+    #[test]
+    fn protojson_snake_case_runtime_path_strips_camel_case_live_hole_and_preserves_it() {
+        let optic = test_optic(
+            &["/userSettings"],
+            &["/userSettings/local_hostname"],
+            AliasMode::Protojson,
+        );
+        let desired = map_of(vec![(
+            "userSettings",
+            map_of(vec![
+                ("autoCompact", Val::Bool(true)),
+                ("localHostname", Val::String("seed".to_owned())),
+            ]),
+        )]);
+        let live = map_of(vec![(
+            "userSettings",
+            map_of(vec![
+                ("auto_compact", Val::Bool(true)),
+                ("localHostname", Val::String("secret-host".to_owned())),
+            ]),
+        )]);
+
+        let validated = optic.validate(desired).unwrap();
+        let live_proj = validated.optic().get(&live).unwrap();
+        let grafted = validated.put(&live).unwrap();
+        assert_eq!(live_proj.as_ref(), Some(validated.projection()));
+        assert_eq!(
+            grafted,
+            map_of(vec![(
+                "userSettings",
+                map_of(vec![
+                    ("autoCompact", Val::Bool(true)),
+                    ("localHostname", Val::String("secret-host".to_owned())),
+                ]),
+            )])
+        );
+    }
+
+    #[test]
+    fn protojson_merges_alias_equivalent_runtime_parents_into_single_trie_node() {
+        let optic = test_optic(
+            &[""],
+            &["/myGroup/firstHole", "/my_group/secondHole"],
+            AliasMode::Protojson,
+        );
+        let desired = map_of(vec![("myGroup", map_of(vec![("flag", Val::Bool(true))]))]);
+        let live = map_of(vec![(
+            "my_group",
+            map_of(vec![
+                ("flag", Val::Bool(false)),
+                ("first_hole", Val::Int(IntVal::from_i64(1))),
+                ("secondHole", Val::Int(IntVal::from_i64(2))),
+            ]),
+        )]);
+
+        let validated = optic.validate(desired).unwrap();
+        assert_eq!(
+            validated.put(&live).unwrap(),
+            map_of(vec![(
+                "myGroup",
+                map_of(vec![
+                    ("flag", Val::Bool(true)),
+                    ("firstHole", Val::Int(IntVal::from_i64(1))),
+                    ("secondHole", Val::Int(IntVal::from_i64(2))),
+                ]),
+            )])
+        );
+    }
+
+    #[test]
+    fn put_for_reset_does_not_reseed_nested_holes_under_colliding_parent_container() {
+        let optic = test_optic(&[""], &["/myGroup/secretToken"], AliasMode::Protojson);
+        let desired = map_of(vec![(
+            "myGroup",
+            map_of(vec![
+                ("flag", Val::Bool(true)),
+                ("secretToken", Val::String("seed-token".to_owned())),
+            ]),
+        )]);
+        let live = map_of(vec![
+            (
+                "myGroup",
+                map_of(vec![("secretToken", Val::String("one".to_owned()))]),
+            ),
+            (
+                "my_group",
+                map_of(vec![("secretToken", Val::String("two".to_owned()))]),
+            ),
+        ]);
+
+        assert_eq!(
+            optic.validate(desired).unwrap().put_for_reset(&live),
+            map_of(vec![("myGroup", map_of(vec![("flag", Val::Bool(true))]))])
+        );
+    }
+
+    #[test]
+    fn put_rejects_live_alias_collision_inside_guarded_opaque_subtree() {
+        let optic = test_optic(&["/userSettings"], &[], AliasMode::Protojson);
+        let desired = map_of(vec![("userSettings", map_of(vec![("a", Val::Bool(true))]))]);
+        let live = map_of(vec![(
+            "userSettings",
+            map_of(vec![(
+                "nested",
+                map_of(vec![("fooBar", Val::Null), ("foo_bar", Val::Null)]),
+            )]),
+        )]);
+
+        let error = optic.validate(desired).unwrap().put(&live).unwrap_err();
+        assert_eq!(error.pointer, "/userSettings/nested");
+    }
+
+    #[test]
+    fn validate_collects_multiple_protojson_collisions_and_subsumes_checks_root_boundary() {
+        let optic = test_optic(&[""], &["/myGroup/hole"], AliasMode::Protojson);
+        let narrow = test_optic(&["/myGroup"], &[], AliasMode::Protojson);
+        let bad_desired = map_of(vec![
+            (
+                "myGroup",
+                map_of(vec![("oneTwo", Val::Null), ("one_two", Val::Null)]),
+            ),
+            (
+                "other",
+                map_of(vec![("threeFour", Val::Null), ("three_four", Val::Null)]),
+            ),
+        ]);
+
+        let violations = optic.clone().validate(bad_desired).unwrap_err();
+        assert_eq!(violations.len(), 2);
+        assert!(!optic.subsumes(&narrow));
+    }
+
+    #[test]
+    fn protojson_snake_runtime_path_with_camel_seed_and_snake_live_emits_single_key() {
+        let optic = test_optic(
+            &["/userSettings"],
+            &["/userSettings/local_hostname"],
+            AliasMode::Protojson,
+        );
+        let desired = map_of(vec![(
+            "userSettings",
+            map_of(vec![
+                ("autoCompact", Val::Bool(true)),
+                ("localHostname", Val::String("seed".to_owned())),
+            ]),
+        )]);
+        let live = map_of(vec![(
+            "userSettings",
+            map_of(vec![
+                ("auto_compact", Val::Bool(true)),
+                ("local_hostname", Val::String("live-val".to_owned())),
+            ]),
+        )]);
+        let expected = map_of(vec![(
+            "userSettings",
+            map_of(vec![
+                ("autoCompact", Val::Bool(true)),
+                ("localHostname", Val::String("live-val".to_owned())),
+            ]),
+        )]);
+
+        let validated = optic.validate(desired).unwrap();
+        let applied = validated.put(&live).unwrap();
+        let reset = validated.put_for_reset(&live);
+        assert_eq!(applied, expected);
+        assert_eq!(reset, expected);
+        assert_eq!(
+            validated.optic().get(&applied).unwrap().as_ref(),
+            Some(validated.projection())
+        );
+    }
+
+    #[test]
+    fn protojson_applies_to_guarded_path_segments() {
+        let colliding = TargetDomain::new(
+            vec![
+                GuardedPath::parse("/userSettings").unwrap(),
+                GuardedPath::parse("/user_settings").unwrap(),
+            ],
+            Vec::new(),
+            AliasMode::Protojson,
+        );
+        let optic = test_optic(&["/autoCompact"], &[], AliasMode::Protojson);
+        let desired = map_of(vec![("autoCompact", Val::Bool(true))]);
+        let snake_live = map_of(vec![
+            ("auto_compact", Val::Bool(true)),
+            ("other", Val::Int(IntVal::from_i64(1))),
+        ]);
+        let colliding_live = map_of(vec![
+            ("autoCompact", Val::Bool(true)),
+            ("auto_compact", Val::Bool(false)),
+            ("other", Val::Int(IntVal::from_i64(1))),
+        ]);
+
+        assert!(colliding.is_err());
+        assert_eq!(
+            optic.get(&snake_live).unwrap(),
+            optic.get(&desired).unwrap()
+        );
+        assert!(optic.get(&colliding_live).is_err());
+    }
+
+    #[test]
+    fn protojson_subsumption_preserves_projection_homomorphism() {
+        let broad = test_optic(&[""], &["/myGroup/secret"], AliasMode::Protojson);
+        let narrow = test_optic(&["/my_group"], &["/my_group/secret"], AliasMode::Protojson);
+        let tree = map_of(vec![(
+            "my_group",
+            map_of(vec![
+                ("a", Val::Int(IntVal::from_i64(1))),
+                ("secret", Val::String("x".to_owned())),
+            ]),
+        )]);
+        let broad_proj = broad.get(&tree).unwrap().unwrap();
+
+        assert!(broad.subsumes(&narrow));
+        assert_eq!(narrow.get(&broad_proj).unwrap(), narrow.get(&tree).unwrap());
+    }
+
+    #[test]
+    fn protojson_put_and_reset_replace_snake_case_guarded_key_under_unguarded_parent() {
+        let optic = test_optic(&["/autoCompact"], &[], AliasMode::Protojson);
+        let desired = map_of(vec![("autoCompact", Val::Bool(true))]);
+        let snake_live = map_of(vec![
+            ("auto_compact", Val::Bool(false)),
+            ("other", Val::Int(IntVal::from_i64(1))),
+        ]);
+        let colliding_live = map_of(vec![
+            ("autoCompact", Val::Bool(false)),
+            ("auto_compact", Val::Bool(true)),
+            ("other", Val::Int(IntVal::from_i64(1))),
+        ]);
+        let expected = map_of(vec![
+            ("autoCompact", Val::Bool(true)),
+            ("other", Val::Int(IntVal::from_i64(1))),
+        ]);
+
+        let validated = optic.validate(desired).unwrap();
+        assert_eq!(validated.put(&snake_live).unwrap(), expected);
+        assert_eq!(validated.put_for_reset(&snake_live), expected);
+        assert!(validated.put(&colliding_live).is_err());
+        assert_eq!(validated.put_for_reset(&colliding_live), expected);
+    }
+
+    #[test]
+    fn put_for_reset_drops_array_conflict_and_get_returns_none_for_non_map() {
+        let array_optic = test_optic(&[""], &["/myProfiles/*/selected"], AliasMode::Protojson);
+        let array_desired = map_of(vec![(
+            "myProfiles",
+            Val::Array(vec![map_of(vec![
+                ("name", Val::String("p1".to_owned())),
+                ("selected", Val::Bool(true)),
+            ])]),
+        )]);
+        let array_live = map_of(vec![
+            (
+                "myProfiles",
+                Val::Array(vec![map_of(vec![("selected", Val::Bool(false))])]),
+            ),
+            (
+                "my_profiles",
+                Val::Array(vec![map_of(vec![("selected", Val::Bool(true))])]),
+            ),
+        ]);
+        let partial = test_optic(&["/userSettings"], &[], AliasMode::None);
+
+        assert_eq!(
+            array_optic
+                .validate(array_desired)
+                .unwrap()
+                .put_for_reset(&array_live),
+            map_of(vec![(
+                "myProfiles",
+                Val::Array(vec![map_of(vec![("name", Val::String("p1".to_owned()))])]),
+            )])
+        );
+        assert_eq!(
+            partial.get(&Val::Array(vec![Val::Bool(true)])).unwrap(),
+            None
+        );
+        assert_eq!(
+            test_optic(&[""], &[], AliasMode::None)
+                .get(&Val::Null)
+                .unwrap(),
+            Some(Val::Null)
+        );
+    }
+
+    #[test]
+    fn put_rejects_opaque_record_sibling_and_trailing_array_collisions_ignoring_hole_payload() {
+        let record_optic = test_optic(
+            &["/userSettings"],
+            &["/userSettings/hole"],
+            AliasMode::Protojson,
+        );
+        let record_desired = map_of(vec![("userSettings", map_of(vec![("a", Val::Bool(true))]))]);
+        let record_live = map_of(vec![(
+            "userSettings",
+            map_of(vec![(
+                "nested",
+                map_of(vec![("fooBar", Val::Null), ("foo_bar", Val::Null)]),
+            )]),
+        )]);
+        let array_optic = test_optic(
+            &["/profiles"],
+            &["/profiles/*/selected"],
+            AliasMode::Protojson,
+        );
+        let array_desired = map_of(vec![("profiles", Val::Array(vec![map_of(vec![])]))]);
+        let trailing_bad = map_of(vec![(
+            "profiles",
+            Val::Array(vec![
+                map_of(vec![]),
+                map_of(vec![("fooBar", Val::Null), ("foo_bar", Val::Null)]),
+            ]),
+        )]);
+        let trailing_hole_only = map_of(vec![(
+            "profiles",
+            Val::Array(vec![
+                map_of(vec![]),
+                map_of(vec![(
+                    "selected",
+                    map_of(vec![("fooBar", Val::Null), ("foo_bar", Val::Null)]),
+                )]),
+            ]),
+        )]);
+
+        let validated_record = record_optic.validate(record_desired).unwrap();
+        let validated_array = array_optic.validate(array_desired).unwrap();
+
+        assert!(validated_record.put(&record_live).is_err());
+        assert!(validated_array.put(&trailing_bad).is_err());
+        assert!(validated_array.put(&trailing_hole_only).is_ok());
+    }
+
     fn arb_val(depth: u32) -> impl Strategy<Value = Val> {
         let leaf = prop_oneof![
             Just(Val::Null),
@@ -386,19 +748,25 @@ mod tests {
         optic: &OwnershipOptic,
         desired: &Val,
         live: &Val,
-    ) -> Result<(), TestCaseError> {
-        prop_assert!(optic.validate_desired(desired).is_ok());
-        let grafted = optic
-            .put(desired, Some(live))
+    ) -> Result<Val, TestCaseError> {
+        let validated = optic
+            .clone()
+            .validate(desired.clone())
+            .map_err(|errors| TestCaseError::fail(format!("{errors:?}")))?;
+        let grafted = validated
+            .put(live)
             .map_err(|error| TestCaseError::fail(error.to_string()))?;
         let re_projected = optic
             .get(&grafted)
             .map_err(|error| TestCaseError::fail(error.to_string()))?;
-        let expected = optic
-            .get(desired)
+        let expected = Some(validated.projection().clone());
+        prop_assert_eq!(&re_projected, &expected);
+        let reset = validated.put_for_reset(live);
+        let reset_projected = optic
+            .get(&reset)
             .map_err(|error| TestCaseError::fail(error.to_string()))?;
-        prop_assert_eq!(re_projected, expected);
-        Ok(())
+        prop_assert_eq!(&reset_projected, &expected);
+        Ok(grafted)
     }
 
     fn check_subsumption_laws(
@@ -409,13 +777,15 @@ mod tests {
         prop_assert!(broad.subsumes(broad));
         prop_assert!(narrow.subsumes(narrow));
         prop_assert!(broad.subsumes(narrow));
-        let narrow_of_broad = narrow
-            .get(
-                &broad
-                    .get(tree)
-                    .map_err(|error| TestCaseError::fail(error.to_string()))?,
-            )
+        let broad_projected = broad
+            .get(tree)
             .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        let narrow_of_broad = match broad_projected {
+            Some(ref value) => narrow
+                .get(value)
+                .map_err(|error| TestCaseError::fail(error.to_string()))?,
+            None => None,
+        };
         let narrow_direct = narrow
             .get(tree)
             .map_err(|error| TestCaseError::fail(error.to_string()))?;
@@ -427,10 +797,11 @@ mod tests {
         #[test]
         fn prop_i3_get_put_identity_holds_across_partial_and_wildcard_trees(
             d_theme in "[a-z]{1,8}",
-            d_selected in any::<bool>(),
+            d_profiles in prop::collection::vec(("[a-z]{1,6}", any::<Option<bool>>()), 0..4),
+            live_profiles in prop::collection::vec(("[a-z]{1,6}", any::<Option<bool>>()), 0..4),
             d_extra in arb_val(2),
-            live_sibling in arb_val(2),
-            live_selected in any::<bool>(),
+            desired_star in arb_val(2),
+            live_star in arb_val(2),
             live_other in arb_val(2),
         ) {
             let optic = test_optic(
@@ -438,18 +809,38 @@ mod tests {
                 &["/profiles/*/selected"],
                 AliasMode::None,
             );
+            let build_profiles = |specs: Vec<(String, Option<bool>)>| {
+                Val::Array(
+                    specs
+                        .into_iter()
+                        .map(|(name, selected)| {
+                            let mut map = BTreeMap::from([("name".to_owned(), Val::String(name))]);
+                            if let Some(flag) = selected {
+                                map.insert("selected".to_owned(), Val::Bool(flag));
+                            }
+                            Val::Map(map)
+                        })
+                        .collect(),
+                )
+            };
             let desired = map_of(vec![
                 ("userSettings", map_of(vec![("theme", Val::String(d_theme)), ("extra", d_extra)])),
-                ("profiles", Val::Array(vec![map_of(vec![("name", Val::String("p1".to_owned())), ("selected", Val::Bool(d_selected))])])),
-                ("*", live_sibling.clone()),
+                ("profiles", build_profiles(d_profiles)),
+                ("*", desired_star),
             ]);
             let live = map_of(vec![
                 ("userSettings", map_of(vec![("theme", Val::String("stale".to_owned()))])),
-                ("profiles", Val::Array(vec![map_of(vec![("name", Val::String("old".to_owned())), ("selected", Val::Bool(live_selected))])])),
-                ("unguardedSibling", live_other),
-                ("*", live_sibling),
+                ("profiles", build_profiles(live_profiles)),
+                ("unguardedSibling", live_other.clone()),
+                ("*", live_star.clone()),
             ]);
-            check_i3_get_put_law(&optic, &desired, &live)?;
+            let grafted = check_i3_get_put_law(&optic, &desired, &live)?;
+            let Val::Map(grafted_map) = grafted else {
+                prop_assert!(false);
+                return Ok(());
+            };
+            prop_assert_eq!(grafted_map.get("unguardedSibling"), Some(&live_other));
+            prop_assert_eq!(grafted_map.get("*"), Some(&live_star));
         }
 
         #[test]
@@ -458,29 +849,34 @@ mod tests {
             secret_val in arb_val(2),
             theme_val in arb_val(2),
             extra_val in arb_val(2),
+            use_snake in any::<bool>(),
         ) {
-            let broad = test_optic(&[""], &["/userSettings/cache"], AliasMode::None);
+            let broad = test_optic(&[""], &["/userSettings/cache"], AliasMode::Protojson);
             let narrow = test_optic(
                 &["/userSettings"],
                 &["/userSettings/cache", "/userSettings/secret"],
-                AliasMode::None,
+                AliasMode::Protojson,
             );
+            let section_key = if use_snake { "user_settings" } else { "userSettings" };
             let tree = BTreeMap::from([
-                ("userSettings".to_owned(), map_of(vec![
+                (section_key.to_owned(), map_of(vec![
                     ("theme", theme_val),
                     ("cache", extra_val),
                     ("secret", secret_val),
                 ])),
                 ("*".to_owned(), star_val),
             ]);
-            check_subsumption_laws(&broad, &narrow, &Val::Map(tree))?;
+            if broad.get(&Val::Map(tree.clone())).is_ok() {
+                check_subsumption_laws(&broad, &narrow, &Val::Map(tree))?;
+            }
         }
 
         #[test]
         fn prop_i3_protojson_get_put_identity_holds_across_snake_and_camel_seeds(
             auto_compact in any::<bool>(),
+            section_live_snake in any::<bool>(),
             seed_snake in any::<bool>(),
-            live_snake in any::<bool>(),
+            live_hole in any::<Option<(bool, bool)>>(),
             seed_host in "[a-z0-9]{1,8}",
             live_host in "[a-z0-9]{1,8}",
             sibling in arb_val(1),
@@ -491,7 +887,7 @@ mod tests {
                 AliasMode::Protojson,
             );
             let hole_seed_key = if seed_snake { "local_hostname" } else { "localHostname" };
-            let hole_live_key = if live_snake { "local_hostname" } else { "localHostname" };
+            let section_live_key = if section_live_snake { "user_settings" } else { "userSettings" };
             let desired = map_of(vec![(
                 "userSettings",
                 map_of(vec![
@@ -499,17 +895,64 @@ mod tests {
                     (hole_seed_key, Val::String(seed_host)),
                 ]),
             )]);
+            let mut live_section = BTreeMap::from([("auto_compact".to_owned(), Val::Bool(!auto_compact))]);
+            if let Some((hole_snake, _)) = live_hole {
+                let hole_live_key = if hole_snake { "local_hostname" } else { "localHostname" };
+                live_section.insert(hole_live_key.to_owned(), Val::String(live_host));
+            }
             let live = map_of(vec![
-                (
-                    "userSettings",
-                    map_of(vec![
-                        ("auto_compact", Val::Bool(!auto_compact)),
-                        (hole_live_key, Val::String(live_host)),
-                    ]),
-                ),
+                (section_live_key, Val::Map(live_section)),
                 ("sibling", sibling),
             ]);
             check_i3_get_put_law(&optic, &desired, &live)?;
         }
+
+        #[test]
+        fn prop_protojson_canonical_key_is_idempotent_and_exact_bijection(
+            key in "[a-zA-Z0-9_./-]{0,16}",
+        ) {
+            let canonical = crate::domain::protojson_canonical_key(&key).into_owned();
+            let twice = crate::domain::protojson_canonical_key(&canonical).into_owned();
+            prop_assert_eq!(&canonical, &twice);
+            if let Some(snake) = crate::domain::protojson_camel_to_snake(&canonical) {
+                let round_tripped = crate::domain::protojson_canonical_key(&snake).into_owned();
+                prop_assert_eq!(round_tripped, canonical);
+            }
+        }
+    }
+
+    #[test]
+    fn protojson_alias_collision_pointers_are_canonical_across_validate_get_and_put() {
+        let optic = test_optic(&["/user_settings"], &[], AliasMode::Protojson);
+        let colliding = map_of(vec![(
+            "user_settings",
+            map_of(vec![(
+                "nested_group",
+                map_of(vec![
+                    ("fooBar", Val::Bool(true)),
+                    ("foo_bar", Val::Bool(false)),
+                ]),
+            )]),
+        )]);
+        let clean_desired = map_of(vec![(
+            "userSettings",
+            map_of(vec![(
+                "nestedGroup",
+                map_of(vec![("fooBar", Val::Bool(true))]),
+            )]),
+        )]);
+
+        let get_error = optic.get(&colliding).unwrap_err();
+        let put_error = optic
+            .clone()
+            .validate(clean_desired)
+            .unwrap()
+            .put(&colliding)
+            .unwrap_err();
+        let validate_errors = optic.validate(colliding).unwrap_err();
+
+        assert_eq!(get_error.pointer, "/userSettings/nestedGroup");
+        assert_eq!(put_error.pointer, get_error.pointer);
+        assert_eq!(validate_errors[0].pointer, get_error.pointer);
     }
 }

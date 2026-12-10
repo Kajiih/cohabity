@@ -283,12 +283,11 @@ pub(super) enum LiveProjection {
     },
 }
 
-/// Parses raw target UTF-8 bytes and projects the guarded subset using `references`.
+/// Parses raw target UTF-8 bytes and projects the guarded subset.
 pub(super) fn parse_and_project_live(
     format: ConfigFormat,
     bytes: &[u8],
     optic: &OwnershipOptic,
-    references: &[&Val],
 ) -> LiveProjection {
     let Ok(live_text) = std::str::from_utf8(bytes) else {
         return LiveProjection::Drift {
@@ -305,10 +304,10 @@ pub(super) fn parse_and_project_live(
             };
         }
     };
-    match optic.get_with_references(&live_tree, references) {
+    match optic.get(&live_tree) {
         Ok(projection) => LiveProjection::Ready {
             tree: live_tree,
-            projection,
+            projection: projection.unwrap_or(Val::Null),
         },
         Err(alias_conflict) => LiveProjection::Drift {
             detail: DriftDetail::AmbiguousAlias(alias_conflict),

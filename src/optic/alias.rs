@@ -1,8 +1,12 @@
-//! Protojson field-casing equivalence (`camelCase` <-> `snake_case`) inside guarded scopes.
+//! Bidirectional protojson field-casing equivalence (`camelCase` <-> `snake_case`) inside guarded scopes.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
-use crate::domain::{AliasMode, Val, protojson_camel_to_snake};
+use crate::domain::{
+    AliasMode, AmbiguousAlias, PointerBuilder, Val, protojson_camel_to_snake,
+    protojson_canonical_key,
+};
 
 /// Conflicting alias key spellings discovered inside a single JSON/YAML/TOML mapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,80 +15,140 @@ pub(super) struct AliasCollision {
     pub(super) alias: String,
 }
 
-/// Builds a reverse lookup table from `snake_case` aliases onto known canonical `lowerCamelCase` keys.
-pub(super) fn build_alias_map<'a>(
-    known_canonicals: impl IntoIterator<Item = &'a str>,
-) -> BTreeMap<String, String> {
-    let mut aliases = BTreeMap::new();
-    for canonical in known_canonicals {
-        if let Some(snake) = protojson_camel_to_snake(canonical) {
-            aliases.insert(snake, canonical.to_owned());
-        }
-    }
-    aliases
+/// Result of looking up a canonical key in a mapping under [`AliasMode`].
+#[derive(Debug, Clone, Copy)]
+pub(super) enum EntryMatch<'entry, V> {
+    /// Neither spelling is present.
+    Absent,
+    /// Exactly one spelling matched.
+    Unique(&'entry V),
+    /// Both `lowerCamelCase` and `snake_case` spellings exist simultaneously.
+    Ambiguous {
+        canonical: &'entry str,
+        alias: &'entry str,
+        value: &'entry V,
+    },
 }
 
 /// Rejects mappings holding both a canonical key and its `snake_case` alias simultaneously.
 pub(super) fn check_map_collisions(entries: &BTreeMap<String, Val>) -> Result<(), AliasCollision> {
+    match visit_map_collisions(entries, &mut ControlFlow::Break) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(collision) => Err(collision),
+    }
+}
+
+/// Collects every `lowerCamelCase` / `snake_case` collision inside `entries` in deterministic order.
+pub(super) fn collect_map_collisions(entries: &BTreeMap<String, Val>) -> Vec<AliasCollision> {
+    let mut collisions = Vec::new();
+    let _ = visit_map_collisions(entries, &mut |collision| {
+        collisions.push(collision);
+        ControlFlow::<()>::Continue(())
+    });
+    collisions
+}
+
+/// Collects every protojson alias collision inside an opaque guarded subtree.
+pub(super) fn collect_subtree_collisions(
+    tree: &Val,
+    pointer: &PointerBuilder,
+    collisions: &mut Vec<AmbiguousAlias>,
+) {
+    let _ = visit_subtree_collisions(tree, pointer, &mut |conflict| {
+        collisions.push(conflict);
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// Checks an opaque guarded subtree, stopping at the first protojson alias collision.
+pub(super) fn check_subtree_collisions(
+    tree: &Val,
+    pointer: &PointerBuilder,
+) -> Result<(), AmbiguousAlias> {
+    match visit_subtree_collisions(tree, pointer, &mut ControlFlow::Break) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(conflict) => Err(conflict),
+    }
+}
+
+/// Looks up canonical `storage_key` in `entries`, using `O(log n)` bidirectional equivalence when active.
+pub(super) fn lookup_entry<'entry, V>(
+    mode: AliasMode,
+    entries: &'entry BTreeMap<String, V>,
+    storage_key: &str,
+) -> EntryMatch<'entry, V> {
+    if mode != AliasMode::Protojson {
+        return entries
+            .get(storage_key)
+            .map_or(EntryMatch::Absent, EntryMatch::Unique);
+    }
+
+    let canonical = entries.get_key_value(storage_key);
+    let snake = protojson_camel_to_snake(storage_key)
+        .and_then(|candidate| entries.get_key_value(&candidate));
+    match (canonical, snake) {
+        (Some((canonical_key, canonical_value)), Some((snake_key, _))) => EntryMatch::Ambiguous {
+            canonical: canonical_key.as_str(),
+            alias: snake_key.as_str(),
+            value: canonical_value,
+        },
+        (Some((_, canonical_value)), None) => EntryMatch::Unique(canonical_value),
+        (None, Some((_, snake_value))) => EntryMatch::Unique(snake_value),
+        (None, None) => EntryMatch::Absent,
+    }
+}
+
+/// Builds an [`AmbiguousAlias`] from a mapping-local [`AliasCollision`] and its pointer.
+pub(super) fn ambiguous_at(pointer: &PointerBuilder, collision: AliasCollision) -> AmbiguousAlias {
+    AmbiguousAlias {
+        pointer: pointer.as_str().to_owned(),
+        canonical: collision.canonical,
+        alias: collision.alias,
+    }
+}
+
+fn visit_subtree_collisions<B>(
+    tree: &Val,
+    pointer: &PointerBuilder,
+    visit: &mut impl FnMut(AmbiguousAlias) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    match tree {
+        Val::Map(entries) => {
+            visit_map_collisions(entries, &mut |collision| {
+                visit(ambiguous_at(pointer, collision))
+            })?;
+            for (key, value) in entries {
+                let child_pointer = pointer.child(protojson_canonical_key(key).as_ref());
+                visit_subtree_collisions(value, &child_pointer, visit)?;
+            }
+            ControlFlow::Continue(())
+        }
+        Val::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                let item_pointer = pointer.child_index(index);
+                visit_subtree_collisions(item, &item_pointer, visit)?;
+            }
+            ControlFlow::Continue(())
+        }
+        _ => ControlFlow::Continue(()),
+    }
+}
+
+fn visit_map_collisions<B>(
+    entries: &BTreeMap<String, Val>,
+    visit: &mut impl FnMut(AliasCollision) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     for key in entries.keys() {
         if let Some(snake_alias) = protojson_camel_to_snake(key)
             && entries.contains_key(&snake_alias)
         {
-            return Err(AliasCollision {
+            visit(AliasCollision {
                 canonical: key.clone(),
                 alias: snake_alias,
-            });
+            })?;
         }
     }
-    Ok(())
-}
-
-/// Returns `true` when `entries` holds both `canonical` and its `snake_case` alias.
-pub(super) fn has_key_alias_collision(entries: &BTreeMap<String, Val>, canonical: &str) -> bool {
-    entries.contains_key(canonical)
-        && protojson_camel_to_snake(canonical)
-            .is_some_and(|snake_alias| entries.contains_key(&snake_alias))
-}
-
-/// Looks up `canonical_key` in `live`, falling back to its `snake_case` alias in guarded `protojson` scopes.
-pub(super) fn lookup_live_key<'map, V>(
-    mode: AliasMode,
-    guarded_default: bool,
-    live: &'map BTreeMap<String, V>,
-    canonical_key: &str,
-) -> Option<&'map V> {
-    if let Some(exact) = live.get(canonical_key) {
-        return Some(exact);
-    }
-    if guarded_default && mode == AliasMode::Protojson {
-        return protojson_camel_to_snake(canonical_key).and_then(|snake| live.get(&snake));
-    }
-    None
-}
-
-/// Extracts aligned child values for `key` across mapping `references`.
-pub(super) fn collect_child_references<'a>(key: &str, references: &[&'a Val]) -> Vec<&'a Val> {
-    references
-        .iter()
-        .filter_map(|reference| match reference {
-            Val::Map(entries) => entries.get(key),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Extracts aligned child values at `index` across array `references`.
-pub(super) fn collect_array_element_references<'a>(
-    index: usize,
-    references: &[&'a Val],
-) -> Vec<&'a Val> {
-    references
-        .iter()
-        .filter_map(|reference| match reference {
-            Val::Array(items) => items.get(index),
-            _ => None,
-        })
-        .collect()
+    ControlFlow::Continue(())
 }
 
 #[cfg(test)]
@@ -100,5 +164,13 @@ mod tests {
         let collision = check_map_collisions(&entries).unwrap_err();
         assert_eq!(collision.canonical, "localHostname");
         assert_eq!(collision.alias, "local_hostname");
+    }
+
+    #[test]
+    fn canonical_key_inverts_only_valid_protojson_pairs() {
+        assert_eq!(protojson_canonical_key("auto_compact"), "autoCompact");
+        assert_eq!(protojson_canonical_key("a_b_c"), "aBC");
+        assert_eq!(protojson_canonical_key("_private"), "_private");
+        assert_eq!(protojson_canonical_key("foo__bar"), "foo__bar");
     }
 }

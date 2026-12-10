@@ -112,9 +112,9 @@ define_architecture! {
         txn      => [path],
     }),
     /// Compiled bidirectional `OwnershipOptic` trie for projection and grafting (`optic`).
-    Optic => [Domain] (owns_external: ["thiserror"]) (modules: {
+    Optic => [Domain] (modules: {
         alias   => [],
-        trie    => [],
+        trie    => [alias],
         project => [alias, trie],
         graft   => [alias, trie],
     }),

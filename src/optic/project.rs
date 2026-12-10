@@ -1,205 +1,154 @@
-//! Single-pass zero-leakage projection extracting guarded state with optional protojson aliasing.
+//! Single-pass zero-leakage projection extracting guarded state with canonical protojson keys.
 
 use std::collections::BTreeMap;
 
-use crate::domain::{AliasMode, AmbiguousAlias, PointerBuilder, Val};
+use crate::domain::{AliasMode, AmbiguousAlias, PointerBuilder, Val, protojson_canonical_key};
 
-use super::alias::{
-    AliasCollision, build_alias_map, check_map_collisions, collect_array_element_references,
-    collect_child_references,
-};
-use super::trie::OpticNode;
+use super::alias::{EntryMatch, ambiguous_at, check_map_collisions, lookup_entry};
+use super::trie::{GuardedChild, GuardedOptic, OpticNode};
 
 /// Projects `tree` onto owned `guardedPaths` while stripping `runtimePaths` holes and siblings.
+///
+/// Under [`AliasMode::Protojson`], every projected mapping key is canonicalized intrinsically
+/// via [`protojson_canonical_key`] so projections depend strictly on `tree` and the domain.
 pub(super) fn project_tree(
     node: &OpticNode,
     tree: &Val,
-    references: &[&Val],
     mode: AliasMode,
 ) -> Result<Option<Val>, AmbiguousAlias> {
-    project_node(node, tree, references, mode, &PointerBuilder::root())
+    project_node(node, tree, mode, &PointerBuilder::root())
 }
 
 fn project_node(
     node: &OpticNode,
     tree: &Val,
-    references: &[&Val],
     mode: AliasMode,
     pointer: &PointerBuilder,
 ) -> Result<Option<Val>, AmbiguousAlias> {
     match node {
-        OpticNode::RuntimeHole => Ok(None),
-        OpticNode::GuardedOpaque => project_guarded_opaque(tree, references, mode, pointer),
-        OpticNode::ArrayTemplate(element) => {
-            project_array_template(element, tree, references, mode, pointer)
-        }
-        OpticNode::Record {
-            guarded_default,
-            children,
-        } => project_record(*guarded_default, children, tree, references, mode, pointer),
+        OpticNode::Guarded(guarded) => project_guarded(guarded, tree, mode, pointer).map(Some),
+        OpticNode::Routing(children) => project_routing(children, tree, mode, pointer),
     }
 }
 
-fn project_array_template(
-    element: &OpticNode,
-    tree: &Val,
-    references: &[&Val],
-    mode: AliasMode,
-    pointer: &PointerBuilder,
-) -> Result<Option<Val>, AmbiguousAlias> {
-    let Val::Array(items) = tree else {
-        return project_guarded_opaque(tree, references, mode, pointer);
-    };
-    let mut projected = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        let elem_refs = collect_array_element_references(index, references);
-        let elem_pointer = pointer.child(&index.to_string());
-        let projected_elem =
-            project_node(element, item, &elem_refs, mode, &elem_pointer)?.unwrap_or(Val::Null);
-        projected.push(projected_elem);
-    }
-    Ok(Some(Val::Array(projected)))
-}
-
-fn project_record(
-    guarded_default: bool,
+fn project_routing(
     children: &BTreeMap<String, OpticNode>,
     tree: &Val,
-    references: &[&Val],
     mode: AliasMode,
     pointer: &PointerBuilder,
 ) -> Result<Option<Val>, AmbiguousAlias> {
     let Val::Map(source) = tree else {
-        if !guarded_default {
-            return Ok(None);
-        }
-        return project_guarded_opaque(tree, references, mode, pointer);
+        return Ok(None);
     };
-
-    if guarded_default && mode == AliasMode::Protojson {
-        return project_guarded_record_protojson(children, source, references, mode, pointer)
-            .map(Some);
-    }
-
     let mut projected = BTreeMap::new();
-    for (key, value) in source {
-        if let Some(child_node) = children.get(key) {
-            let child_refs = collect_child_references(key, references);
-            let child_pointer = pointer.child(key);
-            if let Some(child_projected) =
-                project_node(child_node, value, &child_refs, mode, &child_pointer)?
-            {
-                projected.insert(key.clone(), child_projected);
+    for (storage_key, child_node) in children {
+        let value = match lookup_entry(mode, source, storage_key) {
+            EntryMatch::Absent => continue,
+            EntryMatch::Unique(value) => value,
+            EntryMatch::Ambiguous {
+                canonical, alias, ..
+            } => {
+                return Err(AmbiguousAlias {
+                    pointer: pointer.as_str().to_owned(),
+                    canonical: canonical.to_owned(),
+                    alias: alias.to_owned(),
+                });
             }
-        } else if guarded_default {
-            projected.insert(key.clone(), value.clone());
+        };
+        let child_pointer = pointer.child(storage_key);
+        if let Some(child_projected) = project_node(child_node, value, mode, &child_pointer)? {
+            projected.insert(storage_key.clone(), child_projected);
         }
     }
-
     Ok(Some(Val::Map(projected)))
 }
 
-fn project_guarded_record_protojson(
-    children: &BTreeMap<String, OpticNode>,
-    source: &BTreeMap<String, Val>,
-    references: &[&Val],
+fn project_guarded(
+    guarded: &GuardedOptic,
+    tree: &Val,
     mode: AliasMode,
     pointer: &PointerBuilder,
 ) -> Result<Val, AmbiguousAlias> {
-    let known = collect_known_canonicals(references, children.keys().map(String::as_str));
-    let aliases = build_alias_map(known);
-    check_map_collisions(source).map_err(|collision| collision_error(pointer, collision))?;
+    match guarded {
+        GuardedOptic::Opaque => project_opaque(tree, mode, pointer),
+        GuardedOptic::Array(element) => project_array(element, tree, mode, pointer),
+        GuardedOptic::Map(children) => project_guarded_map(children, tree, mode, pointer),
+    }
+}
 
+fn project_array(
+    element: &GuardedOptic,
+    tree: &Val,
+    mode: AliasMode,
+    pointer: &PointerBuilder,
+) -> Result<Val, AmbiguousAlias> {
+    let Val::Array(items) = tree else {
+        return project_opaque(tree, mode, pointer);
+    };
+    let mut projected = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let element_pointer = pointer.child_index(index);
+        projected.push(project_guarded(element, item, mode, &element_pointer)?);
+    }
+    Ok(Val::Array(projected))
+}
+
+fn project_guarded_map(
+    children: &BTreeMap<String, GuardedChild>,
+    tree: &Val,
+    mode: AliasMode,
+    pointer: &PointerBuilder,
+) -> Result<Val, AmbiguousAlias> {
+    let Val::Map(source) = tree else {
+        return project_opaque(tree, mode, pointer);
+    };
+    if mode == AliasMode::Protojson {
+        check_map_collisions(source).map_err(|collision| ambiguous_at(pointer, collision))?;
+    }
     let mut projected = BTreeMap::new();
     for (raw_key, value) in source {
-        let effective_key = aliases
-            .get(raw_key)
-            .map_or(raw_key.as_str(), String::as_str);
-        let child_refs = collect_child_references(effective_key, references);
-        let child_pointer = pointer.child(effective_key);
-        if let Some(child_node) = children.get(effective_key) {
-            if let Some(child_projected) =
-                project_node(child_node, value, &child_refs, mode, &child_pointer)?
-            {
-                projected.insert(effective_key.to_owned(), child_projected);
+        let storage_key = mode.storage_key(raw_key);
+        let child_pointer = pointer.child(storage_key.as_ref());
+        let child_projected = match children.get(storage_key.as_ref()) {
+            Some(GuardedChild::RuntimeHole) => continue,
+            Some(GuardedChild::Subtree(subtree)) => {
+                project_guarded(subtree, value, mode, &child_pointer)?
             }
-        } else {
-            let child_projected = project_opaque_protojson(value, &child_refs, &child_pointer)?;
-            projected.insert(effective_key.to_owned(), child_projected);
-        }
+            None => project_opaque(value, mode, &child_pointer)?,
+        };
+        projected.insert(storage_key.into_owned(), child_projected);
     }
     Ok(Val::Map(projected))
 }
 
-fn project_guarded_opaque(
+fn project_opaque(
     tree: &Val,
-    references: &[&Val],
     mode: AliasMode,
     pointer: &PointerBuilder,
-) -> Result<Option<Val>, AmbiguousAlias> {
-    if mode == AliasMode::Protojson {
-        project_opaque_protojson(tree, references, pointer).map(Some)
-    } else {
-        Ok(Some(tree.clone()))
-    }
-}
-
-fn project_opaque_protojson(
-    value: &Val,
-    references: &[&Val],
-    pointer: &PointerBuilder,
 ) -> Result<Val, AmbiguousAlias> {
-    match value {
+    if mode != AliasMode::Protojson {
+        return Ok(tree.clone());
+    }
+    match tree {
         Val::Map(entries) => {
-            let known = collect_known_canonicals(references, std::iter::empty());
-            let aliases = build_alias_map(known);
-            check_map_collisions(entries)
-                .map_err(|collision| collision_error(pointer, collision))?;
-
-            let mut normalized = BTreeMap::new();
-            for (raw_key, child_val) in entries {
-                let effective_key = aliases
-                    .get(raw_key)
-                    .map_or(raw_key.as_str(), String::as_str);
-                let child_refs = collect_child_references(effective_key, references);
-                let child_pointer = pointer.child(effective_key);
-                let projected_child =
-                    project_opaque_protojson(child_val, &child_refs, &child_pointer)?;
-                normalized.insert(effective_key.to_owned(), projected_child);
+            check_map_collisions(entries).map_err(|collision| ambiguous_at(pointer, collision))?;
+            let mut projected = BTreeMap::new();
+            for (raw_key, value) in entries {
+                let canonical = protojson_canonical_key(raw_key);
+                let child_pointer = pointer.child(canonical.as_ref());
+                let child_projected = project_opaque(value, AliasMode::Protojson, &child_pointer)?;
+                projected.insert(canonical.into_owned(), child_projected);
             }
-            Ok(Val::Map(normalized))
+            Ok(Val::Map(projected))
         }
         Val::Array(items) => {
-            let mut normalized = Vec::with_capacity(items.len());
+            let mut projected = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
-                let elem_refs = collect_array_element_references(index, references);
-                let elem_pointer = pointer.child(&index.to_string());
-                normalized.push(project_opaque_protojson(item, &elem_refs, &elem_pointer)?);
+                let item_pointer = pointer.child_index(index);
+                projected.push(project_opaque(item, AliasMode::Protojson, &item_pointer)?);
             }
-            Ok(Val::Array(normalized))
+            Ok(Val::Array(projected))
         }
-        _ => Ok(value.clone()),
-    }
-}
-
-fn collect_known_canonicals<'a>(
-    references: &[&'a Val],
-    extra: impl Iterator<Item = &'a str>,
-) -> Vec<&'a str> {
-    let mut keys: Vec<&'a str> = Vec::new();
-    for reference in references {
-        if let Val::Map(ref_entries) = reference {
-            keys.extend(ref_entries.keys().map(String::as_str));
-        }
-    }
-    keys.extend(extra);
-    keys
-}
-
-fn collision_error(pointer: &PointerBuilder, collision: AliasCollision) -> AmbiguousAlias {
-    AmbiguousAlias {
-        pointer: pointer.clone().into_string(),
-        canonical: collision.canonical,
-        alias: collision.alias,
+        _ => Ok(tree.clone()),
     }
 }
