@@ -22,7 +22,7 @@ env:
 # `workflow_dispatch` on a tag).
 jobs:
   build:
-    uses: Kajiih/CrabForge/.github/workflows/rust-release-artifacts.yml@v0.3.0
+    uses: Kajiih/CrabForge/.github/workflows/rust-release-artifacts.yml@v0.3.1
     permissions:
       contents: read
     with:

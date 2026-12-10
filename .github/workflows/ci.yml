@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: Kajiih/CrabForge/.github/workflows/rust-ci.yml@v0.3.0
+    uses: Kajiih/CrabForge/.github/workflows/rust-ci.yml@v0.3.1
     permissions:
       contents: read
     with:
