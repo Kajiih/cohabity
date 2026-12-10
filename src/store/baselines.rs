@@ -186,9 +186,89 @@ impl<'home> LockedTxnStore<'home> {
 
         // Phase B1: atomically rename staged baselines in reverse-topological safety order so
         // chain renames preserve superseded keys until downstream replacements are in place.
+        let committed = self.commit_staged_upserts(staged_upserts)?;
+
+        // Phase B2: remove superseded baseline keys (including pre-existing case-differing keys
+        // reclaimed from unselected partial-file orphans on case-sensitive filesystems).
+        let all_removals = self.collect_phase_b2_removals(&ordered_plan);
+        let mut removals = BTreeMap::new();
+        for (index, &removed_key) in all_removals.iter().enumerate() {
+            match self.remove_single_baseline(removed_key, &committed.dev_inos) {
+                Ok(outcome) => {
+                    removals.insert(removed_key.clone(), outcome);
+                }
+                Err(fault) => {
+                    let pending_removals = all_removals[index..]
+                        .iter()
+                        .map(|key| (*key).clone())
+                        .collect();
+                    return Err(fail_remove_phase(
+                        committed.upserted,
+                        removals,
+                        pending_removals,
+                        RemoveFailurePoint::Key(removed_key.clone()),
+                        fault,
+                    ));
+                }
+            }
+        }
+        let unlinked_any = removals
+            .values()
+            .any(|outcome| *outcome == RemovalOutcome::Unlinked);
+        if unlinked_any
+            && let Err(fault) = fsync_fd(self.baselines_dir_fd.as_fd(), BASELINES_DIR_NAME)
+        {
+            return Err(fail_remove_phase(
+                committed.upserted,
+                removals,
+                BTreeSet::new(),
+                RemoveFailurePoint::DirFsync,
+                fault,
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn commit_staged_upserts(
+        &self,
+        staged_upserts: Vec<StagedBaseline<'_>>,
+    ) -> Result<CommittedUpserts, CommitFailure> {
+        let existing_by_lower = self.existing_case_aliases_by_lower();
         let mut upserted = BTreeSet::new();
         let mut upserted_dev_inos = BTreeSet::new();
+        let mut has_unfsynced_upserts = false;
         for mut entry in staged_upserts {
+            if let Some(aliases) = existing_by_lower.get(&entry.state_key.lowercase_key()) {
+                for &alias_key in aliases {
+                    if alias_key == entry.state_key {
+                        continue;
+                    }
+                    let alias_name = baseline_filename(alias_key);
+                    match self.clear_case_insensitive_alias(
+                        &alias_name,
+                        &entry.final_name,
+                        &upserted_dev_inos,
+                        &mut has_unfsynced_upserts,
+                    ) {
+                        Ok(()) => {}
+                        Err(AliasClearFailure::DirFsync(fault)) => {
+                            return Err(fail_upsert_phase(
+                                upserted,
+                                UpsertFailurePoint::DirFsync,
+                                fault,
+                            ));
+                        }
+                        Err(AliasClearFailure::Key(fault)) => {
+                            return Err(fail_upsert_phase(
+                                upserted,
+                                UpsertFailurePoint::Key(entry.state_key.clone()),
+                                fault,
+                            ));
+                        }
+                    }
+                }
+            }
             if let Err(error) = renameat(
                 self.baselines_dir_fd.as_ref(),
                 entry.staged.guard.temp_name(),
@@ -207,8 +287,9 @@ impl<'home> LockedTxnStore<'home> {
             entry.staged.guard.disarm();
             upserted.insert(entry.state_key.clone());
             upserted_dev_inos.insert(entry.staged.dev_ino);
+            has_unfsynced_upserts = true;
         }
-        if !ordered_plan.upserts.is_empty()
+        if has_unfsynced_upserts
             && let Err(fault) = fsync_fd(self.baselines_dir_fd.as_fd(), BASELINES_DIR_NAME)
         {
             return Err(fail_upsert_phase(
@@ -217,47 +298,72 @@ impl<'home> LockedTxnStore<'home> {
                 fault,
             ));
         }
+        Ok(CommittedUpserts {
+            upserted,
+            dev_inos: upserted_dev_inos,
+        })
+    }
 
-        // Phase B2: remove superseded baseline keys (including pre-existing case-differing keys
-        // reclaimed from unselected partial-file orphans on case-sensitive filesystems).
-        let all_removals = self.collect_phase_b2_removals(&ordered_plan);
-        let mut removals = BTreeMap::new();
-        for (index, &removed_key) in all_removals.iter().enumerate() {
-            match self.remove_single_baseline(removed_key, &upserted_dev_inos) {
-                Ok(outcome) => {
-                    removals.insert(removed_key.clone(), outcome);
-                }
-                Err(fault) => {
-                    let pending_removals = all_removals[index..]
-                        .iter()
-                        .map(|key| (*key).clone())
-                        .collect();
-                    return Err(fail_remove_phase(
-                        upserted,
-                        removals,
-                        pending_removals,
-                        RemoveFailurePoint::Key(removed_key.clone()),
-                        fault,
-                    ));
-                }
-            }
+    fn existing_case_aliases_by_lower(&self) -> BTreeMap<String, Vec<&StateKey>> {
+        let mut by_lower: BTreeMap<String, Vec<&StateKey>> = BTreeMap::new();
+        for existing_key in self.raw_baselines.keys() {
+            by_lower
+                .entry(existing_key.lowercase_key())
+                .or_default()
+                .push(existing_key);
         }
-        let unlinked_any = removals
-            .values()
-            .any(|outcome| *outcome == RemovalOutcome::Unlinked);
-        if unlinked_any
-            && let Err(fault) = fsync_fd(self.baselines_dir_fd.as_fd(), BASELINES_DIR_NAME)
-        {
-            return Err(fail_remove_phase(
-                upserted,
-                removals,
-                BTreeSet::new(),
-                RemoveFailurePoint::DirFsync,
-                fault,
-            ));
-        }
+        by_lower
+    }
 
-        Ok(())
+    /// Unlinks a pre-existing case-differing baseline entry before renaming an upsert when the
+    /// underlying filesystem maps both names to the same `(dev, ino)` (such as case-insensitive
+    /// APFS), because `renameat` over a case-aliased destination preserves the old directory
+    /// entry casing and would leave `<Old>.json` containing `"state_key": "<new>"`.
+    ///
+    /// On case-sensitive filesystems `final_name` does not alias `alias_name`, so this returns
+    /// without mutating disk and Phase B2 removes `alias_name` after `fsync`.
+    fn clear_case_insensitive_alias(
+        &self,
+        alias_name: &str,
+        final_name: &str,
+        upserted_dev_inos: &BTreeSet<DevIno>,
+        has_unfsynced_upserts: &mut bool,
+    ) -> Result<(), AliasClearFailure> {
+        let dir_fd = self.baselines_dir_fd.as_fd();
+        let Some(alias_stat) =
+            statat_optional(dir_fd, alias_name, alias_name).map_err(AliasClearFailure::Key)?
+        else {
+            return Ok(());
+        };
+        let alias_dev_ino = stat_dev_ino(&alias_stat);
+        if upserted_dev_inos.contains(&alias_dev_ino) {
+            return Ok(());
+        }
+        let Some(final_stat) =
+            statat_optional(dir_fd, final_name, final_name).map_err(AliasClearFailure::Key)?
+        else {
+            return Ok(());
+        };
+        if stat_dev_ino(&final_stat) != alias_dev_ino {
+            return Ok(());
+        }
+        if !is_regular_stat(&alias_stat) {
+            return Err(AliasClearFailure::Key(IoFault::new(format!(
+                "refusing to unlink non-regular baseline `{alias_name}`"
+            ))));
+        }
+        verify_uid_when_root(alias_stat.st_uid, alias_name).map_err(AliasClearFailure::Key)?;
+        // Persist already-renamed downstream upserts (such as chain renames `Shared -> other`)
+        // before unlinking the case-aliased predecessor.
+        if *has_unfsynced_upserts {
+            fsync_fd(dir_fd, BASELINES_DIR_NAME).map_err(AliasClearFailure::DirFsync)?;
+            *has_unfsynced_upserts = false;
+        }
+        unlinkat(dir_fd, alias_name, AtFlags::empty()).map_err(|error| {
+            AliasClearFailure::Key(IoFault::new(format!(
+                "cannot replace case-differing baseline `{alias_name}`: {error}"
+            )))
+        })
     }
 
     fn collect_phase_b2_removals<'a>(
@@ -318,6 +424,16 @@ impl<'home> LockedTxnStore<'home> {
 enum BaselineLoadMode {
     ReadOnly,
     Locked,
+}
+
+struct CommittedUpserts {
+    upserted: BTreeSet<StateKey>,
+    dev_inos: BTreeSet<DevIno>,
+}
+
+enum AliasClearFailure {
+    DirFsync(IoFault),
+    Key(IoFault),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -883,6 +999,131 @@ mod tests {
             .map(StateKey::as_str)
             .collect();
         assert_eq!(keys, vec!["shared"]);
+        assert_eq!(
+            reopened
+                .raw_baselines()
+                .get(&StateKey::parse("shared").unwrap())
+                .map(String::as_str),
+            Some("{\"new\":true}\n")
+        );
+    }
+
+    #[test]
+    fn commit_replaces_case_differing_chain_rename_and_preserves_exact_key_casing() {
+        let workspace = setup_workspace();
+        let baselines_dir = setup_baselines_dir(&workspace);
+        fs::write(baselines_dir.join("Shared.json"), "{\"old\":true}\n").unwrap();
+
+        let txn =
+            LockedTxnStore::acquire_locked(&workspace.confined, &workspace.location, &NeverCancel)
+                .unwrap();
+        let batch = CommitBatch {
+            target_ops: Vec::new(),
+            baseline_mutations: vec![
+                BaselineMutation::Upsert(BaselineWrite {
+                    state_key: StateKey::parse("shared").unwrap(),
+                    encoded_bytes: b"{\"reclaimed\":true}\n".to_vec(),
+                }),
+                BaselineMutation::Migrate {
+                    upsert: BaselineWrite {
+                        state_key: StateKey::parse("moved").unwrap(),
+                        encoded_bytes: b"{\"moved\":true}\n".to_vec(),
+                    },
+                    remove: StateKey::parse("Shared").unwrap(),
+                },
+            ],
+        };
+        txn.commit(&batch, &NeverCancel).unwrap();
+
+        let reopened = ReadOnlyStore::try_open(&workspace.confined, &workspace.location).unwrap();
+        let keys: Vec<&str> = reopened
+            .raw_baselines()
+            .keys()
+            .map(StateKey::as_str)
+            .collect();
+        assert_eq!(keys, vec!["moved", "shared"]);
+        assert_eq!(
+            reopened
+                .raw_baselines()
+                .get(&StateKey::parse("moved").unwrap())
+                .map(String::as_str),
+            Some("{\"moved\":true}\n")
+        );
+        assert_eq!(
+            reopened
+                .raw_baselines()
+                .get(&StateKey::parse("shared").unwrap())
+                .map(String::as_str),
+            Some("{\"reclaimed\":true}\n")
+        );
+    }
+
+    #[test]
+    fn clear_case_insensitive_alias_unlinks_same_inode_alias_and_flushes_prior_upserts() {
+        let workspace = setup_workspace();
+        let baselines_dir = setup_baselines_dir(&workspace);
+        let alias_path = baselines_dir.join("alias.json");
+        let final_path = baselines_dir.join("target.json");
+        fs::write(&alias_path, "{\"old\":true}\n").unwrap();
+        // Two names sharing `(dev, ino)` model APFS's case-aliased lookup identically on Linux
+        // and macOS without platform conditionals.
+        fs::hard_link(&alias_path, &final_path).unwrap();
+
+        let txn =
+            LockedTxnStore::acquire_locked(&workspace.confined, &workspace.location, &NeverCancel)
+                .unwrap();
+        let mut has_unfsynced_upserts = true;
+        let cleared = txn.clear_case_insensitive_alias(
+            "alias.json",
+            "target.json",
+            &BTreeSet::new(),
+            &mut has_unfsynced_upserts,
+        );
+        let alias_after =
+            statat_optional(txn.baselines_dir_fd.as_fd(), "alias.json", "alias.json").unwrap();
+        let target_after =
+            statat_optional(txn.baselines_dir_fd.as_fd(), "target.json", "target.json").unwrap();
+
+        assert!(cleared.is_ok());
+        assert!(!has_unfsynced_upserts);
+        assert!(alias_after.is_none());
+        assert!(target_after.is_some());
+    }
+
+    #[test]
+    fn clear_case_insensitive_alias_is_noop_when_inodes_differ_or_final_is_absent() {
+        let workspace = setup_workspace();
+        let baselines_dir = setup_baselines_dir(&workspace);
+        fs::write(baselines_dir.join("first.json"), "{\"a\":1}\n").unwrap();
+        fs::write(baselines_dir.join("second.json"), "{\"b\":2}\n").unwrap();
+
+        let txn =
+            LockedTxnStore::acquire_locked(&workspace.confined, &workspace.location, &NeverCancel)
+                .unwrap();
+        let mut has_unfsynced_upserts = true;
+        let distinct_result = txn.clear_case_insensitive_alias(
+            "first.json",
+            "second.json",
+            &BTreeSet::new(),
+            &mut has_unfsynced_upserts,
+        );
+        let absent_result = txn.clear_case_insensitive_alias(
+            "first.json",
+            "missing.json",
+            &BTreeSet::new(),
+            &mut has_unfsynced_upserts,
+        );
+        let reopened = ReadOnlyStore::try_open(&workspace.confined, &workspace.location).unwrap();
+        let keys: Vec<&str> = reopened
+            .raw_baselines()
+            .keys()
+            .map(StateKey::as_str)
+            .collect();
+
+        assert!(distinct_result.is_ok());
+        assert!(absent_result.is_ok());
+        assert!(has_unfsynced_upserts);
+        assert_eq!(keys, vec!["first", "second"]);
     }
 
     fn run_parallel_acquire_locked(
