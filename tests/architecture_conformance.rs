@@ -60,8 +60,7 @@ fn py_manifest_depends_only_on_crate_and_pyo3() {
     let dependency_keys: BTreeSet<String> = parsed
         .get("dependencies")
         .and_then(toml::Value::as_table)
-        .map(|table| table.keys().cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|table| table.keys().cloned().collect());
 
     assert_eq!(
         dependency_tables,
