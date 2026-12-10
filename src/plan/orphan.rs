@@ -2,7 +2,8 @@
 
 use crate::diff::diff_trees;
 use crate::domain::{
-    BackupWrite, BaselineRecord, CommitBatch, Manifest, OrphanLiveTarget, TargetOp,
+    BackupWrite, BaselineMutation, BaselineRecord, CommitBatch, Manifest, OrphanLiveTarget,
+    TargetOp,
 };
 use crate::optic::OwnershipOptic;
 
@@ -58,7 +59,9 @@ fn evaluate_single_orphan(
     batch: &mut CommitBatch,
 ) -> Result<OrphanOutcome, PlanError> {
     if !record.domain.is_whole_file() {
-        batch.baseline_removals.push(record.state_key.clone());
+        batch
+            .baseline_mutations
+            .push(BaselineMutation::Remove(record.state_key.clone()));
         return Ok(OrphanOutcome::PartialRetired);
     }
 
@@ -73,7 +76,9 @@ fn evaluate_single_orphan(
         })?;
 
     let OrphanLiveTarget::Regular { bytes, token } = inspected else {
-        batch.baseline_removals.push(record.state_key.clone());
+        batch
+            .baseline_mutations
+            .push(BaselineMutation::Remove(record.state_key.clone()));
         return Ok(OrphanOutcome::AbsentOrSymlink);
     };
 
@@ -103,7 +108,9 @@ fn evaluate_single_orphan(
             expected: token.clone(),
             backup: None,
         });
-        batch.baseline_removals.push(record.state_key.clone());
+        batch
+            .baseline_mutations
+            .push(BaselineMutation::Remove(record.state_key.clone()));
         return Ok(if is_reset {
             OrphanOutcome::Reset { backed_up: false }
         } else {
@@ -143,7 +150,9 @@ fn handle_drifted_orphan(
             content_bytes: live_bytes.to_vec(),
         }),
     });
-    batch.baseline_removals.push(record.state_key.clone());
+    batch
+        .baseline_mutations
+        .push(BaselineMutation::Remove(record.state_key.clone()));
     OrphanOutcome::Reset { backed_up: true }
 }
 
@@ -155,8 +164,8 @@ mod tests {
     use super::*;
     use crate::codec;
     use crate::domain::{
-        AliasMode, BackupSuffix, ConfigFormat, FileToken, GuardedPath, PhysicalTargetKey, RelPath,
-        ResolvedTargetLocation, StateKey, TargetDomain,
+        AliasMode, BackupSuffix, ConfigFormat, DevIno, FileToken, GuardedPath, PhysicalTargetKey,
+        RelPath, ResolvedTargetLocation, StateKey, TargetDomain,
     };
     use crate::plan::model::{NonEmptyRelPaths, PlanOutcome, PlanRequest, ResetScope};
 
@@ -186,8 +195,10 @@ mod tests {
         assert_eq!(report.orphans[0].outcome, OrphanOutcome::PartialRetired);
         assert_eq!(batch.target_ops, Vec::new());
         assert_eq!(
-            batch.baseline_removals,
-            vec![StateKey::parse("retired-partial").unwrap()]
+            batch.baseline_mutations,
+            vec![BaselineMutation::Remove(
+                StateKey::parse("retired-partial").unwrap()
+            )]
         );
     }
 
@@ -220,8 +231,8 @@ mod tests {
         );
         assert_eq!(batch.target_ops, Vec::new());
         assert_eq!(
-            batch.baseline_removals,
-            vec![StateKey::parse("old").unwrap()]
+            batch.baseline_mutations,
+            vec![BaselineMutation::Remove(StateKey::parse("old").unwrap())]
         );
     }
 
@@ -369,8 +380,7 @@ mod tests {
 
     fn dummy_token(seed: u8) -> FileToken {
         FileToken {
-            dev: 1,
-            ino: 2,
+            dev_ino: DevIno { dev: 1, ino: 2 },
             sha256: [seed; 32],
         }
     }
@@ -403,9 +413,8 @@ mod tests {
             rel.clone(),
             ResolvedTargetLocation {
                 physical: PhysicalTargetKey {
-                    anchor_dev: 1,
-                    anchor_ino: 1,
-                    tail: rel.as_str().to_owned(),
+                    anchor: DevIno { dev: 1, ino: 1 },
+                    tail: rel.clone(),
                 },
                 resolved_rel: rel,
             },

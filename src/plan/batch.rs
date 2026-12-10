@@ -322,7 +322,7 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        AliasMode, ConfigFormat, DesiredSourcePath, FileMode, GuardedPath, InspectedTarget,
+        AliasMode, ConfigFormat, DesiredSourcePath, DevIno, FileMode, GuardedPath, InspectedTarget,
         ManifestFile, StateKey, TargetDomain, Val,
     };
     use crate::plan::model::NonEmptyRelPaths;
@@ -331,9 +331,8 @@ mod tests {
     fn physical_symlink_target_and_backup_collisions_fail_preflight() {
         let manifest = two_file_manifest("dir/a.json", "k1", "alias/a.json", "k2");
         let shared = PhysicalTargetKey {
-            anchor_dev: 9,
-            anchor_ino: 42,
-            tail: "a.json".to_owned(),
+            anchor: DevIno { dev: 9, ino: 42 },
+            tail: RelPath::parse("a.json").unwrap(),
         };
         let mut snapshot = empty_snapshot(None);
         snapshot.target_locations.insert(
@@ -383,9 +382,8 @@ mod tests {
             RelPath::parse("cfg.json").unwrap(),
             ResolvedTargetLocation {
                 physical: PhysicalTargetKey {
-                    anchor_dev: 1,
-                    anchor_ino: 5,
-                    tail: "app.json".to_owned(),
+                    anchor: DevIno { dev: 1, ino: 5 },
+                    tail: RelPath::parse("app.json").unwrap(),
                 },
                 resolved_rel: RelPath::parse(".local/state/cohabity/app.json").unwrap(),
             },
@@ -394,9 +392,8 @@ mod tests {
             RelPath::parse("ok.json").unwrap(),
             ResolvedTargetLocation {
                 physical: PhysicalTargetKey {
-                    anchor_dev: 1,
-                    anchor_ino: 1,
-                    tail: "ok.json".to_owned(),
+                    anchor: DevIno { dev: 1, ino: 1 },
+                    tail: RelPath::parse("ok.json").unwrap(),
                 },
                 resolved_rel: RelPath::parse("ok.json").unwrap(),
             },
@@ -484,9 +481,8 @@ mod tests {
                 parsed.clone(),
                 ResolvedTargetLocation {
                     physical: PhysicalTargetKey {
-                        anchor_dev: 1,
-                        anchor_ino: 1,
-                        tail: (*rel).to_owned(),
+                        anchor: DevIno { dev: 1, ino: 1 },
+                        tail: parsed.clone(),
                     },
                     resolved_rel: parsed,
                 },

@@ -4,12 +4,13 @@ architecture_component!(Cli);
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::domain::{
-    ExitCode, StateDirPath, normalize_lexical_absolute, normalize_lexical_relative_dir,
-    normalize_target_selector,
+    Cancel, ExitCode, NeverCancel, StateDirPath, normalize_lexical_absolute,
+    normalize_lexical_relative_dir, normalize_target_selector,
 };
 use crate::engine::{self, EngineError};
 use crate::plan::{CommandKind, NonEmptyRelPaths, PlanCommand, PlanRequest, ResetScope};
@@ -21,30 +22,40 @@ const DEFAULT_STATE_REL: &str = ".local/state";
 const MANIFEST_FILENAME: &str = "manifest.json";
 const INTERRUPTED_EXIT_CODE: u8 = 130;
 
-/// Runs the `cohabity` CLI from `args` and returns a process exit code.
+/// Runs the `cohabity` CLI from `args` (`args[0]` is the program name) and returns a process exit code.
 #[must_use]
 pub fn run_from_args<I, T>(args: I) -> u8
 where
     I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
+    T: Into<OsString>,
 {
-    run_from_args_with_interrupt(args, || false)
+    run_with_cancel(args, &NeverCancel)
 }
 
-/// Runs the `cohabity` CLI from `args`, polling `should_interrupt` on long-running
-/// operations so host bindings (such as Python `SIGINT`) can cancel cleanly.
+/// Runs the `cohabity` CLI from `args` (`args[0]` is the program name), polling `should_interrupt`
+/// on long-running operations so host bindings (such as Python `SIGINT`) can cancel cleanly.
 #[must_use]
-pub fn run_from_args_with_interrupt<I, T, F>(args: I, mut should_interrupt: F) -> u8
+pub fn run_from_args_with_interrupt<I, T, F>(args: I, should_interrupt: F) -> u8
 where
     I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-    F: FnMut() -> bool,
+    T: Into<OsString>,
+    F: Fn() -> bool,
 {
-    if should_interrupt() {
+    let cancel = LatchedCancel::new(should_interrupt);
+    run_with_cancel(args, &cancel)
+}
+
+fn run_with_cancel<I, T>(args: I, cancel: &dyn Cancel) -> u8
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    if cancel.is_cancelled() {
         return INTERRUPTED_EXIT_CODE;
     }
 
-    let parsed = match CliArgs::try_parse_from(args) {
+    let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let parsed = match CliArgs::try_parse_from(&raw_args) {
         Ok(args) => args,
         Err(error) => return emit_clap_error(&error),
     };
@@ -63,8 +74,35 @@ where
         &env,
         format,
         command_kind,
-        &mut should_interrupt,
+        cancel,
     )
+}
+
+struct LatchedCancel<F> {
+    poll: F,
+    latched: AtomicBool,
+}
+
+impl<F: Fn() -> bool> LatchedCancel<F> {
+    const fn new(poll: F) -> Self {
+        Self {
+            poll,
+            latched: AtomicBool::new(false),
+        }
+    }
+}
+
+impl<F: Fn() -> bool> Cancel for LatchedCancel<F> {
+    fn is_cancelled(&self) -> bool {
+        if self.latched.load(Ordering::Relaxed) {
+            return true;
+        }
+        if (self.poll)() {
+            self.latched.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
 }
 
 fn emit_root_help() -> u8 {
@@ -187,7 +225,7 @@ fn dispatch_command(
     env: &EnvConfig,
     format: OutputFormat,
     command_kind: CommandKind,
-    should_interrupt: &mut dyn FnMut() -> bool,
+    cancel: &dyn Cancel,
 ) -> u8 {
     let home_dir = match resolve_home_dir(global.home.as_deref(), env) {
         Ok(dir) => dir,
@@ -248,7 +286,7 @@ fn dispatch_command(
         state_dir: state_dir.clone(),
     };
 
-    match engine::execute(&session, &request, should_interrupt) {
+    match engine::execute(&session, &request, cancel) {
         Ok(report) => emit_report(&report, format).as_u8(),
         Err(EngineError::Interrupted) => INTERRUPTED_EXIT_CODE,
         Err(EngineError::Fatal(message)) => emit_fatal_error(

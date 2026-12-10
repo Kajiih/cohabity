@@ -6,18 +6,19 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{AtFlags, Mode, OFlags, Stat, fstat, linkat, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, linkat, openat, readlinkat, renameat, unlinkat};
 
-use crate::domain::{BackupWrite, FileToken, TargetOp, TargetToken};
+use crate::domain::{BackupWrite, Cancel, DevIno, FileToken, RelPath, TargetOp};
 
 use super::confinement::{
     ConfinedHome, TargetParentHandle, ensure_target_parent, traverse_existing_target_parent,
 };
 use super::io::{
-    DevIno, PRIVATE_FILE_MODE, StoreError, fchmod_fd, fsync_fd, is_regular_stat, is_symlink_stat,
-    read_capped_regular_fd_with_stat, read_capped_regular_file, readlink_target_string,
-    rustix_mode, sha256_bytes, stat_dev_ino, statat_optional, verify_uid_when_root,
+    PRIVATE_FILE_MODE, ReadCappedError, fchmod_fd, fsync_fd, is_regular_stat, is_symlink_stat,
+    read_capped_regular_file, rustix_mode, sha256_bytes, stat_dev_ino, statat_optional,
+    verify_uid_when_root,
 };
+use super::txn::{CommitFailure, IoFault, TargetCommitFault};
 
 pub(super) const COHABITY_TMP_PREFIX: &str = ".cohabity-tmp-";
 const MAX_TEMP_EEXIST_RETRIES: usize = 32;
@@ -64,24 +65,59 @@ pub(super) fn next_temp_filename(prefix: &str) -> String {
     format!("{prefix}{pid}-{seq}")
 }
 
-/// Stages content bytes at `mode` (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`) with `fchmod` + `fsync`.
+/// Staged temporary file paired with its pre-rename `(st_dev, st_ino)` identity.
+pub(super) struct StagedTempFile {
+    pub(super) guard: TempFileGuard,
+    pub(super) dev_ino: DevIno,
+}
+
+/// Stages content bytes at `mode` (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`) with `fchmod`,
+/// `fsync`, and pre-rename `fstat` so callers never need a fallible post-rename lookup.
 pub(super) fn write_staged_temp_file(
     dir_fd: Rc<OwnedFd>,
     bytes: &[u8],
     mode: u32,
     label: &str,
-) -> Result<TempFileGuard, StoreError> {
+) -> Result<StagedTempFile, IoFault> {
     let staged = open_exclusive_temp_fd(dir_fd.as_fd(), label)?;
     let guard = TempFileGuard::new(dir_fd, staged.temp_name);
 
     let mut file = File::from(staged.fd);
     file.write_all(bytes).map_err(|error| {
-        StoreError::Fatal(format!("cannot write staged bytes for `{label}`: {error}"))
+        IoFault::new(format!("cannot write staged bytes for `{label}`: {error}"))
     })?;
     fchmod_fd(file.as_fd(), mode, label)?;
     fsync_fd(file.as_fd(), label)?;
+    let stat = fstat(file.as_fd())
+        .map_err(|error| IoFault::new(format!("cannot fstat staged `{label}`: {error}")))?;
 
-    Ok(guard)
+    Ok(StagedTempFile {
+        guard,
+        dev_ino: stat_dev_ino(&stat),
+    })
+}
+
+/// Runs read-only CAS preflight, Phase-A temp/backup staging, interrupt check, and Phase-B CAS commits.
+///
+/// On failure, reports how many leading `ops` were already committed and the failing target path.
+pub(super) fn stage_and_commit_target_ops(
+    home: &ConfinedHome,
+    ops: &[TargetOp],
+    forbidden_state_dirs: &[DevIno],
+    cancel: &dyn Cancel,
+) -> Result<(), CommitFailure> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+
+    let staged_ops = stage_all_ops(home, ops, forbidden_state_dirs, cancel)?;
+    cancel.checkpoint()?;
+
+    for staged in staged_ops {
+        commit_staged_op(staged).map_err(CommitFailure::Target)?;
+    }
+
+    Ok(())
 }
 
 struct ExclusiveTempFd {
@@ -89,10 +125,7 @@ struct ExclusiveTempFd {
     fd: OwnedFd,
 }
 
-fn open_exclusive_temp_fd(
-    dir_fd: BorrowedFd<'_>,
-    label: &str,
-) -> Result<ExclusiveTempFd, StoreError> {
+fn open_exclusive_temp_fd(dir_fd: BorrowedFd<'_>, label: &str) -> Result<ExclusiveTempFd, IoFault> {
     open_exclusive_temp_fd_with_namer(dir_fd, label, || next_temp_filename(COHABITY_TMP_PREFIX))
 }
 
@@ -100,7 +133,7 @@ fn open_exclusive_temp_fd_with_namer(
     dir_fd: BorrowedFd<'_>,
     label: &str,
     mut next_name: impl FnMut() -> String,
-) -> Result<ExclusiveTempFd, StoreError> {
+) -> Result<ExclusiveTempFd, IoFault> {
     for _ in 0..MAX_TEMP_EEXIST_RETRIES {
         let temp_name = next_name();
         match openat(
@@ -112,43 +145,20 @@ fn open_exclusive_temp_fd_with_namer(
             Ok(fd) => return Ok(ExclusiveTempFd { temp_name, fd }),
             Err(rustix::io::Errno::EXIST) => {}
             Err(error) => {
-                return Err(StoreError::Fatal(format!(
+                return Err(IoFault::new(format!(
                     "cannot create staged temp file for `{label}`: {error}"
                 )));
             }
         }
     }
-    Err(StoreError::Fatal(format!(
+    Err(IoFault::new(format!(
         "exhausted {MAX_TEMP_EEXIST_RETRIES} retries allocating staged temp file for `{label}`"
     )))
 }
 
-/// Runs read-only CAS preflight, Phase-A temp/backup staging, interrupt check, and Phase-B CAS commits.
-pub(super) fn stage_and_commit_target_ops(
-    home: &ConfinedHome,
-    ops: &[TargetOp],
-    forbidden_state_dirs: &[DevIno],
-    should_interrupt: &mut dyn FnMut() -> bool,
-) -> Result<(), StoreError> {
-    if ops.is_empty() {
-        return Ok(());
-    }
-
-    let staged_ops = stage_all_ops(home, ops, forbidden_state_dirs, should_interrupt)?;
-    if should_interrupt() {
-        return Err(StoreError::Interrupted);
-    }
-
-    for staged in staged_ops {
-        commit_staged_op(staged)?;
-    }
-
-    Ok(())
-}
-
 struct StagedOp<'op> {
     parent: TargetParentHandle,
-    label: &'op str,
+    rel_path: &'op RelPath,
     kind: StagedKind<'op>,
 }
 
@@ -184,29 +194,15 @@ fn stage_all_ops<'op>(
     home: &ConfinedHome,
     ops: &'op [TargetOp],
     forbidden_state_dirs: &[DevIno],
-    should_interrupt: &mut dyn FnMut() -> bool,
-) -> Result<Vec<StagedOp<'op>>, StoreError> {
-    let preflight = preflight_target_ops(home, ops, forbidden_state_dirs, should_interrupt)?;
+    cancel: &dyn Cancel,
+) -> Result<Vec<StagedOp<'op>>, CommitFailure> {
+    let preflight = preflight_target_ops(home, ops, forbidden_state_dirs, cancel)?;
     let mut staged_ops = Vec::with_capacity(preflight.len());
     for entry in preflight {
-        if should_interrupt() {
-            return Err(StoreError::Interrupted);
-        }
-        let (op, parent) = match entry {
-            PreflightParent::ExistingParent { op, parent } => (op, parent),
-            PreflightParent::MissingParent { op, new_dir_mode } => {
-                let created = ensure_target_parent(home, op.rel_path(), new_dir_mode)?;
-                verify_not_in_state_dir(&created, op.rel_path().as_str(), forbidden_state_dirs)?;
-                verify_target_token_in_dir(
-                    created.dir_fd.as_fd(),
-                    &created.leaf_name,
-                    &TargetToken::Missing,
-                    op.rel_path().as_str(),
-                )?;
-                (op, created)
-            }
-        };
-        staged_ops.push(stage_single_op(parent, op)?);
+        cancel.checkpoint()?;
+        let staged = stage_preflight_entry(home, entry, forbidden_state_dirs)
+            .map_err(CommitFailure::Staging)?;
+        staged_ops.push(staged);
     }
     Ok(staged_ops)
 }
@@ -222,95 +218,116 @@ enum PreflightParent<'op> {
     },
 }
 
+fn stage_preflight_entry<'op>(
+    home: &ConfinedHome,
+    entry: PreflightParent<'op>,
+    forbidden_state_dirs: &[DevIno],
+) -> Result<StagedOp<'op>, TargetCommitFault> {
+    let (op, parent) = match entry {
+        PreflightParent::ExistingParent { op, parent } => (op, parent),
+        PreflightParent::MissingParent { op, new_dir_mode } => {
+            let created = ensure_target_parent(home, op.rel_path(), new_dir_mode)?;
+            verify_not_in_state_dir(&created, op.rel_path().as_str(), forbidden_state_dirs)?;
+            verify_target_token_in_dir(
+                created.dir_fd.as_fd(),
+                &created.leaf_name,
+                TargetTokenRef::Missing,
+                op.rel_path().as_str(),
+            )?;
+            (op, created)
+        }
+    };
+    stage_single_op(parent, op).map_err(TargetCommitFault::from)
+}
+
 fn preflight_target_ops<'op>(
     home: &ConfinedHome,
     ops: &'op [TargetOp],
     forbidden_state_dirs: &[DevIno],
-    should_interrupt: &mut dyn FnMut() -> bool,
-) -> Result<Vec<PreflightParent<'op>>, StoreError> {
+    cancel: &dyn Cancel,
+) -> Result<Vec<PreflightParent<'op>>, CommitFailure> {
     let mut preflight = Vec::with_capacity(ops.len());
     for op in ops {
-        if should_interrupt() {
-            return Err(StoreError::Interrupted);
-        }
-        let label = op.rel_path().as_str();
-        let entry = match op {
-            TargetOp::Create { rel_path, mode, .. } => {
-                if let Some(parent) = traverse_existing_target_parent(home, rel_path)? {
-                    verify_not_in_state_dir(&parent, label, forbidden_state_dirs)?;
-                    verify_target_token_in_dir(
-                        parent.dir_fd.as_fd(),
-                        &parent.leaf_name,
-                        &TargetToken::Missing,
-                        label,
-                    )?;
-                    PreflightParent::ExistingParent { op, parent }
-                } else {
-                    PreflightParent::MissingParent {
-                        op,
-                        new_dir_mode: mode.parent_dir_mode(),
-                    }
-                }
-            }
-            TargetOp::RetireSymlink { rel_path, .. }
-            | TargetOp::ReplaceRegular { rel_path, .. }
-            | TargetOp::ChmodRegular { rel_path, .. }
-            | TargetOp::UnlinkRegular { rel_path, .. } => {
-                let parent = traverse_existing_target_parent(home, rel_path)?.ok_or_else(|| {
-                    StoreError::Fatal(format!(
-                        "concurrent modification removed parent directory of `{label}`"
-                    ))
-                })?;
+        cancel.checkpoint()?;
+        let entry =
+            preflight_single_op(home, op, forbidden_state_dirs).map_err(CommitFailure::Staging)?;
+        preflight.push(entry);
+    }
+    Ok(preflight)
+}
+
+fn preflight_single_op<'op>(
+    home: &ConfinedHome,
+    op: &'op TargetOp,
+    forbidden_state_dirs: &[DevIno],
+) -> Result<PreflightParent<'op>, TargetCommitFault> {
+    let label = op.rel_path().as_str();
+    match op {
+        TargetOp::Create { rel_path, mode, .. } => {
+            if let Some(parent) = traverse_existing_target_parent(home, rel_path)? {
                 verify_not_in_state_dir(&parent, label, forbidden_state_dirs)?;
                 verify_target_token_in_dir(
                     parent.dir_fd.as_fd(),
                     &parent.leaf_name,
-                    &op.precondition(),
+                    TargetTokenRef::Missing,
                     label,
                 )?;
-                if let TargetOp::ReplaceRegular {
-                    backup: Some(backup_write),
-                    ..
-                }
-                | TargetOp::UnlinkRegular {
-                    backup: Some(backup_write),
-                    ..
-                } = op
-                {
-                    let backup_leaf = backup_write.suffix.backup_leaf(&parent.leaf_name);
-                    ensure_safe_backup_slot(parent.dir_fd.as_fd(), &backup_leaf, label)?;
-                }
-                PreflightParent::ExistingParent { op, parent }
+                Ok(PreflightParent::ExistingParent { op, parent })
+            } else {
+                Ok(PreflightParent::MissingParent {
+                    op,
+                    new_dir_mode: mode.parent_dir_mode(),
+                })
             }
-        };
-        preflight.push(entry);
+        }
+        TargetOp::RetireSymlink { rel_path, .. }
+        | TargetOp::ReplaceRegular { rel_path, .. }
+        | TargetOp::ChmodRegular { rel_path, .. }
+        | TargetOp::UnlinkRegular { rel_path, .. } => {
+            let parent = traverse_existing_target_parent(home, rel_path)?.ok_or_else(|| {
+                TargetCommitFault::conflict(format!(
+                    "concurrent modification removed parent directory of `{label}`"
+                ))
+            })?;
+            verify_not_in_state_dir(&parent, label, forbidden_state_dirs)?;
+            verify_target_token_in_dir(
+                parent.dir_fd.as_fd(),
+                &parent.leaf_name,
+                precondition_ref(op),
+                label,
+            )?;
+            if let Some(backup_write) = op.backup() {
+                let backup_leaf = backup_write.suffix.backup_leaf(&parent.leaf_name);
+                ensure_safe_backup_slot(parent.dir_fd.as_fd(), &backup_leaf, label)?;
+            }
+            Ok(PreflightParent::ExistingParent { op, parent })
+        }
     }
-    Ok(preflight)
 }
 
 fn verify_not_in_state_dir(
     parent: &TargetParentHandle,
     label: &str,
     forbidden_state_dirs: &[DevIno],
-) -> Result<(), StoreError> {
+) -> Result<(), IoFault> {
     if forbidden_state_dirs.is_empty() {
         return Ok(());
     }
     let parent_stat = fstat(parent.dir_fd.as_ref()).map_err(|error| {
-        StoreError::Fatal(format!(
+        IoFault::new(format!(
             "cannot fstat parent directory for `{label}`: {error}"
         ))
     })?;
     let parent_dev_ino = stat_dev_ino(&parent_stat);
     if forbidden_state_dirs.contains(&parent_dev_ino) {
-        return Err(StoreError::Fatal(format!(
+        return Err(IoFault::new(format!(
             "target `{label}` parent directory aliases `<stateDir>`"
         )));
     }
     Ok(())
 }
 
-fn stage_single_op(parent: TargetParentHandle, op: &TargetOp) -> Result<StagedOp<'_>, StoreError> {
+fn stage_single_op(parent: TargetParentHandle, op: &TargetOp) -> Result<StagedOp<'_>, IoFault> {
     let label = op.rel_path().as_str();
     let kind = match op {
         TargetOp::Create {
@@ -318,13 +335,15 @@ fn stage_single_op(parent: TargetParentHandle, op: &TargetOp) -> Result<StagedOp
             content_bytes,
             ..
         } => {
-            let guard = write_staged_temp_file(
+            let staged = write_staged_temp_file(
                 Rc::clone(&parent.dir_fd),
                 content_bytes,
                 mode.bits(),
                 label,
             )?;
-            StagedKind::Create { guard }
+            StagedKind::Create {
+                guard: staged.guard,
+            }
         }
         TargetOp::RetireSymlink {
             expected_link,
@@ -332,7 +351,7 @@ fn stage_single_op(parent: TargetParentHandle, op: &TargetOp) -> Result<StagedOp
             content_bytes,
             ..
         } => {
-            let guard = write_staged_temp_file(
+            let staged = write_staged_temp_file(
                 Rc::clone(&parent.dir_fd),
                 content_bytes,
                 mode.bits(),
@@ -340,7 +359,7 @@ fn stage_single_op(parent: TargetParentHandle, op: &TargetOp) -> Result<StagedOp
             )?;
             StagedKind::RetireSymlink {
                 expected_link,
-                guard,
+                guard: staged.guard,
             }
         }
         TargetOp::ReplaceRegular {
@@ -356,7 +375,7 @@ fn stage_single_op(parent: TargetParentHandle, op: &TargetOp) -> Result<StagedOp
                 backup.as_ref(),
                 label,
             )?;
-            let guard = write_staged_temp_file(
+            let staged = write_staged_temp_file(
                 Rc::clone(&parent.dir_fd),
                 content_bytes,
                 mode.bits(),
@@ -365,7 +384,7 @@ fn stage_single_op(parent: TargetParentHandle, op: &TargetOp) -> Result<StagedOp
             StagedKind::ReplaceRegular {
                 expected,
                 backup: staged_backup,
-                guard,
+                guard: staged.guard,
             }
         }
         TargetOp::ChmodRegular { expected, mode, .. } => StagedKind::ChmodRegular {
@@ -390,7 +409,7 @@ fn stage_single_op(parent: TargetParentHandle, op: &TargetOp) -> Result<StagedOp
 
     Ok(StagedOp {
         parent,
-        label,
+        rel_path: op.rel_path(),
         kind,
     })
 }
@@ -400,27 +419,31 @@ fn stage_optional_backup(
     target_leaf: &str,
     backup: Option<&BackupWrite>,
     label: &str,
-) -> Result<Option<StagedBackup>, StoreError> {
+) -> Result<Option<StagedBackup>, IoFault> {
     let Some(backup_write) = backup else {
         return Ok(None);
     };
     let leaf_name = backup_write.suffix.backup_leaf(target_leaf);
     ensure_safe_backup_slot(dir_fd.as_fd(), &leaf_name, label)?;
-    let guard = write_staged_temp_file(
+    let staged = write_staged_temp_file(
         dir_fd,
         &backup_write.content_bytes,
         PRIVATE_FILE_MODE,
         &leaf_name,
     )?;
-    Ok(Some(StagedBackup { leaf_name, guard }))
+    Ok(Some(StagedBackup {
+        leaf_name,
+        guard: staged.guard,
+    }))
 }
 
-fn commit_staged_op(staged: StagedOp<'_>) -> Result<(), StoreError> {
+fn commit_staged_op(staged: StagedOp<'_>) -> Result<(), TargetCommitFault> {
     let StagedOp {
         parent,
-        label,
+        rel_path,
         kind,
     } = staged;
+    let label = rel_path.as_str();
     match kind {
         StagedKind::Create { guard } => commit_create(&parent, label, guard),
         StagedKind::RetireSymlink {
@@ -452,11 +475,11 @@ fn commit_create(
     parent: &TargetParentHandle,
     label: &str,
     mut guard: TempFileGuard,
-) -> Result<(), StoreError> {
+) -> Result<(), TargetCommitFault> {
     verify_target_token_in_dir(
         parent.dir_fd.as_fd(),
         &parent.leaf_name,
-        &TargetToken::Missing,
+        TargetTokenRef::Missing,
         label,
     )?;
     linkat(
@@ -467,17 +490,21 @@ fn commit_create(
         AtFlags::empty(),
     )
     .map_err(|error| {
-        StoreError::Fatal(format!(
-            "concurrent creation conflict while creating `{label}`: {error}"
-        ))
+        if error == rustix::io::Errno::EXIST {
+            TargetCommitFault::conflict(format!(
+                "concurrent creation conflict while creating `{label}`: {error}"
+            ))
+        } else {
+            TargetCommitFault::io(format!("cannot link staged target `{label}`: {error}"))
+        }
     })?;
     unlinkat(parent.dir_fd.as_ref(), guard.temp_name(), AtFlags::empty()).map_err(|error| {
-        StoreError::Fatal(format!(
+        TargetCommitFault::io(format!(
             "cannot remove staged link temp for `{label}`: {error}"
         ))
     })?;
     guard.disarm();
-    fsync_fd(parent.dir_fd.as_fd(), label)
+    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitFault::from)
 }
 
 fn commit_retire_symlink(
@@ -485,20 +512,22 @@ fn commit_retire_symlink(
     label: &str,
     expected_link: &str,
     mut guard: TempFileGuard,
-) -> Result<(), StoreError> {
-    let expected = TargetToken::Symlink {
-        link_target: expected_link.to_owned(),
-    };
-    verify_target_token_in_dir(parent.dir_fd.as_fd(), &parent.leaf_name, &expected, label)?;
+) -> Result<(), TargetCommitFault> {
+    verify_target_token_in_dir(
+        parent.dir_fd.as_fd(),
+        &parent.leaf_name,
+        TargetTokenRef::Symlink(expected_link),
+        label,
+    )?;
     renameat(
         parent.dir_fd.as_ref(),
         guard.temp_name(),
         parent.dir_fd.as_ref(),
         &parent.leaf_name,
     )
-    .map_err(|error| StoreError::Fatal(format!("cannot retire symlink `{label}`: {error}")))?;
+    .map_err(|error| TargetCommitFault::io(format!("cannot retire symlink `{label}`: {error}")))?;
     guard.disarm();
-    fsync_fd(parent.dir_fd.as_fd(), label)
+    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitFault::from)
 }
 
 fn commit_replace_regular(
@@ -507,22 +536,12 @@ fn commit_replace_regular(
     expected: &FileToken,
     backup: Option<StagedBackup>,
     mut guard: TempFileGuard,
-) -> Result<(), StoreError> {
-    let expected_token = TargetToken::Regular(expected.clone());
-    if let Some(staged_backup) = backup {
-        commit_optional_backup(
-            parent.dir_fd.as_fd(),
-            &parent.leaf_name,
-            &expected_token,
-            staged_backup,
-            label,
-        )?;
-    }
-
-    verify_target_token_in_dir(
+) -> Result<(), TargetCommitFault> {
+    publish_backup_and_verify(
         parent.dir_fd.as_fd(),
         &parent.leaf_name,
-        &expected_token,
+        expected,
+        backup,
         label,
     )?;
     renameat(
@@ -531,9 +550,11 @@ fn commit_replace_regular(
         parent.dir_fd.as_ref(),
         &parent.leaf_name,
     )
-    .map_err(|error| StoreError::Fatal(format!("cannot atomically replace `{label}`: {error}")))?;
+    .map_err(|error| {
+        TargetCommitFault::io(format!("cannot atomically replace `{label}`: {error}"))
+    })?;
     guard.disarm();
-    fsync_fd(parent.dir_fd.as_fd(), label)
+    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitFault::from)
 }
 
 fn commit_unlink_regular(
@@ -541,67 +562,53 @@ fn commit_unlink_regular(
     label: &str,
     expected: &FileToken,
     backup: Option<StagedBackup>,
-) -> Result<(), StoreError> {
-    let expected_token = TargetToken::Regular(expected.clone());
-    if let Some(staged_backup) = backup {
-        commit_optional_backup(
-            parent.dir_fd.as_fd(),
-            &parent.leaf_name,
-            &expected_token,
-            staged_backup,
-            label,
-        )?;
-    }
-
-    verify_target_token_in_dir(
+) -> Result<(), TargetCommitFault> {
+    publish_backup_and_verify(
         parent.dir_fd.as_fd(),
         &parent.leaf_name,
-        &expected_token,
+        expected,
+        backup,
         label,
     )?;
-    unlinkat(parent.dir_fd.as_ref(), &parent.leaf_name, AtFlags::empty())
-        .map_err(|error| StoreError::Fatal(format!("cannot remove `{label}`: {error}")))?;
-    fsync_fd(parent.dir_fd.as_fd(), label)
+    unlinkat(parent.dir_fd.as_ref(), &parent.leaf_name, AtFlags::empty()).map_err(|error| {
+        if error == rustix::io::Errno::NOENT {
+            TargetCommitFault::conflict(format!(
+                "concurrent modification removed `{label}` before unlink"
+            ))
+        } else {
+            TargetCommitFault::io(format!("cannot remove `{label}`: {error}"))
+        }
+    })?;
+    fsync_fd(parent.dir_fd.as_fd(), label).map_err(TargetCommitFault::from)
 }
 
-fn commit_optional_backup(
+fn publish_backup_and_verify(
     dir_fd: BorrowedFd<'_>,
     leaf_name: &str,
-    expected_token: &TargetToken,
-    mut staged_backup: StagedBackup,
+    expected: &FileToken,
+    backup: Option<StagedBackup>,
     label: &str,
-) -> Result<(), StoreError> {
-    ensure_safe_backup_slot(dir_fd, &staged_backup.leaf_name, label)?;
-    verify_target_token_in_dir(dir_fd, leaf_name, expected_token, label)?;
-    renameat(
-        dir_fd,
-        staged_backup.guard.temp_name(),
-        dir_fd,
-        &staged_backup.leaf_name,
-    )
-    .map_err(|error| {
-        StoreError::Fatal(format!(
-            "cannot write backup `{}`: {error}",
-            staged_backup.leaf_name
-        ))
-    })?;
-    staged_backup.guard.disarm();
-    fsync_fd(dir_fd, &staged_backup.leaf_name)
-}
-
-fn ensure_safe_backup_slot(
-    dir_fd: BorrowedFd<'_>,
-    backup_leaf: &str,
-    target_label: &str,
-) -> Result<(), StoreError> {
-    if let Some(stat) = statat_optional(dir_fd, backup_leaf, backup_leaf)? {
-        if is_symlink_stat(&stat) || !is_regular_stat(&stat) {
-            return Err(StoreError::Fatal(format!(
-                "refusing to overwrite non-regular or symlinked backup `{backup_leaf}` for `{target_label}`"
-            )));
-        }
-        verify_uid_when_root(stat.st_uid, &format!("backup file `{backup_leaf}`"))?;
+) -> Result<(), TargetCommitFault> {
+    if let Some(mut staged_backup) = backup {
+        ensure_safe_backup_slot(dir_fd, &staged_backup.leaf_name, label)?;
+        let _ = open_verified_regular(dir_fd, leaf_name, expected, label)?;
+        renameat(
+            dir_fd,
+            staged_backup.guard.temp_name(),
+            dir_fd,
+            &staged_backup.leaf_name,
+        )
+        .map_err(|error| {
+            TargetCommitFault::io(format!(
+                "cannot write backup `{}`: {error}",
+                staged_backup.leaf_name
+            ))
+        })?;
+        staged_backup.guard.disarm();
+        fsync_fd(dir_fd, &staged_backup.leaf_name)?;
     }
+
+    let _ = open_verified_regular(dir_fd, leaf_name, expected, label)?;
     Ok(())
 }
 
@@ -611,15 +618,110 @@ fn commit_chmod_regular(
     expected: &FileToken,
     mode_bits: u32,
     label: &str,
-) -> Result<(), StoreError> {
+) -> Result<(), TargetCommitFault> {
+    let file = open_verified_regular(dir_fd, leaf, expected, label)?;
+    fchmod_fd(file.as_fd(), mode_bits, label)?;
+    fsync_fd(file.as_fd(), label).map_err(TargetCommitFault::from)
+}
+
+fn ensure_safe_backup_slot(
+    dir_fd: BorrowedFd<'_>,
+    backup_leaf: &str,
+    target_label: &str,
+) -> Result<(), IoFault> {
+    if let Some(stat) = statat_optional(dir_fd, backup_leaf, backup_leaf)? {
+        if !is_regular_stat(&stat) {
+            return Err(IoFault::new(format!(
+                "refusing to overwrite non-regular or symlinked backup `{backup_leaf}` for `{target_label}`"
+            )));
+        }
+        verify_uid_when_root(stat.st_uid, &format!("backup file `{backup_leaf}`"))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum TargetTokenRef<'token> {
+    Missing,
+    Symlink(&'token str),
+    Regular(&'token FileToken),
+}
+
+fn precondition_ref(op: &TargetOp) -> TargetTokenRef<'_> {
+    match op {
+        TargetOp::Create { .. } => TargetTokenRef::Missing,
+        TargetOp::RetireSymlink { expected_link, .. } => TargetTokenRef::Symlink(expected_link),
+        TargetOp::ReplaceRegular { expected, .. }
+        | TargetOp::ChmodRegular { expected, .. }
+        | TargetOp::UnlinkRegular { expected, .. } => TargetTokenRef::Regular(expected),
+    }
+}
+
+fn verify_target_token_in_dir(
+    dir_fd: BorrowedFd<'_>,
+    leaf: &str,
+    expected: TargetTokenRef<'_>,
+    label: &str,
+) -> Result<(), TargetCommitFault> {
+    match expected {
+        TargetTokenRef::Missing => {
+            if statat_optional(dir_fd, leaf, label)?.is_some() {
+                return Err(TargetCommitFault::conflict(format!(
+                    "concurrent modification created `{label}` before commit"
+                )));
+            }
+            Ok(())
+        }
+        TargetTokenRef::Symlink(link_target) => {
+            let Some(stat) = statat_optional(dir_fd, leaf, label)? else {
+                return Err(TargetCommitFault::conflict(format!(
+                    "concurrent modification removed symlink `{label}` before commit"
+                )));
+            };
+            if !is_symlink_stat(&stat) {
+                return Err(TargetCommitFault::conflict(format!(
+                    "concurrent modification replaced symlink `{label}` before commit"
+                )));
+            }
+            verify_uid_when_root(stat.st_uid, label)?;
+            let raw_target = readlinkat(dir_fd, leaf, Vec::new()).map_err(|error| {
+                if matches!(error, rustix::io::Errno::NOENT | rustix::io::Errno::INVAL) {
+                    TargetCommitFault::conflict(format!(
+                        "concurrent modification changed symlink `{label}` before commit: {error}"
+                    ))
+                } else {
+                    TargetCommitFault::io(format!("cannot read symlink `{label}`: {error}"))
+                }
+            })?;
+            if raw_target.as_bytes() != link_target.as_bytes() {
+                return Err(TargetCommitFault::conflict(format!(
+                    "concurrent modification retargeted symlink `{label}` before commit"
+                )));
+            }
+            Ok(())
+        }
+        TargetTokenRef::Regular(expected_token) => {
+            let _ = open_verified_regular(dir_fd, leaf, expected_token, label)?;
+            Ok(())
+        }
+    }
+}
+
+/// Opens `leaf` non-blocking without following symlinks and verifies `(dev, ino, sha256)`.
+fn open_verified_regular(
+    dir_fd: BorrowedFd<'_>,
+    leaf: &str,
+    expected: &FileToken,
+    label: &str,
+) -> Result<File, TargetCommitFault> {
     let Some(path_stat) = statat_optional(dir_fd, leaf, label)? else {
-        return Err(StoreError::Fatal(format!(
-            "concurrent modification removed `{label}` before chmod"
+        return Err(TargetCommitFault::conflict(format!(
+            "concurrent modification removed `{label}` before commit"
         )));
     };
-    if is_symlink_stat(&path_stat) || !is_regular_stat(&path_stat) {
-        return Err(StoreError::Fatal(format!(
-            "concurrent replacement changed `{label}` to non-regular file"
+    if !is_regular_stat(&path_stat) {
+        return Err(TargetCommitFault::conflict(format!(
+            "concurrent modification replaced `{label}` with non-regular entry"
         )));
     }
     verify_uid_when_root(path_stat.st_uid, label)?;
@@ -630,140 +732,44 @@ fn commit_chmod_regular(
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|error| StoreError::Fatal(format!("cannot reopen `{label}` for chmod: {error}")))?;
+    .map_err(|error| {
+        if matches!(
+            error,
+            rustix::io::Errno::NOENT
+                | rustix::io::Errno::LOOP
+                | rustix::io::Errno::NXIO
+                | rustix::io::Errno::OPNOTSUPP
+        ) {
+            TargetCommitFault::conflict(format!(
+                "concurrent modification changed `{label}` during CAS: {error}"
+            ))
+        } else {
+            TargetCommitFault::io(format!("cannot reopen `{label}` for CAS: {error}"))
+        }
+    })?;
     let open_stat = fstat(&file_fd)
-        .map_err(|error| StoreError::Fatal(format!("cannot fstat `{label}` for chmod: {error}")))?;
-    if !is_regular_stat(&open_stat) || stat_dev_ino(&open_stat) != stat_dev_ino(&path_stat) {
-        return Err(StoreError::Fatal(format!(
-            "concurrent modification swapped `{label}` during chmod"
-        )));
-    }
-    verify_uid_when_root(open_stat.st_uid, label)?;
-
-    let mut file = File::from(file_fd);
-    verify_open_file_matches_token(&mut file, &open_stat, expected, label)?;
-    fchmod_fd(file.as_fd(), mode_bits, label)?;
-    fsync_fd(file.as_fd(), label)
-}
-
-fn verify_target_token_in_dir(
-    dir_fd: BorrowedFd<'_>,
-    leaf: &str,
-    expected: &TargetToken,
-    label: &str,
-) -> Result<(), StoreError> {
-    let maybe_stat = statat_optional(dir_fd, leaf, label)?;
-    match expected {
-        TargetToken::Missing => {
-            if maybe_stat.is_some() {
-                return Err(StoreError::Fatal(format!(
-                    "concurrent modification created `{label}` before commit"
-                )));
-            }
-            Ok(())
-        }
-        TargetToken::Symlink { link_target } => {
-            let Some(stat) = maybe_stat else {
-                return Err(StoreError::Fatal(format!(
-                    "concurrent modification removed symlink `{label}` before commit"
-                )));
-            };
-            if !is_symlink_stat(&stat) {
-                return Err(StoreError::Fatal(format!(
-                    "concurrent modification replaced symlink `{label}` before commit"
-                )));
-            }
-            verify_uid_when_root(stat.st_uid, label)?;
-            let current_target = readlink_target_string(dir_fd, leaf, label)?;
-            if current_target != *link_target {
-                return Err(StoreError::Fatal(format!(
-                    "concurrent modification retargeted symlink `{label}` before commit"
-                )));
-            }
-            Ok(())
-        }
-        TargetToken::Regular(expected_token) => {
-            let Some(stat) = maybe_stat else {
-                return Err(StoreError::Fatal(format!(
-                    "concurrent modification removed `{label}` before commit"
-                )));
-            };
-            if is_symlink_stat(&stat) || !is_regular_stat(&stat) {
-                return Err(StoreError::Fatal(format!(
-                    "concurrent modification replaced `{label}` with non-regular entry"
-                )));
-            }
-            verify_uid_when_root(stat.st_uid, label)?;
-            let file_fd = openat(
-                dir_fd,
-                leaf,
-                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|error| {
-                StoreError::Fatal(format!("cannot reopen `{label}` for CAS: {error}"))
-            })?;
-            let open_stat = fstat(&file_fd)
-                .map_err(|error| StoreError::Fatal(format!("cannot fstat `{label}`: {error}")))?;
-            verify_regular_fd_matches_token(file_fd, &open_stat, expected_token, label)
-        }
-    }
-}
-
-fn verify_regular_fd_matches_token(
-    owned_fd: OwnedFd,
-    open_stat: &Stat,
-    expected: &FileToken,
-    label: &str,
-) -> Result<(), StoreError> {
-    verify_stat_matches_token(open_stat, expected, label)?;
-    let current_bytes = read_capped_regular_fd_with_stat(owned_fd, open_stat, label)?;
-    verify_digest_matches_token(&current_bytes, expected, label)
-}
-
-fn verify_open_file_matches_token(
-    file: &mut File,
-    open_stat: &Stat,
-    expected: &FileToken,
-    label: &str,
-) -> Result<(), StoreError> {
-    verify_stat_matches_token(open_stat, expected, label)?;
-    let current_bytes = read_capped_regular_file(file, open_stat, label)?;
-    verify_digest_matches_token(&current_bytes, expected, label)
-}
-
-fn verify_stat_matches_token(
-    open_stat: &Stat,
-    expected: &FileToken,
-    label: &str,
-) -> Result<(), StoreError> {
-    if !is_regular_stat(open_stat) {
-        return Err(StoreError::Fatal(format!(
+        .map_err(|error| TargetCommitFault::io(format!("cannot fstat `{label}`: {error}")))?;
+    if !is_regular_stat(&open_stat) {
+        return Err(TargetCommitFault::conflict(format!(
             "`{label}` changed to non-regular entry before commit"
         )));
     }
     verify_uid_when_root(open_stat.st_uid, label)?;
-    let DevIno { dev, ino } = stat_dev_ino(open_stat);
-    if dev != expected.dev || ino != expected.ino {
-        return Err(StoreError::Fatal(format!(
+    if stat_dev_ino(&open_stat) != expected.dev_ino {
+        return Err(TargetCommitFault::conflict(format!(
             "concurrent modification changed identity of `{label}` before commit"
         )));
     }
-    Ok(())
-}
 
-fn verify_digest_matches_token(
-    current_bytes: &[u8],
-    expected: &FileToken,
-    label: &str,
-) -> Result<(), StoreError> {
-    let current_hash = sha256_bytes(current_bytes);
-    if current_hash != expected.sha256 {
-        return Err(StoreError::Fatal(format!(
+    let mut file = File::from(file_fd);
+    let current_bytes = read_capped_regular_file(&mut file, &open_stat, label)
+        .map_err(ReadCappedError::into_cas_fault)?;
+    if sha256_bytes(&current_bytes) != expected.sha256 {
+        return Err(TargetCommitFault::conflict(format!(
             "concurrent modification changed content of `{label}` before commit"
         )));
     }
-    Ok(())
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -771,18 +777,28 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::AtomicUsize;
 
     use tempfile::tempdir;
 
     use super::*;
-    use crate::domain::{BackupSuffix, FileMode, InspectedTarget, RelPath};
-    use crate::store::confinement::{inspect_target_in_home, verify_home_dir};
+    use crate::domain::{
+        AbsDir, BackupSuffix, CancelAfterPolls, FileMode, InspectedTarget, Interrupted,
+        NeverCancel, RelPath,
+    };
+    use crate::store::io::MAX_FILE_BYTES;
 
     struct TestHome {
         _temp: tempfile::TempDir,
         home_dir: PathBuf,
         confined: ConfinedHome,
+    }
+
+    fn run_ops(
+        home: &ConfinedHome,
+        ops: &[TargetOp],
+        cancel: &dyn Cancel,
+    ) -> Result<(), CommitFailure> {
+        stage_and_commit_target_ops(home, ops, &[], cancel)
     }
 
     #[test]
@@ -800,7 +816,7 @@ mod tests {
         let ops = vec![
             TargetOp::Create {
                 rel_path: RelPath::parse("missing_dir/first.json").unwrap(),
-                mode: FileMode::from_u32(0o600).unwrap(),
+                mode: FileMode::default(),
                 content_bytes: b"{}\n".to_vec(),
             },
             TargetOp::ReplaceRegular {
@@ -810,39 +826,55 @@ mod tests {
                     suffix: BackupSuffix::default(),
                     content_bytes: b"{\"old\":1}\n".to_vec(),
                 }),
-                mode: FileMode::from_u32(0o600).unwrap(),
+                mode: FileMode::default(),
                 content_bytes: b"{\"new\":2}\n".to_vec(),
             },
         ];
 
-        assert!(stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).is_err());
+        assert!(run_ops(&env.confined, &ops, &NeverCancel).is_err());
         assert!(!env.home_dir.join("missing_dir").exists());
         assert!(!has_temp_leftovers(&env.home_dir));
     }
 
     #[test]
-    fn mid_write_external_edit_triggers_cas_failure_without_clobber() {
+    fn mid_write_external_edit_and_oversized_growth_trigger_cas_conflict() {
         let env = setup_home();
         let target_path = env.home_dir.join("cfg.json");
+        let grew_path = env.home_dir.join("grew.json");
         fs::write(&target_path, "{\"v\":1}\n").unwrap();
+        fs::write(&grew_path, "{\"v\":1}\n").unwrap();
 
         let rel = RelPath::parse("cfg.json").unwrap();
+        let grew_rel = RelPath::parse("grew.json").unwrap();
         let stale_token = inspect_regular_token(&env.confined, &rel);
+        let grew_token = inspect_regular_token(&env.confined, &grew_rel);
         fs::write(&target_path, "{\"v\":\"external\"}\n").unwrap();
+        fs::write(&grew_path, vec![b'x'; MAX_FILE_BYTES + 1]).unwrap();
 
-        let ops = vec![TargetOp::ReplaceRegular {
+        let edit_ops = vec![TargetOp::ReplaceRegular {
             rel_path: rel,
             expected: stale_token,
             backup: None,
-            mode: FileMode::from_u32(0o600).unwrap(),
+            mode: FileMode::default(),
+            content_bytes: b"{\"v\":2}\n".to_vec(),
+        }];
+        let grew_ops = vec![TargetOp::ReplaceRegular {
+            rel_path: grew_rel,
+            expected: grew_token,
+            backup: None,
+            mode: FileMode::default(),
             content_bytes: b"{\"v\":2}\n".to_vec(),
         }];
 
-        assert!(stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).is_err());
+        assert!(run_ops(&env.confined, &edit_ops, &NeverCancel).is_err());
         assert_eq!(
             fs::read_to_string(&target_path).unwrap(),
             "{\"v\":\"external\"}\n"
         );
+        assert!(matches!(
+            run_ops(&env.confined, &grew_ops, &NeverCancel),
+            Err(CommitFailure::Staging(TargetCommitFault::Conflict(_)))
+        ));
     }
 
     #[test]
@@ -870,11 +902,11 @@ mod tests {
             TargetOp::ChmodRegular {
                 rel_path: RelPath::parse("b.json").unwrap(),
                 expected: token_b,
-                mode: FileMode::from_u32(0o600).unwrap(),
+                mode: FileMode::default(),
             },
         ];
 
-        stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).unwrap();
+        run_ops(&env.confined, &ops, &NeverCancel).unwrap();
         assert_eq!(
             fs::read_to_string(env.home_dir.join("a.json.cohabity-old")).unwrap(),
             "raw-drift"
@@ -908,11 +940,14 @@ mod tests {
         let ops = vec![TargetOp::ChmodRegular {
             rel_path: rel,
             expected: stale_token,
-            mode: FileMode::from_u32(0o600).unwrap(),
+            mode: FileMode::default(),
         }];
 
-        let outcome = stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false);
-        assert!(matches!(outcome, Err(StoreError::Fatal(_))));
+        let failure = run_ops(&env.confined, &ops, &NeverCancel).unwrap_err();
+        assert!(matches!(
+            failure,
+            CommitFailure::Staging(TargetCommitFault::Conflict(_))
+        ));
         assert_eq!(
             fs::metadata(&target_path).unwrap().permissions().mode() & 0o777,
             0o644
@@ -924,15 +959,15 @@ mod tests {
         let env = setup_home();
         let ops = vec![TargetOp::Create {
             rel_path: RelPath::parse("created.json").unwrap(),
-            mode: FileMode::from_u32(0o600).unwrap(),
+            mode: FileMode::default(),
             content_bytes: b"{}\n".to_vec(),
         }];
 
-        let polls = AtomicUsize::new(0);
-        let result = stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || {
-            polls.fetch_add(1, Ordering::Relaxed) >= 1
-        });
-        assert_eq!(result, Err(StoreError::Interrupted));
+        let result = run_ops(&env.confined, &ops, &CancelAfterPolls::new(1));
+        assert_eq!(
+            result,
+            Err(CommitFailure::InterruptedBeforeCommit(Interrupted))
+        );
         assert!(!env.home_dir.join("created.json").exists());
         assert!(!has_temp_leftovers(&env.home_dir));
     }
@@ -951,11 +986,11 @@ mod tests {
             rel_path: RelPath::parse("sub/cfg.json").unwrap(),
             expected: token,
             backup: None,
-            mode: FileMode::from_u32(0o600).unwrap(),
+            mode: FileMode::default(),
             content_bytes: b"{\"v\":2}\n".to_vec(),
         }];
 
-        assert!(stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).is_err());
+        assert!(run_ops(&env.confined, &ops, &NeverCancel).is_err());
         assert!(!sub_dir.exists());
     }
 
@@ -995,22 +1030,19 @@ mod tests {
         fs::set_permissions(&target_path, fs::Permissions::from_mode(0o1600)).unwrap();
 
         let rel = RelPath::parse("sticky.json").unwrap();
-        let InspectedTarget::Regular {
-            raw_mode, token, ..
-        } = inspect_target_in_home(&env.confined, &rel, &[])
-            .unwrap()
-            .target
+        let InspectedTarget::Regular { mode, token, .. } =
+            env.confined.inspect_target(&rel, &[]).unwrap().target
         else {
             panic!("expected regular target");
         };
         let ops = vec![TargetOp::ChmodRegular {
             rel_path: rel,
             expected: token,
-            mode: FileMode::from_u32(0o600).unwrap(),
+            mode: FileMode::default(),
         }];
 
-        stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).unwrap();
-        assert_eq!(raw_mode, 0o1600);
+        run_ops(&env.confined, &ops, &NeverCancel).unwrap();
+        assert_eq!(mode.bits(), 0o1600);
         assert_eq!(
             fs::metadata(&target_path).unwrap().permissions().mode() & 0o7777,
             0o600
@@ -1043,7 +1075,7 @@ mod tests {
             },
         ];
 
-        stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).unwrap();
+        run_ops(&env.confined, &ops, &NeverCancel).unwrap();
         assert!(!clean_path.exists());
         assert!(!empty_path.exists());
         assert_eq!(
@@ -1074,14 +1106,15 @@ mod tests {
             expected: stale_token,
             backup: None,
         }];
-        assert!(stage_and_commit_target_ops(&env.confined, &ops, &[], &mut || false).is_err());
+        assert!(run_ops(&env.confined, &ops, &NeverCancel).is_err());
         assert!(target_path.exists());
     }
+
     fn setup_home() -> TestHome {
         let temp = tempdir().unwrap();
         let home_dir = temp.path().join("home");
         fs::create_dir(&home_dir).unwrap();
-        let confined = verify_home_dir(&home_dir).unwrap();
+        let confined = ConfinedHome::open(&AbsDir::parse(&home_dir).unwrap()).unwrap();
         TestHome {
             _temp: temp,
             home_dir,
@@ -1090,7 +1123,7 @@ mod tests {
     }
 
     fn inspect_regular_token(home: &ConfinedHome, rel: &RelPath) -> FileToken {
-        match inspect_target_in_home(home, rel, &[]).unwrap().target {
+        match home.inspect_target(rel, &[]).unwrap().target {
             InspectedTarget::Regular { token, .. } => token,
             _ => panic!("expected regular target"),
         }

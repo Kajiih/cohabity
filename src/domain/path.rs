@@ -4,8 +4,11 @@ use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
 
+use super::ValidationError;
+
 const DEFAULT_BACKUP_SUFFIX: &str = ".cohabity-old";
 const OWNER_RW_MASK: u32 = 0o600;
+const OBSERVED_MODE_MASK: u32 = 0o7777;
 const FORMAT_JSON_LABEL: &str = "json";
 const FORMAT_JSONC_LABEL: &str = "jsonc";
 const FORMAT_TOML_LABEL: &str = "toml";
@@ -140,11 +143,11 @@ impl StateKey {
 pub struct BackupSuffix(String);
 
 impl BackupSuffix {
-    /// Parses a non-empty suffix containing neither `/` nor `\0`.
+    /// Parses a non-empty suffix containing neither `/`, `\`, nor `\0`.
     pub fn parse(raw: &str) -> Result<Self, DomainPathError> {
-        if raw.is_empty() || raw.contains('/') || raw.contains('\0') {
+        if raw.is_empty() || raw.contains('/') || raw.contains('\\') || raw.contains('\0') {
             return Err(DomainPathError::Validation(format!(
-                "backupSuffix `{raw}` must be non-empty without `/` or NUL bytes"
+                "backupSuffix `{raw}` must be non-empty without `/`, `\\`, or NUL bytes"
             )));
         }
         Ok(Self(raw.to_owned()))
@@ -157,6 +160,12 @@ impl BackupSuffix {
         name.push_str(target_leaf);
         name.push_str(&self.0);
         name
+    }
+
+    /// Returns the validated sibling backup path `<target><suffix>`.
+    #[must_use]
+    pub fn backup_of(&self, target: &RelPath) -> RelPath {
+        RelPath(self.backup_leaf(target.as_str()))
     }
 
     /// Joins `suffix` to a validated [`RelPath`] string for collision checks.
@@ -268,6 +277,104 @@ impl StateDirPath {
     }
 }
 
+/// Absolute, lexically normalized (no `.` or `..`), NUL-free directory path other than `/`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AbsDir(PathBuf);
+
+impl AbsDir {
+    /// Parses an absolute directory path, normalizing `.` and `..` lexically and rejecting `/`.
+    pub fn parse(raw: &Path) -> Result<Self, ValidationError> {
+        if raw.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err(ValidationError::new(format!(
+                "directory `{}` must not contain NUL bytes",
+                raw.display()
+            )));
+        }
+        let normalized = normalize_lexical_absolute(raw).ok_or_else(|| {
+            ValidationError::new(format!(
+                "directory `{}` must be an absolute path that does not escape `/`",
+                raw.display()
+            ))
+        })?;
+        if normalized.parent().is_none() {
+            return Err(ValidationError::new(format!(
+                "directory `{}` cannot be `/`",
+                raw.display()
+            )));
+        }
+        Ok(Self(normalized))
+    }
+
+    /// Returns the normalized absolute path.
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// Backing POSIX filesystem device and inode identifier pair (`st_dev`, `st_ino`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DevIno {
+    /// Backing device ID (`st_dev`).
+    pub dev: u64,
+    /// Backing inode number (`st_ino`).
+    pub ino: u64,
+}
+
+/// Canonical on-disk slot identity `(anchor, tail)` detecting symlinked target aliases.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PhysicalTargetKey {
+    /// Backing device and inode of the deepest existing ancestor directory.
+    pub anchor: DevIno,
+    /// Remaining relative path segments beneath the anchor directory.
+    pub tail: RelPath,
+}
+
+impl PhysicalTargetKey {
+    /// Returns the physical slot key for this target's sibling backup (`<tail><backupSuffix>`).
+    #[must_use]
+    pub fn with_backup_suffix(&self, suffix: &BackupSuffix) -> Self {
+        Self {
+            anchor: self.anchor,
+            tail: suffix.backup_of(&self.tail),
+        }
+    }
+}
+
+/// Both physical slot identity and symlink-resolved home-relative path of an inspected target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTargetLocation {
+    /// Physical anchor directory + remaining tail segments.
+    pub physical: PhysicalTargetKey,
+    /// Relative path beneath the home directory after resolving any intra-home ancestor symlinks.
+    pub resolved_rel: RelPath,
+}
+
+/// Observed POSIX file mode bits (`st_mode & 0o7777`) read from an existing target on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObservedMode(u32);
+
+impl ObservedMode {
+    /// Masks raw `st_mode` bits down to the 12 POSIX permission/special bits (`0o7777`).
+    #[must_use]
+    pub const fn from_raw(raw_mode: u32) -> Self {
+        Self(raw_mode & OBSERVED_MODE_MASK)
+    }
+
+    /// Returns raw permission/special bits (`0o0000..=0o7777`).
+    #[cfg(test)]
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` when observed permission bits match desired [`FileMode`] exactly.
+    #[must_use]
+    pub const fn matches(self, desired: FileMode) -> bool {
+        self.0 == desired.bits()
+    }
+}
+
 /// Validated POSIX target permission bits (`0o001..=0o777` with `(bits & 0o600) == 0o600`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileMode(u32);
@@ -320,6 +427,12 @@ impl FileMode {
     #[must_use]
     pub fn format_octal(self) -> String {
         format!("{:04o}", self.0)
+    }
+}
+
+impl Default for FileMode {
+    fn default() -> Self {
+        Self(OWNER_RW_MASK)
     }
 }
 

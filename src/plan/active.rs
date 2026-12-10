@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use crate::codec::{self, encode_baseline};
 use crate::diff::diff_trees;
 use crate::domain::{
-    BackupWrite, BaselineRecord, BaselineWrite, CommitBatch, ConfigFormat, FileToken,
-    InspectedTarget, Manifest, ManifestFile, RelPath, TargetOp, Val,
+    BackupWrite, BaselineMutation, BaselineRecord, BaselineWrite, CommitBatch, ConfigFormat,
+    FileToken, InspectedTarget, Manifest, ManifestFile, ObservedMode, RelPath, TargetOp, Val,
 };
 use crate::optic::{OwnershipOptic, ValidatedDesired};
 
@@ -109,7 +109,7 @@ struct ActiveEvaluator<'a> {
 #[derive(Clone, Copy)]
 struct RegularLive<'a> {
     bytes: &'a [u8],
-    raw_mode: u32,
+    mode: ObservedMode,
     token: &'a FileToken,
     tree: Option<&'a Val>,
 }
@@ -170,22 +170,18 @@ impl ActiveEvaluator<'_> {
                 } else {
                     if let Some(old_record) = existing_baseline {
                         self.batch
-                            .baseline_removals
-                            .push(old_record.state_key.clone());
+                            .baseline_mutations
+                            .push(BaselineMutation::Remove(old_record.state_key.clone()));
                     }
                     FileOutcome::Clean
                 }
             }
-            InspectedTarget::Regular {
-                bytes,
-                raw_mode,
-                token,
-            } => self.evaluate_regular(
+            InspectedTarget::Regular { bytes, mode, token } => self.evaluate_regular(
                 prepared,
                 existing_baseline,
                 RegularLive {
                     bytes,
-                    raw_mode: *raw_mode,
+                    mode: *mode,
                     token,
                     tree: None,
                 },
@@ -230,7 +226,7 @@ impl ActiveEvaluator<'_> {
             if baseline_needs_write(file, desired_projection, existing_baseline) {
                 self.stage_baseline_update(file, desired_projection, existing_baseline)?;
             }
-            if live.raw_mode != file.mode.bits() {
+            if !live.mode.matches(file.mode) {
                 self.batch.target_ops.push(TargetOp::ChmodRegular {
                     rel_path: file.rel_path.clone(),
                     expected: live.token.clone(),
@@ -341,17 +337,20 @@ impl ActiveEvaluator<'_> {
                 file.state_key.as_str()
             ))
         })?;
-        self.batch.baseline_upserts.push(BaselineWrite {
+        let upsert = BaselineWrite {
             state_key: file.state_key.clone(),
             encoded_bytes,
-        });
-        if let Some(old_record) = existing_baseline
-            && old_record.state_key != file.state_key
-        {
-            self.batch
-                .baseline_removals
-                .push(old_record.state_key.clone());
-        }
+        };
+        let mutation = match existing_baseline {
+            Some(old_record) if old_record.state_key != file.state_key => {
+                BaselineMutation::Migrate {
+                    upsert,
+                    remove: old_record.state_key.clone(),
+                }
+            }
+            _ => BaselineMutation::Upsert(upsert),
+        };
+        self.batch.baseline_mutations.push(mutation);
         Ok(())
     }
 }
@@ -412,8 +411,8 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        AliasMode, BackupSuffix, DesiredSourcePath, FileMode, GuardedPath, PhysicalTargetKey,
-        ResolvedTargetLocation, RuntimePath, StateKey, TargetDomain,
+        AliasMode, BackupSuffix, DesiredSourcePath, DevIno, FileMode, GuardedPath,
+        PhysicalTargetKey, ResolvedTargetLocation, RuntimePath, StateKey, TargetDomain,
     };
     use crate::plan::model::{CommandKind, PlanOutcome, PlanRequest, ResetScope};
     use crate::plan::plan_reconciliation;
@@ -453,9 +452,8 @@ mod tests {
         let rel = RelPath::parse(rel_path).unwrap();
         let location = ResolvedTargetLocation {
             physical: PhysicalTargetKey {
-                anchor_dev: 1,
-                anchor_ino: 1,
-                tail: rel_path.to_owned(),
+                anchor: DevIno { dev: 1, ino: 1 },
+                tail: rel.clone(),
             },
             resolved_rel: rel.clone(),
         };
@@ -478,10 +476,9 @@ mod tests {
             "{\"count\": 0}\n",
             InspectedTarget::Regular {
                 bytes,
-                raw_mode: 0o600,
+                mode: ObservedMode::from_raw(0o600),
                 token: FileToken {
-                    dev: 1,
-                    ino: 2,
+                    dev_ino: DevIno { dev: 1, ino: 2 },
                     sha256: [0; 32],
                 },
             },
@@ -500,7 +497,7 @@ mod tests {
         assert_eq!(report.command, CommandKind::Apply);
         assert_eq!(report.files[0].outcome, FileOutcome::Clean);
         assert_eq!(batch.target_ops, Vec::new());
-        assert_eq!(batch.baseline_upserts.len(), 1);
+        assert_eq!(batch.baseline_mutations.len(), 1);
     }
 
     #[test]
@@ -511,10 +508,9 @@ mod tests {
             "{\"theme\": \"dark\"}\n",
             InspectedTarget::Regular {
                 bytes: br#"{"theme":"light"}"#.to_vec(),
-                raw_mode: 0o600,
+                mode: ObservedMode::from_raw(0o600),
                 token: FileToken {
-                    dev: 1,
-                    ino: 2,
+                    dev_ino: DevIno { dev: 1, ino: 2 },
                     sha256: [7; 32],
                 },
             },
@@ -538,10 +534,9 @@ mod tests {
             "{\"theme\": \"dark\"}\n",
             InspectedTarget::Regular {
                 bytes: br#"{"theme":"light"}"#.to_vec(),
-                raw_mode: 0o600,
+                mode: ObservedMode::from_raw(0o600),
                 token: FileToken {
-                    dev: 1,
-                    ino: 2,
+                    dev_ino: DevIno { dev: 1, ino: 2 },
                     sha256: [7; 32],
                 },
             },
@@ -590,10 +585,9 @@ mod tests {
     fn regular_target(bytes: Vec<u8>) -> InspectedTarget {
         InspectedTarget::Regular {
             bytes,
-            raw_mode: 0o600,
+            mode: ObservedMode::from_raw(0o600),
             token: FileToken {
-                dev: 1,
-                ino: 2,
+                dev_ino: DevIno { dev: 1, ino: 2 },
                 sha256: [9; 32],
             },
         }

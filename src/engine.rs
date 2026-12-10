@@ -8,14 +8,14 @@ use std::fmt;
 use std::path::Path;
 
 use crate::codec::{self, CodecError, decode_baseline};
-use crate::domain::{BaselineRecord, Manifest, RelPath, StateKey};
+use crate::domain::{AbsDir, BaselineRecord, Cancel, Interrupted, Manifest, RelPath, StateKey};
 use crate::plan::{
     EvaluationReport, LoadedSnapshot, PlanCommand, PlanError, PlanOutcome, PlanRequest, ResetScope,
     plan_reconciliation, validate_reset_targets,
 };
 use crate::store::{
-    ConfinedHome, LockedTxnStore, ReadOnlyStore, StateDirLocation, StoreError, classify_state_dir,
-    inspect_orphan_target_in_home, inspect_target_in_home, read_external_text, verify_home_dir,
+    CommitFailure, ConfinedHome, IoFault, LockedTxnStore, ReadOnlyStore, StateDirLocation,
+    TxnError, read_external_text,
 };
 
 /// Verified `--home` handle paired with its loaded manifest so downstream execution reuses confinement state.
@@ -65,12 +65,36 @@ impl fmt::Display for EngineError {
 
 impl Error for EngineError {}
 
-impl From<StoreError> for EngineError {
-    fn from(error: StoreError) -> Self {
+impl From<IoFault> for EngineError {
+    fn from(error: IoFault) -> Self {
+        Self::Fatal(error.to_string())
+    }
+}
+
+impl From<TxnError> for EngineError {
+    fn from(error: TxnError) -> Self {
         match error {
-            StoreError::Fatal(message) => Self::Fatal(message),
-            StoreError::Interrupted => Self::Interrupted,
+            TxnError::Fault(fault) => Self::Fatal(fault.to_string()),
+            TxnError::Interrupted(_) => Self::Interrupted,
         }
+    }
+}
+
+impl From<CommitFailure> for EngineError {
+    fn from(error: CommitFailure) -> Self {
+        match error {
+            CommitFailure::InterruptedBeforeCommit(_) => Self::Interrupted,
+            CommitFailure::Staging(fault) | CommitFailure::Target(fault) => {
+                Self::Fatal(fault.to_string())
+            }
+            CommitFailure::Baselines(fault) => Self::Fatal(fault.to_string()),
+        }
+    }
+}
+
+impl From<Interrupted> for EngineError {
+    fn from(_: Interrupted) -> Self {
+        Self::Interrupted
     }
 }
 
@@ -91,32 +115,28 @@ pub fn verify_home_and_load_manifest(
     home_dir: &Path,
     manifest_path: &Path,
 ) -> Result<VerifiedSession, EngineError> {
-    let home = verify_home_dir(home_dir)?;
+    let abs_home =
+        AbsDir::parse(home_dir).map_err(|error| EngineError::Fatal(error.to_string()))?;
+    let home = ConfinedHome::open(&abs_home)?;
     let raw_manifest = read_external_text(manifest_path)?;
     let manifest = codec::parse_manifest(&raw_manifest)?;
     Ok(VerifiedSession { home, manifest })
 }
 
 /// Executes a validated [`PlanRequest`] using capability-split storage and atomic commits.
-pub fn execute<F>(
+pub fn execute(
     session: &VerifiedSession,
     request: &PlanRequest,
-    mut should_interrupt: F,
-) -> Result<EvaluationReport, EngineError>
-where
-    F: FnMut() -> bool,
-{
-    if should_interrupt() {
-        return Err(EngineError::Interrupted);
-    }
+    cancel: &dyn Cancel,
+) -> Result<EvaluationReport, EngineError> {
+    cancel.checkpoint()?;
 
     let manifest = session.manifest();
     let home = &session.home;
-    let state_location = classify_state_dir(home, &request.state_dir)?;
-    let state_dir_under_home = match &state_location {
-        StateDirLocation::UnderHome(rel_path) => Some(rel_path.clone()),
-        StateDirLocation::External(_) => None,
-    };
+    let abs_state_dir =
+        AbsDir::parse(&request.state_dir).map_err(|error| EngineError::Fatal(error.to_string()))?;
+    let state_location = home.classify_state_dir(&abs_state_dir)?;
+    let state_dir_under_home = state_location.under_home().cloned();
 
     if request.command.is_read_only() {
         let ro_store = ReadOnlyStore::try_open(home, &state_location)?;
@@ -125,34 +145,28 @@ where
             home,
             ro_store.raw_baselines(),
             state_dir_under_home,
-            &mut should_interrupt,
+            cancel,
         )?;
         let outcome = plan_reconciliation(manifest, request, &snapshot)?;
         return Ok(outcome.into_report());
     }
 
-    validate_mutating_reset_targets(
-        manifest,
-        home,
-        &state_location,
-        &request.command,
-        &mut should_interrupt,
-    )?;
+    validate_mutating_reset_targets(manifest, home, &state_location, &request.command, cancel)?;
 
-    let txn_store = LockedTxnStore::acquire_locked(home, &state_location, &mut should_interrupt)?;
+    let txn_store = LockedTxnStore::acquire_locked(home, &state_location, cancel)?;
     let snapshot = build_snapshot(
         manifest,
         home,
         txn_store.raw_baselines(),
         state_dir_under_home,
-        &mut should_interrupt,
+        cancel,
     )?;
     let outcome = plan_reconciliation(manifest, request, &snapshot)?;
 
     match outcome {
         PlanOutcome::ReadOnly(report) | PlanOutcome::HaltedDrift(report) => Ok(report),
         PlanOutcome::Commit { report, batch } => {
-            txn_store.commit(home, &batch, &mut should_interrupt)?;
+            txn_store.commit(&batch, cancel)?;
             Ok(report)
         }
     }
@@ -163,7 +177,7 @@ fn validate_mutating_reset_targets(
     home: &ConfinedHome,
     state_location: &StateDirLocation,
     command: &PlanCommand,
-    should_interrupt: &mut dyn FnMut() -> bool,
+    cancel: &dyn Cancel,
 ) -> Result<(), EngineError> {
     let PlanCommand::Reset {
         scope: ResetScope::Targets(selected),
@@ -178,7 +192,7 @@ fn validate_mutating_reset_targets(
     }
 
     let ro_store = ReadOnlyStore::try_open(home, state_location)?;
-    let baselines = decode_all_baselines(ro_store.raw_baselines(), should_interrupt)?;
+    let baselines = decode_all_baselines(ro_store.raw_baselines(), cancel)?;
     validate_reset_targets(manifest, selected, baselines.values())?;
     Ok(())
 }
@@ -188,9 +202,9 @@ fn build_snapshot(
     home: &ConfinedHome,
     raw_baselines: &BTreeMap<StateKey, String>,
     state_dir_under_home: Option<RelPath>,
-    should_interrupt: &mut dyn FnMut() -> bool,
+    cancel: &dyn Cancel,
 ) -> Result<LoadedSnapshot, EngineError> {
-    let baselines = decode_all_baselines(raw_baselines, should_interrupt)?;
+    let baselines = decode_all_baselines(raw_baselines, cancel)?;
     let active_paths: BTreeSet<&RelPath> =
         manifest.files().iter().map(|file| &file.rel_path).collect();
 
@@ -199,12 +213,9 @@ fn build_snapshot(
     let mut target_locations = BTreeMap::new();
 
     for file in manifest.files() {
-        if should_interrupt() {
-            return Err(EngineError::Interrupted);
-        }
+        cancel.checkpoint()?;
         let desired_text = read_external_text(file.desired_source_path.as_path())?;
-        let inspected =
-            inspect_target_in_home(home, &file.rel_path, manifest.retire_symlink_prefixes())?;
+        let inspected = home.inspect_target(&file.rel_path, manifest.retire_symlink_prefixes())?;
         desired_sources.insert(file.rel_path.clone(), desired_text);
         live_targets.insert(file.rel_path.clone(), inspected.target);
         target_locations.insert(file.rel_path.clone(), inspected.location);
@@ -212,16 +223,14 @@ fn build_snapshot(
 
     let mut orphan_targets = BTreeMap::new();
     for record in baselines.values() {
-        if should_interrupt() {
-            return Err(EngineError::Interrupted);
-        }
+        cancel.checkpoint()?;
         if active_paths.contains(&record.rel_path) || !record.domain.is_whole_file() {
             continue;
         }
         if orphan_targets.contains_key(&record.rel_path) {
             continue;
         }
-        let inspected = inspect_orphan_target_in_home(home, &record.rel_path)?;
+        let inspected = home.inspect_orphan(&record.rel_path)?;
         orphan_targets.insert(record.rel_path.clone(), inspected.target);
         target_locations.insert(record.rel_path.clone(), inspected.location);
     }
@@ -238,13 +247,11 @@ fn build_snapshot(
 
 fn decode_all_baselines(
     raw_baselines: &BTreeMap<StateKey, String>,
-    should_interrupt: &mut dyn FnMut() -> bool,
+    cancel: &dyn Cancel,
 ) -> Result<BTreeMap<StateKey, BaselineRecord>, EngineError> {
     let mut baselines = BTreeMap::new();
     for (state_key, raw_text) in raw_baselines {
-        if should_interrupt() {
-            return Err(EngineError::Interrupted);
-        }
+        cancel.checkpoint()?;
         let record = decode_baseline(state_key, raw_text)?;
         baselines.insert(state_key.clone(), record);
     }

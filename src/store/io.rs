@@ -10,7 +10,10 @@ use rustix::fs::{
 };
 use rustix::process::geteuid;
 use sha2::{Digest as _, Sha256};
-use thiserror::Error;
+
+use crate::domain::{DevIno, ObservedMode};
+
+use super::txn::{IoFault, TargetCommitFault};
 
 /// Maximum bytes read from any single configuration, manifest, or baseline file (`16 MiB`).
 pub(super) const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -20,66 +23,49 @@ const MODE_ALL_BITS_MASK: u32 = 0o7777;
 /// process keeps creating and removing.
 const MAX_OPEN_OR_CREATE_ROUNDS: usize = 8;
 
-/// Storage and POSIX confinement failures.
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum StoreError {
-    /// Non-recoverable POSIX I/O, confinement, permission, lock, or CAS failure (`exit 2`).
-    #[error("{0}")]
-    Fatal(String),
-    /// Host interrupt (`SIGINT`) canceled lock wait or pre-commit staging (`exit 130`).
-    #[error("interrupted by signal")]
-    Interrupted,
+/// Capped regular-file read error distinguishing size-cap growth from other I/O faults.
+pub(super) enum ReadCappedError {
+    /// File exceeded `MAX_FILE_BYTES` (fatal I/O on inspection, retryable `Conflict` during CAS).
+    TooLarge(String),
+    /// Non-regular file or underlying read error.
+    Fault(IoFault),
 }
 
-/// Backing POSIX filesystem device and inode identifier pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct DevIno {
-    pub(super) dev: u64,
-    pub(super) ino: u64,
+impl ReadCappedError {
+    pub(super) fn into_io_fault(self) -> IoFault {
+        match self {
+            Self::TooLarge(message) => IoFault::new(message),
+            Self::Fault(fault) => fault,
+        }
+    }
+
+    pub(super) fn into_cas_fault(self) -> TargetCommitFault {
+        match self {
+            Self::TooLarge(message) => TargetCommitFault::conflict(format!(
+                "concurrent modification grew file beyond limit: {message}"
+            )),
+            Self::Fault(fault) => TargetCommitFault::Io(fault),
+        }
+    }
 }
 
 /// Safely reads an external UTF-8 configuration or manifest file allowing Tier-1 store symlinks.
-pub fn read_external_text(path: &Path) -> Result<String, StoreError> {
+pub fn read_external_text(path: &Path) -> Result<String, IoFault> {
     let label = path.display().to_string();
-    let initial_metadata = fs::metadata(path).map_err(|error| {
-        StoreError::Fatal(format!("cannot stat external file `{label}`: {error}"))
-    })?;
+    let initial_metadata = fs::metadata(path)
+        .map_err(|error| IoFault::new(format!("cannot stat external file `{label}`: {error}")))?;
     if !initial_metadata.is_file() {
-        return Err(StoreError::Fatal(format!(
+        return Err(IoFault::new(format!(
             "external input `{label}` is not a regular file"
         )));
     }
-    if initial_metadata.len() > MAX_FILE_BYTES as u64 {
-        return Err(StoreError::Fatal(format!(
-            "external input `{label}` exceeds maximum {MAX_FILE_BYTES}-byte limit"
-        )));
-    }
-
-    let owned_fd = open(
-        path,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|error| StoreError::Fatal(format!("cannot open `{label}`: {error}")))?;
-    let bytes = read_capped_regular_fd(owned_fd, &label)?;
-    String::from_utf8(bytes)
-        .map_err(|_| StoreError::Fatal(format!("external file `{label}` is not valid UTF-8")))
+    read_regular_after_stat(path, &initial_metadata, &label)
 }
 
 /// Duplicates `fd` atomically with `FD_CLOEXEC` set (`F_DUPFD_CLOEXEC`).
-pub(super) fn dup_cloexec(fd: BorrowedFd<'_>, label: &str) -> Result<OwnedFd, StoreError> {
+pub(super) fn dup_cloexec(fd: BorrowedFd<'_>, label: &str) -> Result<OwnedFd, IoFault> {
     fd.try_clone_to_owned()
-        .map_err(|error| StoreError::Fatal(format!("cannot duplicate fd for `{label}`: {error}")))
-}
-
-/// Reads an open descriptor after verifying `S_ISREG` and enforcing the `16 MiB` ceiling.
-pub(super) fn read_capped_regular_fd(
-    owned_fd: OwnedFd,
-    label: &str,
-) -> Result<Vec<u8>, StoreError> {
-    let stat = fstat(&owned_fd)
-        .map_err(|error| StoreError::Fatal(format!("cannot fstat `{label}`: {error}")))?;
-    read_capped_regular_fd_with_stat(owned_fd, &stat, label)
+        .map_err(|error| IoFault::new(format!("cannot duplicate fd for `{label}`: {error}")))
 }
 
 /// Reads an open descriptor against a previously obtained [`Stat`] without re-issuing `fstat`.
@@ -87,7 +73,7 @@ pub(super) fn read_capped_regular_fd_with_stat(
     owned_fd: OwnedFd,
     stat: &Stat,
     label: &str,
-) -> Result<Vec<u8>, StoreError> {
+) -> Result<Vec<u8>, ReadCappedError> {
     let mut file = File::from(owned_fd);
     read_capped_regular_file(&mut file, stat, label)
 }
@@ -97,15 +83,15 @@ pub(super) fn read_capped_regular_file(
     file: &mut File,
     stat: &Stat,
     label: &str,
-) -> Result<Vec<u8>, StoreError> {
+) -> Result<Vec<u8>, ReadCappedError> {
     if !is_regular_stat(stat) {
-        return Err(StoreError::Fatal(format!(
+        return Err(ReadCappedError::Fault(IoFault::new(format!(
             "`{label}` is not a regular file"
-        )));
+        ))));
     }
     let reported_size = u64::try_from(stat.st_size).unwrap_or(0);
     if reported_size > MAX_FILE_BYTES as u64 {
-        return Err(StoreError::Fatal(format!(
+        return Err(ReadCappedError::TooLarge(format!(
             "`{label}` exceeds maximum {MAX_FILE_BYTES}-byte limit"
         )));
     }
@@ -117,9 +103,11 @@ pub(super) fn read_capped_regular_file(
     let read_limit = (MAX_FILE_BYTES as u64).saturating_add(1);
     file.take(read_limit)
         .read_to_end(&mut bytes)
-        .map_err(|error| StoreError::Fatal(format!("cannot read `{label}`: {error}")))?;
+        .map_err(|error| {
+            ReadCappedError::Fault(IoFault::new(format!("cannot read `{label}`: {error}")))
+        })?;
     if bytes.len() > MAX_FILE_BYTES {
-        return Err(StoreError::Fatal(format!(
+        return Err(ReadCappedError::TooLarge(format!(
             "`{label}` exceeds maximum {MAX_FILE_BYTES}-byte limit"
         )));
     }
@@ -135,7 +123,7 @@ pub(super) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// Fails closed when running as effective `UID 0` against a non-root directory owner.
-pub(super) fn verify_uid_when_root(owner_uid: u32, label: &str) -> Result<(), StoreError> {
+pub(super) fn verify_uid_when_root(owner_uid: u32, label: &str) -> Result<(), IoFault> {
     check_root_ownership_policy(geteuid().is_root(), owner_uid, label)
 }
 
@@ -144,9 +132,9 @@ pub(super) fn check_root_ownership_policy(
     is_effective_root: bool,
     owner_uid: u32,
     label: &str,
-) -> Result<(), StoreError> {
+) -> Result<(), IoFault> {
     if is_effective_root && owner_uid != 0 {
-        return Err(StoreError::Fatal(format!(
+        return Err(IoFault::new(format!(
             "refusing to operate as root on non-root-owned {label} (owner UID {owner_uid}); drop privileges first (for example `sudo -u \"$USER\" -H ...`)"
         )));
     }
@@ -154,25 +142,23 @@ pub(super) fn check_root_ownership_policy(
 }
 
 /// Applies explicit POSIX permission bits via `fchmod` (bypassing process `umask`).
-pub(super) fn fchmod_fd(fd: BorrowedFd<'_>, bits: u32, label: &str) -> Result<(), StoreError> {
+pub(super) fn fchmod_fd(fd: BorrowedFd<'_>, bits: u32, label: &str) -> Result<(), IoFault> {
     let mode = rustix_mode(bits);
     fchmod(fd, mode).map_err(|error| {
-        StoreError::Fatal(format!(
+        IoFault::new(format!(
             "cannot set permissions `0o{bits:04o}` on `{label}`: {error}"
         ))
     })
 }
 
 /// Flushes modified file data or directory entries durably to disk, retrying on `EINTR`.
-pub(super) fn fsync_fd(fd: BorrowedFd<'_>, label: &str) -> Result<(), StoreError> {
+pub(super) fn fsync_fd(fd: BorrowedFd<'_>, label: &str) -> Result<(), IoFault> {
     loop {
         match fsync(fd) {
             Ok(()) => return Ok(()),
             Err(rustix::io::Errno::INTR) => {}
             Err(error) => {
-                return Err(StoreError::Fatal(format!(
-                    "fsync failed for `{label}`: {error}"
-                )));
+                return Err(IoFault::new(format!("fsync failed for `{label}`: {error}")));
             }
         }
     }
@@ -193,6 +179,12 @@ pub(super) const fn rustix_mode(bits: u32) -> Mode {
 #[must_use]
 pub(super) fn raw_mode_bits(stat: &Stat) -> u32 {
     u32::try_from(u64::from(stat.st_mode) & u64::from(MODE_ALL_BITS_MASK)).unwrap_or(0)
+}
+
+/// Extracts [`ObservedMode`] (`st_mode & 0o7777`) portably across Linux and macOS.
+#[must_use]
+pub(super) fn observed_mode(stat: &Stat) -> ObservedMode {
+    ObservedMode::from_raw(raw_mode_bits(stat))
 }
 
 /// Extracts [`DevIno`] (`st_dev`, `st_ino`) portably across Linux and macOS.
@@ -224,14 +216,14 @@ pub(super) fn readlink_target_string(
     dir_fd: BorrowedFd<'_>,
     name: &str,
     label: &str,
-) -> Result<String, StoreError> {
+) -> Result<String, IoFault> {
     let raw_target = readlinkat(dir_fd, name, Vec::new())
-        .map_err(|error| StoreError::Fatal(format!("cannot read symlink `{label}`: {error}")))?;
-    let target = raw_target.into_string().map_err(|_| {
-        StoreError::Fatal(format!("symlink target at `{label}` is not valid UTF-8"))
-    })?;
+        .map_err(|error| IoFault::new(format!("cannot read symlink `{label}`: {error}")))?;
+    let target = raw_target
+        .into_string()
+        .map_err(|_| IoFault::new(format!("symlink target at `{label}` is not valid UTF-8")))?;
     if target.contains('\0') {
-        return Err(StoreError::Fatal(format!(
+        return Err(IoFault::new(format!(
             "symlink target at `{label}` contains forbidden NUL byte"
         )));
     }
@@ -261,11 +253,11 @@ pub(super) fn statat_optional(
     dir_fd: impl AsFd,
     name: &str,
     label: &str,
-) -> Result<Option<Stat>, StoreError> {
+) -> Result<Option<Stat>, IoFault> {
     match rustix::fs::statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => Ok(Some(stat)),
         Err(rustix::io::Errno::NOENT) => Ok(None),
-        Err(error) => Err(StoreError::Fatal(format!("cannot stat `{label}`: {error}"))),
+        Err(error) => Err(IoFault::new(format!("cannot stat `{label}`: {error}"))),
     }
 }
 
@@ -312,6 +304,34 @@ pub(super) fn open_or_create_at(
         }
     }
     Err(rustix::io::Errno::NOENT)
+}
+
+fn read_regular_after_stat(
+    path: &Path,
+    metadata: &fs::Metadata,
+    label: &str,
+) -> Result<String, IoFault> {
+    if metadata.len() > MAX_FILE_BYTES as u64 {
+        return Err(IoFault::new(format!(
+            "external input `{label}` exceeds maximum {MAX_FILE_BYTES}-byte limit"
+        )));
+    }
+    open_and_read_external_text(path, label)
+}
+
+fn open_and_read_external_text(path: &Path, label: &str) -> Result<String, IoFault> {
+    let owned_fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| IoFault::new(format!("cannot open `{label}`: {error}")))?;
+    let stat = fstat(&owned_fd)
+        .map_err(|error| IoFault::new(format!("cannot fstat `{label}`: {error}")))?;
+    let bytes = read_capped_regular_fd_with_stat(owned_fd, &stat, label)
+        .map_err(ReadCappedError::into_io_fault)?;
+    String::from_utf8(bytes)
+        .map_err(|_| IoFault::new(format!("external file `{label}` is not valid UTF-8")))
 }
 
 #[cfg(test)]

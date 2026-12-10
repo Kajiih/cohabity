@@ -1,6 +1,6 @@
 //! Transaction preconditions, CAS tokens, precondition-bound operations, and exit codes.
 
-use super::path::{BackupSuffix, FileMode, RelPath, StateKey};
+use super::path::{BackupSuffix, DevIno, FileMode, ObservedMode, RelPath, StateKey};
 
 /// Semantic CLI exit codes defined by the locked v1.0 contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,26 +25,10 @@ impl ExitCode {
 /// Content-addressed POSIX identity token for a regular target file on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileToken {
-    /// Backing device ID (`st_dev`).
-    pub dev: u64,
-    /// Backing inode number (`st_ino`).
-    pub ino: u64,
+    /// Backing device and inode identity (`st_dev`, `st_ino`).
+    pub dev_ino: DevIno,
     /// SHA-256 digest of exact file bytes.
     pub sha256: [u8; 32],
-}
-
-/// Precondition token re-verified before executing any staged filesystem mutation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TargetToken {
-    /// Target did not exist at the start of planning.
-    Missing,
-    /// Target was a leaf symlink matching `retireSymlinkPrefixes` with exact target string.
-    Symlink {
-        /// Original symlink target string verified via `readlinkat`.
-        link_target: String,
-    },
-    /// Target was a regular file matching an exact device, inode, and SHA-256 digest.
-    Regular(FileToken),
 }
 
 /// Live filesystem inspection result for one managed target beneath `--home`.
@@ -57,47 +41,15 @@ pub enum InspectedTarget {
         /// Original symlink target string.
         link_target: String,
     },
-    /// Target leaf is a regular file with captured bytes, raw POSIX mode bits, and CAS token.
+    /// Target leaf is a regular file with captured bytes, observed POSIX mode bits, and CAS token.
     Regular {
         /// Exact raw file bytes read under `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`.
         bytes: Vec<u8>,
-        /// Raw POSIX permission bits (`st_mode & 0o7777`).
-        raw_mode: u32,
+        /// Observed POSIX permission bits (`st_mode & 0o7777`).
+        mode: ObservedMode,
         /// Captured CAS token.
         token: FileToken,
     },
-}
-
-/// Canonical on-disk slot identity `(anchor_dev, anchor_ino, tail)` detecting symlinked aliases.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PhysicalTargetKey {
-    /// Backing device ID (`st_dev`) of the deepest existing ancestor directory.
-    pub anchor_dev: u64,
-    /// Backing inode number (`st_ino`) of the deepest existing ancestor directory.
-    pub anchor_ino: u64,
-    /// Remaining relative path segments beneath the anchor directory.
-    pub tail: String,
-}
-
-impl PhysicalTargetKey {
-    /// Returns the physical slot key for this target's sibling backup (`<tail><backupSuffix>`).
-    #[must_use]
-    pub fn with_backup_suffix(&self, suffix: &BackupSuffix) -> Self {
-        Self {
-            anchor_dev: self.anchor_dev,
-            anchor_ino: self.anchor_ino,
-            tail: suffix.backup_leaf(&self.tail),
-        }
-    }
-}
-
-/// Both physical slot identity and symlink-resolved home-relative path of an inspected target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedTargetLocation {
-    /// Physical anchor directory + remaining tail segments.
-    pub physical: PhysicalTargetKey,
-    /// Relative path beneath `--home` after resolving any intra-home ancestor symlinks.
-    pub resolved_rel: RelPath,
 }
 
 /// Live filesystem inspection result for a retired whole-file baseline target.
@@ -192,17 +144,14 @@ impl TargetOp {
         }
     }
 
-    /// Derives the pre-stage CAS precondition token required by this operation.
+    /// Returns the sibling backup payload attached to this operation, if any.
     #[must_use]
-    pub fn precondition(&self) -> TargetToken {
+    pub const fn backup(&self) -> Option<&BackupWrite> {
         match self {
-            Self::Create { .. } => TargetToken::Missing,
-            Self::RetireSymlink { expected_link, .. } => TargetToken::Symlink {
-                link_target: expected_link.clone(),
-            },
-            Self::ReplaceRegular { expected, .. }
-            | Self::ChmodRegular { expected, .. }
-            | Self::UnlinkRegular { expected, .. } => TargetToken::Regular(expected.clone()),
+            Self::ReplaceRegular { backup, .. } | Self::UnlinkRegular { backup, .. } => {
+                backup.as_ref()
+            }
+            Self::Create { .. } | Self::RetireSymlink { .. } | Self::ChmodRegular { .. } => None,
         }
     }
 }
@@ -216,23 +165,35 @@ pub struct BaselineWrite {
     pub encoded_bytes: Vec<u8>,
 }
 
+/// One persisted baseline mutation, preserving migration edges so `Store` can order chain renames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaselineMutation {
+    /// Write or overwrite `<stateKey>.json` without superseding another key.
+    Upsert(BaselineWrite),
+    /// Remove retired `<stateKey>.json`.
+    Remove(StateKey),
+    /// Write replacement baseline `upsert` and then unlink superseded `remove`.
+    Migrate {
+        /// Replacement baseline file written in Phase B1.
+        upsert: BaselineWrite,
+        /// Superseded baseline key removed in Phase B2 after `upsert` is durable.
+        remove: StateKey,
+    },
+}
+
 /// Atomic commit batch executed under exclusive `flock` after successful planning.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommitBatch {
     /// Precondition-bound target operations.
     pub target_ops: Vec<TargetOp>,
-    /// New or updated baseline files persisted first in Step 4.
-    pub baseline_upserts: Vec<BaselineWrite>,
-    /// Superseded baseline keys unlinked after `baseline_upserts` (guarded by `(dev, ino)`).
-    pub baseline_removals: Vec<StateKey>,
+    /// Baseline upserts, removals, and migrations ordered internally by `Store`.
+    pub baseline_mutations: Vec<BaselineMutation>,
 }
 
 impl CommitBatch {
     /// Returns `true` when no target or baseline disk changes are staged.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.target_ops.is_empty()
-            && self.baseline_upserts.is_empty()
-            && self.baseline_removals.is_empty()
+        self.target_ops.is_empty() && self.baseline_mutations.is_empty()
     }
 }

@@ -86,9 +86,10 @@ mod tests {
     use super::*;
     use crate::codec;
     use crate::domain::{
-        AliasMode, BackupSuffix, BaselineRecord, ConfigFormat, DesiredSourcePath, FileMode,
-        FileToken, GuardedPath, InspectedTarget, ManifestFile, OrphanLiveTarget, PhysicalTargetKey,
-        RelPath, ResolvedTargetLocation, StateKey, TargetDomain,
+        AliasMode, BackupSuffix, BaselineMutation, BaselineRecord, ConfigFormat, DesiredSourcePath,
+        DevIno, FileMode, FileToken, GuardedPath, InspectedTarget, ManifestFile, ObservedMode,
+        OrphanLiveTarget, PhysicalTargetKey, RelPath, ResolvedTargetLocation, StateKey,
+        TargetDomain,
     };
 
     #[test]
@@ -109,10 +110,9 @@ mod tests {
                 rel_a.clone(),
                 InspectedTarget::Regular {
                     bytes: b"{\"k\":1}\n".to_vec(),
-                    raw_mode: 0o600,
+                    mode: ObservedMode::from_raw(0o600),
                     token: FileToken {
-                        dev: 1,
-                        ino: 2,
+                        dev_ino: DevIno { dev: 1, ino: 2 },
                         sha256: [1; 32],
                     },
                 },
@@ -135,8 +135,11 @@ mod tests {
         };
         assert_eq!(report.files[0].outcome, FileOutcome::Clean);
         assert_eq!(batch.target_ops, Vec::new());
-        assert_eq!(batch.baseline_upserts[0].state_key.as_str(), "new_app");
-        assert_eq!(batch.baseline_removals, vec![old_key]);
+        assert!(matches!(
+            &batch.baseline_mutations[0],
+            BaselineMutation::Migrate { upsert, remove }
+                if upsert.state_key.as_str() == "new_app" && *remove == old_key
+        ));
     }
 
     #[test]
@@ -158,10 +161,9 @@ mod tests {
                     rel_a.clone(),
                     InspectedTarget::Regular {
                         bytes: b"{\"k\":99}".to_vec(),
-                        raw_mode: 0o600,
+                        mode: ObservedMode::from_raw(0o600),
                         token: FileToken {
-                            dev: 1,
-                            ino: 10,
+                            dev_ino: DevIno { dev: 1, ino: 10 },
                             sha256: [1; 32],
                         },
                     },
@@ -170,10 +172,9 @@ mod tests {
                     rel_b.clone(),
                     InspectedTarget::Regular {
                         bytes: b"{\"k\":99}".to_vec(),
-                        raw_mode: 0o600,
+                        mode: ObservedMode::from_raw(0o600),
                         token: FileToken {
-                            dev: 1,
-                            ino: 11,
+                            dev_ino: DevIno { dev: 1, ino: 11 },
                             sha256: [2; 32],
                         },
                     },
@@ -184,8 +185,7 @@ mod tests {
                 OrphanLiveTarget::Regular {
                     bytes: b"{\"old\":99}".to_vec(),
                     token: FileToken {
-                        dev: 1,
-                        ino: 12,
+                        dev_ino: DevIno { dev: 1, ino: 12 },
                         sha256: [3; 32],
                     },
                 },
@@ -267,9 +267,8 @@ mod tests {
     fn synthetic_location(rel: &RelPath) -> ResolvedTargetLocation {
         ResolvedTargetLocation {
             physical: PhysicalTargetKey {
-                anchor_dev: 1,
-                anchor_ino: 1,
-                tail: rel.as_str().to_owned(),
+                anchor: DevIno { dev: 1, ino: 1 },
+                tail: rel.clone(),
             },
             resolved_rel: rel.clone(),
         }

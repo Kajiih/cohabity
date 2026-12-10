@@ -6,21 +6,25 @@ use std::time::Duration;
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{
-    AtFlags, Dir, FlockOperation, Mode, OFlags, flock, fstat, mkdirat, openat, renameat, unlinkat,
+    AtFlags, Dir, FlockOperation, Mode, OFlags, flock, fstat, openat, renameat, unlinkat,
 };
 
-use crate::domain::{CommitBatch, StateKey};
+use crate::domain::{BaselineMutation, BaselineWrite, Cancel, CommitBatch, DevIno, StateKey};
 
 use super::confinement::{
-    ConfinedHome, PRIVATE_DIR_MODE, StateDirLocation, ensure_confined_state_dir,
-    open_existing_state_dir_read_only, open_existing_state_segment, openat_confined_dir,
+    ConfinedHome, PRIVATE_DIR_MODE, StateDirLocation, enforce_private_dir_mode,
+    ensure_confined_state_dir, open_existing_state_dir_read_only, verify_dir_not_home,
+    walk_strict_nofollow_segments,
 };
 use super::io::{
-    DevIno, PRIVATE_FILE_MODE, StoreError, dup_cloexec, fchmod_fd, fsync_fd, is_regular_stat,
-    is_symlink_stat, open_or_create_at, read_capped_regular_fd_with_stat, rustix_mode,
-    stat_dev_ino, statat_optional, verify_uid_when_root,
+    PRIVATE_FILE_MODE, ReadCappedError, dup_cloexec, fchmod_fd, fsync_fd, is_regular_stat,
+    open_or_create_at, raw_mode_bits, read_capped_regular_fd_with_stat, stat_dev_ino,
+    statat_optional, verify_uid_when_root,
 };
-use super::staging::{COHABITY_TMP_PREFIX, stage_and_commit_target_ops, write_staged_temp_file};
+use super::staging::{
+    COHABITY_TMP_PREFIX, StagedTempFile, stage_and_commit_target_ops, write_staged_temp_file,
+};
+use super::txn::{CommitFailure, IoFault, TxnError};
 
 const BASELINES_DIR_NAME: &str = "baselines";
 const STATE_BASELINES_SUBPATH: &str = "`<stateDir>/baselines`";
@@ -29,7 +33,7 @@ const STATE_LOCK_SUBPATH: &str = "`<stateDir>/lock`";
 const JSON_FILE_SUFFIX: &str = ".json";
 const INITIAL_LOCK_BACKOFF: Duration = Duration::from_millis(1);
 const MAX_LOCK_BACKOFF: Duration = Duration::from_millis(25);
-const MAX_BASELINES_MKDIR_RETRIES: usize = 8;
+const MAX_LOCK_REVERIFY_ROUNDS: usize = 8;
 
 /// Side-effect-free view of existing persisted baselines (creates zero directories or locks).
 #[derive(Debug, Default)]
@@ -39,23 +43,22 @@ pub struct ReadOnlyStore {
 
 impl ReadOnlyStore {
     /// Inspects `<stateDir>/baselines` read-only, tolerating missing state dirs and `.cohabity-tmp-*` files.
-    pub fn try_open(home: &ConfinedHome, location: &StateDirLocation) -> Result<Self, StoreError> {
-        let Some(state_fd) = open_existing_state_dir_read_only(home, location)? else {
+    pub fn try_open(home: &ConfinedHome, location: &StateDirLocation) -> Result<Self, IoFault> {
+        let Some(state) = open_existing_state_dir_read_only(home, location)? else {
             return Ok(Self::default());
         };
-        let Some(baselines_stat) =
-            statat_optional(&state_fd, BASELINES_DIR_NAME, BASELINES_DIR_NAME)?
+        let Some(baselines_fd) =
+            walk_strict_nofollow_segments(state.dir_fd.as_fd(), &[BASELINES_DIR_NAME], None)?
         else {
             return Ok(Self::default());
         };
-        let baselines_fd = open_existing_state_segment(
-            state_fd.as_fd(),
-            BASELINES_DIR_NAME,
-            &baselines_stat,
+        let _ = verify_dir_not_home(
+            baselines_fd.as_fd(),
+            home.dev_ino(),
             STATE_BASELINES_SUBPATH,
-            false,
         )?;
-        let raw_baselines = load_baselines_from_dir(baselines_fd.as_fd(), true)?;
+        let raw_baselines =
+            load_baselines_from_dir(baselines_fd.as_fd(), BaselineLoadMode::ReadOnly)?;
         Ok(Self { raw_baselines })
     }
 
@@ -66,9 +69,10 @@ impl ReadOnlyStore {
     }
 }
 
-/// Exclusive `flock`-serialized store capable of mutating targets and persisting baselines.
+/// Exclusive `flock`-serialized store bound to one [`ConfinedHome`] for a single atomic commit.
 #[derive(Debug)]
-pub struct LockedTxnStore {
+pub struct LockedTxnStore<'home> {
+    home: &'home ConfinedHome,
     baselines_dir_fd: Rc<OwnedFd>,
     state_dev_ino: DevIno,
     baselines_dev_ino: DevIno,
@@ -76,34 +80,37 @@ pub struct LockedTxnStore {
     _lock_fd: OwnedFd,
 }
 
-impl LockedTxnStore {
+impl<'home> LockedTxnStore<'home> {
     /// Acquires confined `<stateDir>/lock` via `LOCK_NB` backoff polling, prunes crashed temps, and loads baselines.
     pub fn acquire_locked(
-        home: &ConfinedHome,
+        home: &'home ConfinedHome,
         location: &StateDirLocation,
-        should_interrupt: &mut dyn FnMut() -> bool,
-    ) -> Result<Self, StoreError> {
-        if should_interrupt() {
-            return Err(StoreError::Interrupted);
-        }
-        let state_fd = ensure_confined_state_dir(home, location)?;
-        let state_stat = fstat(&state_fd)
-            .map_err(|error| StoreError::Fatal(format!("cannot fstat `<stateDir>`: {error}")))?;
-        let state_dev_ino = stat_dev_ino(&state_stat);
+        cancel: &dyn Cancel,
+    ) -> Result<Self, TxnError> {
+        cancel.checkpoint()?;
+        let state = ensure_confined_state_dir(home, location)?;
+        let lock_fd = open_and_lock_file(state.dir_fd.as_fd(), cancel)?;
 
-        let lock_fd = open_confined_lock_file(state_fd.as_fd())?;
-        acquire_flock_nonblocking(&lock_fd, should_interrupt)?;
-
-        let baselines_dir_fd = ensure_baselines_dir(state_fd.as_fd())?;
-        let baselines_stat = fstat(&baselines_dir_fd).map_err(|error| {
-            StoreError::Fatal(format!("cannot fstat `<stateDir>/baselines`: {error}"))
-        })?;
-        let baselines_dev_ino = stat_dev_ino(&baselines_stat);
-        let raw_baselines = load_baselines_from_dir(baselines_dir_fd.as_fd(), false)?;
+        let baselines_dir_fd = walk_strict_nofollow_segments(
+            state.dir_fd.as_fd(),
+            &[BASELINES_DIR_NAME],
+            Some(PRIVATE_DIR_MODE),
+        )?
+        .ok_or_else(|| IoFault::new("failed to create `<stateDir>/baselines`"))?;
+        let _ = verify_dir_not_home(
+            baselines_dir_fd.as_fd(),
+            home.dev_ino(),
+            STATE_BASELINES_SUBPATH,
+        )?;
+        let baselines_dev_ino =
+            enforce_private_dir_mode(baselines_dir_fd.as_fd(), STATE_BASELINES_SUBPATH)?;
+        let raw_baselines =
+            load_baselines_from_dir(baselines_dir_fd.as_fd(), BaselineLoadMode::Locked)?;
 
         Ok(Self {
+            home,
             baselines_dir_fd: Rc::new(baselines_dir_fd),
-            state_dev_ino,
+            state_dev_ino: state.dev_ino,
             baselines_dev_ino,
             raw_baselines,
             _lock_fd: lock_fd,
@@ -116,92 +123,261 @@ impl LockedTxnStore {
         &self.raw_baselines
     }
 
-    /// Commits target ops atomically, then persists `baseline_upserts` before `(dev, ino)`-guarded `baseline_removals`.
-    pub fn commit(
-        &self,
-        home: &ConfinedHome,
-        batch: &CommitBatch,
-        should_interrupt: &mut dyn FnMut() -> bool,
-    ) -> Result<(), StoreError> {
+    /// Consumes this locked handle to commit target ops atomically, then stages, orders,
+    /// renames, and unlinks baselines under the lock.
+    ///
+    /// On failure, the returned [`CommitFailure`] records how far the commit progressed.
+    pub fn commit(self, batch: &CommitBatch, cancel: &dyn Cancel) -> Result<(), CommitFailure> {
         if batch.is_empty() {
             return Ok(());
         }
+        let cancel_policy = if batch.target_ops.is_empty() {
+            PhaseACancelPolicy::Cancellable
+        } else {
+            PhaseACancelPolicy::Uncancellable
+        };
         let forbidden_state_dirs = [self.state_dev_ino, self.baselines_dev_ino];
-        stage_and_commit_target_ops(
-            home,
-            &batch.target_ops,
-            &forbidden_state_dirs,
-            should_interrupt,
-        )?;
+        stage_and_commit_target_ops(self.home, &batch.target_ops, &forbidden_state_dirs, cancel)?;
+        self.persist_baselines(&batch.baseline_mutations, cancel_policy, cancel)
+    }
 
-        let mut upserted_dev_inos = BTreeSet::new();
-        for upsert in &batch.baseline_upserts {
+    fn persist_baselines(
+        &self,
+        mutations: &[BaselineMutation],
+        cancel_policy: PhaseACancelPolicy,
+        cancel: &dyn Cancel,
+    ) -> Result<(), CommitFailure> {
+        let ordered_plan = order_baseline_mutations(mutations);
+
+        // Phase A: stage and fsync every baseline temp file before renaming the first one so
+        // an ENOSPC or I/O error on a later key leaves every existing baseline untouched.
+        let mut staged_upserts = Vec::with_capacity(ordered_plan.upserts.len());
+        for &upsert in &ordered_plan.upserts {
+            if cancel_policy == PhaseACancelPolicy::Cancellable {
+                cancel.checkpoint()?;
+            }
             let final_name = baseline_filename(&upsert.state_key);
-            let mut guard = write_staged_temp_file(
+            let staged = write_staged_temp_file(
                 Rc::clone(&self.baselines_dir_fd),
                 &upsert.encoded_bytes,
                 PRIVATE_FILE_MODE,
                 &final_name,
             )?;
+            staged_upserts.push(StagedBaseline { final_name, staged });
+        }
+
+        if cancel_policy == PhaseACancelPolicy::Cancellable {
+            cancel.checkpoint()?;
+        }
+
+        // Phase B1: atomically rename staged baselines in reverse-topological safety order so
+        // chain renames preserve superseded keys until downstream replacements are in place.
+        let mut upserted_dev_inos = BTreeSet::new();
+        for mut entry in staged_upserts {
             renameat(
                 self.baselines_dir_fd.as_ref(),
-                guard.temp_name(),
+                entry.staged.guard.temp_name(),
                 self.baselines_dir_fd.as_ref(),
-                &final_name,
+                &entry.final_name,
             )
             .map_err(|error| {
-                StoreError::Fatal(format!("cannot persist baseline `{final_name}`: {error}"))
+                IoFault::new(format!(
+                    "cannot persist baseline `{}`: {error}",
+                    entry.final_name
+                ))
             })?;
-            guard.disarm();
-            if let Some(written_stat) =
-                statat_optional(self.baselines_dir_fd.as_ref(), &final_name, &final_name)?
-            {
-                upserted_dev_inos.insert(stat_dev_ino(&written_stat));
-            }
+            entry.staged.guard.disarm();
+            upserted_dev_inos.insert(entry.staged.dev_ino);
         }
-        if !batch.baseline_upserts.is_empty() {
+        if !ordered_plan.upserts.is_empty() {
             fsync_fd(self.baselines_dir_fd.as_fd(), BASELINES_DIR_NAME)?;
         }
 
-        let mut removed_any = false;
-        for removed_key in &batch.baseline_removals {
-            let target_name = baseline_filename(removed_key);
-            let Some(existing_stat) =
-                statat_optional(self.baselines_dir_fd.as_ref(), &target_name, &target_name)?
-            else {
-                continue;
-            };
-            if upserted_dev_inos.contains(&stat_dev_ino(&existing_stat)) {
-                continue;
+        // Phase B2: remove superseded baseline keys (including pre-existing case-differing keys
+        // reclaimed from unselected partial-file orphans on case-sensitive filesystems).
+        let all_removals = self.collect_phase_b2_removals(&ordered_plan);
+        let mut unlinked_any = false;
+        for removed_key in all_removals {
+            if self.remove_single_baseline(removed_key, &upserted_dev_inos)? {
+                unlinked_any = true;
             }
-            if is_symlink_stat(&existing_stat) || !is_regular_stat(&existing_stat) {
-                return Err(StoreError::Fatal(format!(
-                    "refusing to unlink non-regular baseline `{target_name}`"
-                )));
-            }
-            verify_uid_when_root(existing_stat.st_uid, &target_name)?;
-            unlinkat(
-                self.baselines_dir_fd.as_ref(),
-                &target_name,
-                AtFlags::empty(),
-            )
-            .map_err(|error| {
-                StoreError::Fatal(format!("cannot remove baseline `{target_name}`: {error}"))
-            })?;
-            removed_any = true;
         }
-        if removed_any {
+        if unlinked_any {
             fsync_fd(self.baselines_dir_fd.as_fd(), BASELINES_DIR_NAME)?;
         }
 
         Ok(())
     }
+
+    fn collect_phase_b2_removals<'a>(
+        &'a self,
+        ordered_plan: &OrderedBaselines<'a>,
+    ) -> Vec<&'a StateKey> {
+        let mut all_removals = ordered_plan.removals.clone();
+        let mut scheduled: BTreeSet<&StateKey> = all_removals.iter().copied().collect();
+        let upsert_lowers: BTreeMap<String, &StateKey> = ordered_plan
+            .upserts
+            .iter()
+            .map(|upsert| (upsert.state_key.lowercase_key(), &upsert.state_key))
+            .collect();
+        for existing_key in self.raw_baselines.keys() {
+            if let Some(&upsert_key) = upsert_lowers.get(&existing_key.lowercase_key())
+                && existing_key != upsert_key
+                && scheduled.insert(existing_key)
+            {
+                all_removals.push(existing_key);
+            }
+        }
+        all_removals
+    }
+
+    fn remove_single_baseline(
+        &self,
+        removed_key: &StateKey,
+        upserted_dev_inos: &BTreeSet<DevIno>,
+    ) -> Result<bool, IoFault> {
+        let target_name = baseline_filename(removed_key);
+        let Some(existing_stat) =
+            statat_optional(self.baselines_dir_fd.as_ref(), &target_name, &target_name)?
+        else {
+            return Ok(false);
+        };
+        if upserted_dev_inos.contains(&stat_dev_ino(&existing_stat)) {
+            return Ok(false);
+        }
+        if !is_regular_stat(&existing_stat) {
+            return Err(IoFault::new(format!(
+                "refusing to unlink non-regular baseline `{target_name}`"
+            )));
+        }
+        verify_uid_when_root(existing_stat.st_uid, &target_name)?;
+        unlinkat(
+            self.baselines_dir_fd.as_ref(),
+            &target_name,
+            AtFlags::empty(),
+        )
+        .map_err(|error| {
+            IoFault::new(format!("cannot remove baseline `{target_name}`: {error}"))
+        })?;
+        Ok(true)
+    }
 }
 
-fn open_confined_lock_file(state_fd: BorrowedFd<'_>) -> Result<OwnedFd, StoreError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaselineLoadMode {
+    ReadOnly,
+    Locked,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhaseACancelPolicy {
+    Cancellable,
+    Uncancellable,
+}
+
+struct OrderedBaselines<'batch> {
+    upserts: Vec<&'batch BaselineWrite>,
+    removals: Vec<&'batch StateKey>,
+}
+
+/// Orders baseline upserts reverse-topologically so chain renames (`A: k1 -> k2`, `B: -> k1`)
+/// write downstream keys before overwriting superseded keys.
+fn order_baseline_mutations(mutations: &[BaselineMutation]) -> OrderedBaselines<'_> {
+    let mut raw_upserts = Vec::new();
+    let mut removals = Vec::new();
+    for mutation in mutations {
+        match mutation {
+            BaselineMutation::Upsert(write) => raw_upserts.push(PendingUpsert {
+                write,
+                remove_lower: None,
+            }),
+            BaselineMutation::Remove(key) => removals.push(key),
+            BaselineMutation::Migrate { upsert, remove } => {
+                raw_upserts.push(PendingUpsert {
+                    write: upsert,
+                    remove_lower: Some(remove.lowercase_key()),
+                });
+                removals.push(remove);
+            }
+        }
+    }
+
+    let mut dependent_by_removed: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, entry) in raw_upserts.iter().enumerate() {
+        if let Some(removed) = &entry.remove_lower {
+            dependent_by_removed.insert(removed.as_str(), index);
+        }
+    }
+    let new_keys_lower: Vec<String> = raw_upserts
+        .iter()
+        .map(|entry| entry.write.state_key.lowercase_key())
+        .collect();
+    let mut state = vec![VisitState::Unvisited; raw_upserts.len()];
+    let mut upserts = Vec::with_capacity(raw_upserts.len());
+    let mut stack = Vec::new();
+
+    for start in 0..raw_upserts.len() {
+        let mut cursor = start;
+        while state[cursor] == VisitState::Unvisited {
+            state[cursor] = VisitState::Visiting;
+            stack.push(cursor);
+            match dependent_by_removed.get(new_keys_lower[cursor].as_str()) {
+                Some(&downstream) if downstream != cursor => cursor = downstream,
+                _ => break,
+            }
+        }
+        while let Some(node) = stack.pop() {
+            state[node] = VisitState::Done;
+            upserts.push(raw_upserts[node].write);
+        }
+    }
+
+    OrderedBaselines { upserts, removals }
+}
+
+struct PendingUpsert<'batch> {
+    write: &'batch BaselineWrite,
+    remove_lower: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Unvisited,
+    Visiting,
+    Done,
+}
+
+struct StagedBaseline {
+    final_name: String,
+    staged: StagedTempFile,
+}
+
+fn open_and_lock_file(state_fd: BorrowedFd<'_>, cancel: &dyn Cancel) -> Result<OwnedFd, TxnError> {
+    for _ in 0..MAX_LOCK_REVERIFY_ROUNDS {
+        let opened = open_confined_lock_file(state_fd)?;
+        acquire_flock_nonblocking(&opened.fd, cancel)?;
+        if let Some(current_stat) = statat_optional(state_fd, LOCK_FILE_NAME, LOCK_FILE_NAME)?
+            && is_regular_stat(&current_stat)
+            && stat_dev_ino(&current_stat) == opened.dev_ino
+        {
+            return Ok(opened.fd);
+        }
+    }
+    Err(IoFault::new(format!(
+        "concurrent replacement prevented locking {STATE_LOCK_SUBPATH}"
+    ))
+    .into())
+}
+
+struct OpenedLockFile {
+    fd: OwnedFd,
+    dev_ino: DevIno,
+}
+
+fn open_confined_lock_file(state_fd: BorrowedFd<'_>) -> Result<OpenedLockFile, IoFault> {
     if let Some(existing_stat) = statat_optional(state_fd, LOCK_FILE_NAME, LOCK_FILE_NAME)? {
-        if is_symlink_stat(&existing_stat) || !is_regular_stat(&existing_stat) {
-            return Err(StoreError::Fatal(format!(
+        if !is_regular_stat(&existing_stat) {
+            return Err(IoFault::new(format!(
                 "{STATE_LOCK_SUBPATH} must be a non-symlink regular file"
             )));
         }
@@ -213,30 +389,29 @@ fn open_confined_lock_file(state_fd: BorrowedFd<'_>) -> Result<OwnedFd, StoreErr
         OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         PRIVATE_FILE_MODE,
     )
-    .map_err(|error| StoreError::Fatal(format!("cannot open {STATE_LOCK_SUBPATH}: {error}")))?;
-    let stat = fstat(&lock_fd).map_err(|error| {
-        StoreError::Fatal(format!("cannot fstat {STATE_LOCK_SUBPATH}: {error}"))
-    })?;
+    .map_err(|error| IoFault::new(format!("cannot open {STATE_LOCK_SUBPATH}: {error}")))?;
+    let stat = fstat(&lock_fd)
+        .map_err(|error| IoFault::new(format!("cannot fstat {STATE_LOCK_SUBPATH}: {error}")))?;
     if !is_regular_stat(&stat) {
-        return Err(StoreError::Fatal(format!(
+        return Err(IoFault::new(format!(
             "{STATE_LOCK_SUBPATH} must be a regular file"
         )));
     }
     verify_uid_when_root(stat.st_uid, STATE_LOCK_SUBPATH)?;
-    fchmod_fd(lock_fd.as_fd(), PRIVATE_FILE_MODE, LOCK_FILE_NAME)?;
-    Ok(lock_fd)
+    if raw_mode_bits(&stat) != PRIVATE_FILE_MODE {
+        fchmod_fd(lock_fd.as_fd(), PRIVATE_FILE_MODE, LOCK_FILE_NAME)?;
+    }
+    Ok(OpenedLockFile {
+        fd: lock_fd,
+        dev_ino: stat_dev_ino(&stat),
+    })
 }
 
-fn acquire_flock_nonblocking(
-    lock_fd: &OwnedFd,
-    should_interrupt: &mut dyn FnMut() -> bool,
-) -> Result<(), StoreError> {
+fn acquire_flock_nonblocking(lock_fd: &OwnedFd, cancel: &dyn Cancel) -> Result<(), TxnError> {
     let mut backoff = INITIAL_LOCK_BACKOFF;
     let max_backoff = MAX_LOCK_BACKOFF;
     loop {
-        if should_interrupt() {
-            return Err(StoreError::Interrupted);
-        }
+        cancel.checkpoint()?;
         match flock(lock_fd, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => return Ok(()),
             Err(rustix::io::Errno::INTR) => {}
@@ -245,9 +420,9 @@ fn acquire_flock_nonblocking(
                 backoff = (backoff * 2).min(max_backoff);
             }
             Err(error) => {
-                return Err(StoreError::Fatal(format!(
-                    "cannot lock `<stateDir>/lock`: {error}"
-                )));
+                return Err(
+                    IoFault::new(format!("cannot lock `{STATE_LOCK_SUBPATH}`: {error}")).into(),
+                );
             }
         }
     }
@@ -257,84 +432,53 @@ fn baseline_filename(state_key: &StateKey) -> String {
     format!("{}{JSON_FILE_SUFFIX}", state_key.as_str())
 }
 
-fn ensure_baselines_dir(state_fd: BorrowedFd<'_>) -> Result<OwnedFd, StoreError> {
-    for _ in 0..MAX_BASELINES_MKDIR_RETRIES {
-        match statat_optional(state_fd, BASELINES_DIR_NAME, BASELINES_DIR_NAME)? {
-            None => match mkdirat(state_fd, BASELINES_DIR_NAME, rustix_mode(PRIVATE_DIR_MODE)) {
-                Ok(()) => {
-                    let created = openat_confined_dir(state_fd, BASELINES_DIR_NAME)?;
-                    fchmod_fd(created.as_fd(), PRIVATE_DIR_MODE, BASELINES_DIR_NAME)?;
-                    fsync_fd(state_fd, "<stateDir>")?;
-                    return Ok(created);
-                }
-                Err(rustix::io::Errno::EXIST) => {}
-                Err(error) => {
-                    return Err(StoreError::Fatal(format!(
-                        "cannot create `<stateDir>/baselines`: {error}"
-                    )));
-                }
-            },
-            Some(stat) => {
-                return open_existing_state_segment(
-                    state_fd,
-                    BASELINES_DIR_NAME,
-                    &stat,
-                    STATE_BASELINES_SUBPATH,
-                    true,
-                );
-            }
-        }
-    }
-    Err(StoreError::Fatal(
-        "concurrent creation prevented opening `<stateDir>/baselines`".to_owned(),
-    ))
-}
-
 fn load_baselines_from_dir(
     baselines_fd: BorrowedFd<'_>,
-    read_only_mode: bool,
-) -> Result<BTreeMap<StateKey, String>, StoreError> {
+    mode: BaselineLoadMode,
+) -> Result<BTreeMap<StateKey, String>, IoFault> {
     let dup_fd = dup_cloexec(baselines_fd, BASELINES_DIR_NAME)?;
     let mut dir = Dir::new(dup_fd)
-        .map_err(|error| StoreError::Fatal(format!("cannot enumerate baselines dir: {error}")))?;
+        .map_err(|error| IoFault::new(format!("cannot enumerate baselines dir: {error}")))?;
 
     let mut entry_names = Vec::new();
     for entry_result in &mut dir {
         let entry = entry_result
-            .map_err(|error| StoreError::Fatal(format!("cannot read baselines entry: {error}")))?;
-        let name = entry.file_name().to_str().map_err(|_| {
-            StoreError::Fatal("baselines directory contains non-UTF-8 filename".to_owned())
-        })?;
+            .map_err(|error| IoFault::new(format!("cannot read baselines entry: {error}")))?;
+        let name = entry
+            .file_name()
+            .to_str()
+            .map_err(|_| IoFault::new("baselines directory contains non-UTF-8 filename"))?;
         if name == "." || name == ".." {
             continue;
         }
         entry_names.push(name.to_owned());
     }
+    entry_names.sort();
 
     let mut loaded = BTreeMap::new();
     for name in entry_names {
         if name.starts_with(COHABITY_TMP_PREFIX) {
-            handle_tmp_baseline_entry(baselines_fd, &name, read_only_mode)?;
+            handle_tmp_baseline_entry(baselines_fd, &name, mode)?;
             continue;
         }
         let Some(stem) = name.strip_suffix(JSON_FILE_SUFFIX) else {
-            return Err(StoreError::Fatal(format!(
+            return Err(IoFault::new(format!(
                 "unexpected non-JSON entry `{name}` inside `<stateDir>/baselines`"
             )));
         };
         let state_key = StateKey::parse(stem).map_err(|error| {
-            StoreError::Fatal(format!("invalid baseline filename `{name}`: {error}"))
+            IoFault::new(format!("invalid baseline filename `{name}`: {error}"))
         })?;
         let Some(stat) = statat_optional(baselines_fd, &name, &name)? else {
-            if read_only_mode {
+            if mode == BaselineLoadMode::ReadOnly {
                 continue;
             }
-            return Err(StoreError::Fatal(format!(
+            return Err(IoFault::new(format!(
                 "baseline `{name}` disappeared under lock"
             )));
         };
-        if is_symlink_stat(&stat) || !is_regular_stat(&stat) {
-            return Err(StoreError::Fatal(format!(
+        if !is_regular_stat(&stat) {
+            return Err(IoFault::new(format!(
                 "refusing non-regular baseline entry `{name}`"
             )));
         }
@@ -347,20 +491,20 @@ fn load_baselines_from_dir(
             Mode::empty(),
         ) {
             Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) if read_only_mode => continue,
+            Err(rustix::io::Errno::NOENT) if mode == BaselineLoadMode::ReadOnly => continue,
             Err(error) => {
-                return Err(StoreError::Fatal(format!(
+                return Err(IoFault::new(format!(
                     "cannot open baseline `{name}`: {error}"
                 )));
             }
         };
-        let open_stat = fstat(&file_fd).map_err(|error| {
-            StoreError::Fatal(format!("cannot fstat baseline `{name}`: {error}"))
-        })?;
+        let open_stat = fstat(&file_fd)
+            .map_err(|error| IoFault::new(format!("cannot fstat baseline `{name}`: {error}")))?;
         verify_uid_when_root(open_stat.st_uid, &name)?;
-        let bytes = read_capped_regular_fd_with_stat(file_fd, &open_stat, &name)?;
+        let bytes = read_capped_regular_fd_with_stat(file_fd, &open_stat, &name)
+            .map_err(ReadCappedError::into_io_fault)?;
         let content = String::from_utf8(bytes)
-            .map_err(|_| StoreError::Fatal(format!("baseline `{name}` is not valid UTF-8")))?;
+            .map_err(|_| IoFault::new(format!("baseline `{name}` is not valid UTF-8")))?;
         loaded.insert(state_key, content);
     }
 
@@ -370,20 +514,20 @@ fn load_baselines_from_dir(
 fn handle_tmp_baseline_entry(
     baselines_fd: BorrowedFd<'_>,
     name: &str,
-    read_only_mode: bool,
-) -> Result<(), StoreError> {
+    mode: BaselineLoadMode,
+) -> Result<(), IoFault> {
     let Some(stat) = statat_optional(baselines_fd, name, name)? else {
         return Ok(());
     };
-    if is_symlink_stat(&stat) || !is_regular_stat(&stat) {
-        return Err(StoreError::Fatal(format!(
+    if !is_regular_stat(&stat) {
+        return Err(IoFault::new(format!(
             "refusing non-regular temp entry `{name}` inside `<stateDir>/baselines`"
         )));
     }
     verify_uid_when_root(stat.st_uid, name)?;
-    if !read_only_mode {
+    if mode == BaselineLoadMode::Locked {
         unlinkat(baselines_fd, name, AtFlags::empty()).map_err(|error| {
-            StoreError::Fatal(format!("cannot prune leftover temp `{name}`: {error}"))
+            IoFault::new(format!("cannot prune leftover temp `{name}`: {error}"))
         })?;
     }
     Ok(())
@@ -396,13 +540,11 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::Barrier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tempfile::tempdir;
 
     use super::*;
-    use crate::domain::BaselineWrite;
-    use crate::store::confinement::{classify_state_dir, verify_home_dir};
+    use crate::domain::{AbsDir, CancelAfterPolls, Interrupted, NeverCancel};
 
     struct TestWorkspace {
         root: tempfile::TempDir,
@@ -413,10 +555,35 @@ mod tests {
     }
 
     #[test]
+    fn order_baseline_mutations_places_chain_rename_downstream_before_reclaimed_key() {
+        let mutations = vec![
+            BaselineMutation::Upsert(BaselineWrite {
+                state_key: StateKey::parse("k1").unwrap(),
+                encoded_bytes: b"{}\n".to_vec(),
+            }),
+            BaselineMutation::Migrate {
+                upsert: BaselineWrite {
+                    state_key: StateKey::parse("k2").unwrap(),
+                    encoded_bytes: b"{}\n".to_vec(),
+                },
+                remove: StateKey::parse("k1").unwrap(),
+            },
+        ];
+        let ordered = order_baseline_mutations(&mutations);
+        let keys: Vec<&str> = ordered
+            .upserts
+            .iter()
+            .map(|write| write.state_key.as_str())
+            .collect();
+
+        assert_eq!(keys, vec!["k2", "k1"]);
+        assert_eq!(ordered.removals, vec![&StateKey::parse("k1").unwrap()]);
+    }
+
+    #[test]
     fn read_only_store_skips_temps_and_rejects_symlinked_baseline() {
         let workspace = setup_workspace();
-        let baselines_dir = workspace.state_dir.join("baselines");
-        fs::create_dir_all(&baselines_dir).unwrap();
+        let baselines_dir = setup_baselines_dir(&workspace);
         fs::write(baselines_dir.join(".cohabity-tmp-1"), "{}").unwrap();
         fs::write(baselines_dir.join("app.json"), "{\"ok\":1}").unwrap();
 
@@ -435,7 +602,10 @@ mod tests {
     fn read_only_store_skips_absent_state_dir_without_creating_directories() {
         let workspace = setup_workspace();
         let state_dir = workspace.home_dir.join(".local/state/cohabity");
-        let location = classify_state_dir(&workspace.confined, &state_dir).unwrap();
+        let location = workspace
+            .confined
+            .classify_state_dir(&abs_dir(&state_dir))
+            .unwrap();
 
         let store = ReadOnlyStore::try_open(&workspace.confined, &location).unwrap();
         assert!(store.raw_baselines().is_empty());
@@ -451,17 +621,23 @@ mod tests {
         fs::create_dir(&real_state).unwrap();
         symlink(&real_state, &under_home_link).unwrap();
         symlink(&real_state, &external_link).unwrap();
-        let under_home_loc = classify_state_dir(&workspace.confined, &under_home_link).unwrap();
-        let external_loc = classify_state_dir(&workspace.confined, &external_link).unwrap();
+        let under_home_loc = workspace
+            .confined
+            .classify_state_dir(&abs_dir(&under_home_link))
+            .unwrap();
+        let external_loc = workspace
+            .confined
+            .classify_state_dir(&abs_dir(&external_link))
+            .unwrap();
 
         assert!(ReadOnlyStore::try_open(&workspace.confined, &under_home_loc).is_err());
         assert!(ReadOnlyStore::try_open(&workspace.confined, &external_loc).is_err());
         assert!(
-            LockedTxnStore::acquire_locked(&workspace.confined, &under_home_loc, &mut || false)
+            LockedTxnStore::acquire_locked(&workspace.confined, &under_home_loc, &NeverCancel)
                 .is_err()
         );
         assert!(
-            LockedTxnStore::acquire_locked(&workspace.confined, &external_loc, &mut || false)
+            LockedTxnStore::acquire_locked(&workspace.confined, &external_loc, &NeverCancel)
                 .is_err()
         );
     }
@@ -469,24 +645,25 @@ mod tests {
     #[test]
     fn locked_txn_store_enforces_modes_prunes_temps_and_guards_upserts_from_removals() {
         let workspace = setup_workspace();
-        let baselines_dir = workspace.state_dir.join("baselines");
-        fs::create_dir_all(&baselines_dir).unwrap();
+        let baselines_dir = setup_baselines_dir(&workspace);
         fs::write(baselines_dir.join(".cohabity-tmp-stale"), "{}").unwrap();
 
         let txn =
-            LockedTxnStore::acquire_locked(&workspace.confined, &workspace.location, &mut || false)
+            LockedTxnStore::acquire_locked(&workspace.confined, &workspace.location, &NeverCancel)
                 .unwrap();
         let app_key = StateKey::parse("app").unwrap();
+        let upsert = BaselineWrite {
+            state_key: app_key.clone(),
+            encoded_bytes: b"{\"v\":1}\n".to_vec(),
+        };
         let batch = CommitBatch {
             target_ops: Vec::new(),
-            baseline_upserts: vec![BaselineWrite {
-                state_key: app_key.clone(),
-                encoded_bytes: b"{\"v\":1}\n".to_vec(),
-            }],
-            baseline_removals: vec![app_key],
+            baseline_mutations: vec![
+                BaselineMutation::Upsert(upsert),
+                BaselineMutation::Remove(app_key),
+            ],
         };
-        txn.commit(&workspace.confined, &batch, &mut || false)
-            .unwrap();
+        txn.commit(&batch, &NeverCancel).unwrap();
 
         assert!(!baselines_dir.join(".cohabity-tmp-stale").exists());
         assert_eq!(
@@ -531,16 +708,43 @@ mod tests {
         });
 
         ready.wait();
-        let polls = AtomicUsize::new(0);
+        let cancel = CancelAfterPolls::new(2);
         let result =
-            LockedTxnStore::acquire_locked(&workspace.confined, &workspace.location, &mut || {
-                polls.fetch_add(1, Ordering::Relaxed) >= 2
-            });
+            LockedTxnStore::acquire_locked(&workspace.confined, &workspace.location, &cancel);
         release.wait();
         holder.join().unwrap();
 
-        assert!(matches!(result, Err(StoreError::Interrupted)));
-        assert!(polls.load(Ordering::Relaxed) >= 2);
+        assert_eq!(result.err(), Some(TxnError::Interrupted(Interrupted)));
+        assert!(cancel.polls() >= 2);
+    }
+
+    #[test]
+    fn housekeeping_only_commit_cancels_before_mutating_baselines_and_cleans_temps() {
+        let workspace = setup_workspace();
+        let store =
+            LockedTxnStore::acquire_locked(&workspace.confined, &workspace.location, &NeverCancel)
+                .unwrap();
+        let upsert = BaselineWrite {
+            state_key: StateKey::parse("housekeeping").unwrap(),
+            encoded_bytes: b"{\"version\":2}\n".to_vec(),
+        };
+        let batch = CommitBatch {
+            target_ops: Vec::new(),
+            baseline_mutations: vec![BaselineMutation::Upsert(upsert)],
+        };
+        let cancel = CancelAfterPolls::new(1);
+
+        let result = store.commit(&batch, &cancel);
+        let remaining: Vec<String> = fs::read_dir(workspace.state_dir.join("baselines"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+
+        assert!(matches!(
+            result,
+            Err(CommitFailure::InterruptedBeforeCommit(_))
+        ));
+        assert_eq!(remaining, Vec::<String>::new());
     }
 
     #[test]
@@ -570,6 +774,33 @@ mod tests {
         assert_eq!(modes, vec![0o700; ROUNDS]);
     }
 
+    #[test]
+    fn commit_removes_preexisting_case_differing_baseline_when_upserting_reclaimed_key() {
+        let workspace = setup_workspace();
+        let baselines_dir = setup_baselines_dir(&workspace);
+        fs::write(baselines_dir.join("Shared.json"), "{\"old\":true}\n").unwrap();
+
+        let txn =
+            LockedTxnStore::acquire_locked(&workspace.confined, &workspace.location, &NeverCancel)
+                .unwrap();
+        let batch = CommitBatch {
+            target_ops: Vec::new(),
+            baseline_mutations: vec![BaselineMutation::Upsert(BaselineWrite {
+                state_key: StateKey::parse("shared").unwrap(),
+                encoded_bytes: b"{\"new\":true}\n".to_vec(),
+            })],
+        };
+        txn.commit(&batch, &NeverCancel).unwrap();
+
+        let reopened = ReadOnlyStore::try_open(&workspace.confined, &workspace.location).unwrap();
+        let keys: Vec<&str> = reopened
+            .raw_baselines()
+            .keys()
+            .map(StateKey::as_str)
+            .collect();
+        assert_eq!(keys, vec!["shared"]);
+    }
+
     fn run_parallel_acquire_locked(
         home_dir: &Path,
         state_dir: &Path,
@@ -581,10 +812,10 @@ mod tests {
             for _ in 0..workers {
                 let start = Arc::clone(&barrier);
                 handles.push(scope.spawn(move || {
-                    let confined = verify_home_dir(home_dir).unwrap();
-                    let location = classify_state_dir(&confined, state_dir).unwrap();
+                    let confined = ConfinedHome::open(&abs_dir(home_dir)).unwrap();
+                    let location = confined.classify_state_dir(&abs_dir(state_dir)).unwrap();
                     start.wait();
-                    LockedTxnStore::acquire_locked(&confined, &location, &mut || false)
+                    LockedTxnStore::acquire_locked(&confined, &location, &NeverCancel)
                         .err()
                         .map(|error| error.to_string())
                 }));
@@ -596,13 +827,23 @@ mod tests {
         })
     }
 
+    fn abs_dir(path: &Path) -> AbsDir {
+        AbsDir::parse(path).unwrap()
+    }
+
+    fn setup_baselines_dir(workspace: &TestWorkspace) -> PathBuf {
+        let baselines_dir = workspace.state_dir.join("baselines");
+        fs::create_dir_all(&baselines_dir).unwrap();
+        baselines_dir
+    }
+
     fn setup_workspace() -> TestWorkspace {
         let root = tempdir().unwrap();
         let home_dir = root.path().join("home");
         let state_dir = root.path().join("state");
         fs::create_dir(&home_dir).unwrap();
-        let confined = verify_home_dir(&home_dir).unwrap();
-        let location = classify_state_dir(&confined, &state_dir).unwrap();
+        let confined = ConfinedHome::open(&abs_dir(&home_dir)).unwrap();
+        let location = confined.classify_state_dir(&abs_dir(&state_dir)).unwrap();
         TestWorkspace {
             root,
             home_dir,

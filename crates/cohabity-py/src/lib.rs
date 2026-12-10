@@ -13,24 +13,21 @@ fn cohabity_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Executes the `cohabity` CLI from `args`, releasing the Python GIL during execution
-/// while polling pending Python signals on cooperative cancellation boundaries inside Rust.
+/// Executes the `cohabity` CLI from `args` (`args[0]` is the program name), releasing the Python
+/// GIL during execution while polling pending Python signals on cooperative cancellation
+/// boundaries inside Rust.
 ///
-/// `SIGINT` (`KeyboardInterrupt`) cancels cooperatively so Rust emits its structured interrupt
-/// response and returns `130`, and late `KeyboardInterrupt` signals arriving after Rust commits
-/// output are drained so Python never raises a traceback disagreeing with flushed output. Any
-/// non-`KeyboardInterrupt` signal exception (for example from a caller's `SIGTERM` or `SIGALRM`
-/// handler) cancels Rust cleanly and propagates back to Python.
+/// `SIGINT` (`KeyboardInterrupt`) cancels cooperatively (latched inside Rust) so Rust emits its
+/// structured interrupt response and returns `130`, and late `KeyboardInterrupt` signals arriving
+/// after Rust commits output are drained so Python never raises a traceback disagreeing with
+/// flushed output. Any non-`KeyboardInterrupt` signal exception (for example from a caller's
+/// `SIGTERM` or `SIGALRM` handler) cancels Rust cleanly and propagates back to Python.
 #[pyfunction]
 fn run_cli(py: Python<'_>, args: Vec<OsString>) -> PyResult<u8> {
-    let mut interrupted = false;
     let signal_error = OnceLock::new();
     let exit_code = py.detach(|| {
         cohabity::cli::run_from_args_with_interrupt(args, || {
-            if interrupted {
-                return true;
-            }
-            interrupted = Python::attach(|attached_py| match attached_py.check_signals() {
+            Python::attach(|attached_py| match attached_py.check_signals() {
                 Ok(()) => false,
                 Err(error) => {
                     if !error.is_instance_of::<PyKeyboardInterrupt>(attached_py) {
@@ -38,8 +35,7 @@ fn run_cli(py: Python<'_>, args: Vec<OsString>) -> PyResult<u8> {
                     }
                     true
                 }
-            });
-            interrupted
+            })
         })
     });
     if let Some(error) = signal_error.into_inner() {

@@ -108,11 +108,12 @@ macro_rules! define_architecture {
 define_architecture! {
     /// Architectural component catalog and compile-time DAG assertions (`architecture`).
     Architecture => [],
-    /// Pure serialization-free domain values, pointers, paths, manifest, and transaction contracts (`domain`).
+    /// Pure serialization-free domain values, pointers, paths, cancellation, manifest, and transaction contracts (`domain`).
     Domain => [] (owns_external: ["thiserror"]) (modules: {
         value    => [],
         pointer  => [],
         path     => [],
+        cancel   => [],
         manifest => [value, pointer, path],
         txn      => [path],
     }),
@@ -137,10 +138,11 @@ define_architecture! {
     }),
     /// Capability-split POSIX descriptor store (`ReadOnlyStore` and `LockedTxnStore`) (`store`).
     Store => [Domain] (owns_external: ["rustix", "sha2", "thiserror"]) (modules: {
-        io          => [],
-        confinement => [io],
-        staging     => [io, confinement],
-        baselines   => [io, confinement, staging],
+        txn         => [],
+        io          => [txn],
+        confinement => [txn, io],
+        staging     => [txn, io, confinement],
+        baselines   => [txn, io, confinement, staging],
     }),
     /// Pure 3-way reconciliation planner (`plan`).
     Plan => [Domain, Optic, Codec, Diff] (modules: {

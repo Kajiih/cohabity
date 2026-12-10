@@ -4,6 +4,7 @@ architecture_component!(Domain);
 
 use thiserror::Error;
 
+mod cancel;
 mod manifest;
 mod path;
 mod pointer;
@@ -21,10 +22,14 @@ impl ValidationError {
     }
 }
 
+#[cfg(test)]
+pub use self::cancel::CancelAfterPolls;
+pub use self::cancel::{Cancel, Interrupted, NeverCancel};
 pub use self::manifest::{BaselineRecord, Manifest, ManifestFile};
 pub use self::path::{
-    BackupSuffix, ConfigFormat, DesiredSourcePath, FileMode, RelPath, RetireSymlinkPrefix,
-    StateDirPath, StateKey, normalize_lexical_absolute, normalize_lexical_relative_dir,
+    AbsDir, BackupSuffix, ConfigFormat, DesiredSourcePath, DevIno, FileMode, ObservedMode,
+    PhysicalTargetKey, RelPath, ResolvedTargetLocation, RetireSymlinkPrefix, StateDirPath,
+    StateKey, normalize_lexical_absolute, normalize_lexical_relative_dir,
     normalize_target_selector,
 };
 pub use self::pointer::{
@@ -32,7 +37,7 @@ pub use self::pointer::{
     TargetDomain, protojson_camel_to_snake, protojson_canonical_key,
 };
 pub use self::txn::{
-    BackupWrite, BaselineWrite, CommitBatch, ExitCode, FileToken, InspectedTarget,
-    OrphanLiveTarget, PhysicalTargetKey, ResolvedTargetLocation, TargetOp, TargetToken,
+    BackupWrite, BaselineMutation, BaselineWrite, CommitBatch, ExitCode, FileToken,
+    InspectedTarget, OrphanLiveTarget, TargetOp,
 };
 pub use self::value::{FiniteF64, IntRepr, IntVal, Temporal, TemporalKind, Val};
