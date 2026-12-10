@@ -9,9 +9,12 @@ mod plain;
 
 pub use self::io::{StreamTarget, write_stream};
 
+use crate::analysis::{Discovery, HostState};
 use crate::domain::{Diagnostic, DiagnosticCode, DiagnosticSubject, Scope};
 use crate::locate::HostContext;
 use crate::plan::{ExecutedPlan, Verdict};
+
+const CMD_INFO: &str = "info";
 
 /// The complete set of process exit codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -128,16 +131,19 @@ impl Verb {
 pub enum CommandName {
     /// Reconciliation verb.
     Reconcile(Verb),
+    /// Strictly `O(1)` host discovery (`info`).
+    Info,
 }
 
 impl CommandName {
     /// Canonical list of every top-level CLI subcommand.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Reconcile(Verb::Status),
         Self::Reconcile(Verb::Diff),
         Self::Reconcile(Verb::Check),
         Self::Reconcile(Verb::Apply),
         Self::Reconcile(Verb::Reset),
+        Self::Info,
     ];
 
     /// Parses a canonical lowercase CLI subcommand token.
@@ -153,6 +159,7 @@ impl CommandName {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Reconcile(verb) => verb.as_str(),
+            Self::Info => CMD_INFO,
         }
     }
 }
@@ -242,6 +249,38 @@ pub fn emit_reconcile(
     }
 }
 
+/// Emits an `info` discovery report, preserving the planned [`ExitCode`] on `BrokenPipe`.
+#[must_use]
+pub fn emit_discovery(
+    discovery: &Discovery,
+    format: OutputFormat,
+    verbosity: Verbosity,
+) -> ExitCode {
+    let planned_exit = discovery_exit_code(discovery.host_state());
+    let diagnostics = discovery.diagnostics();
+    match format {
+        OutputFormat::Plain => {
+            if planned_exit == ExitCode::Clean {
+                let rendered = plain::render_discovery_ok(discovery, verbosity);
+                write_stream(StreamTarget::Stdout, &rendered, planned_exit)
+            } else {
+                let rendered = plain::render_diagnostics(diagnostics.iter().copied());
+                write_stream(StreamTarget::Stderr, &rendered, planned_exit)
+            }
+        }
+        OutputFormat::Json => {
+            let host = discovery.host_context();
+            emit_json_or_fail(
+                json::render_discovery(discovery, &host, &diagnostics, planned_exit),
+                planned_exit,
+                Some(CommandName::Info),
+                &host,
+                None,
+            )
+        }
+    }
+}
+
 /// Emits a fatal, usage, or interrupted failure (plain on stderr, JSON v2 on stdout).
 #[must_use]
 pub fn emit_failure(view: &FailureView<'_>, format: OutputFormat) -> ExitCode {
@@ -257,6 +296,15 @@ pub fn emit_failure(view: &FailureView<'_>, format: OutputFormat) -> ExitCode {
         OutputFormat::Json => {
             let rendered = json::render_failure(view, exit_code);
             write_stream(StreamTarget::Stdout, &rendered, exit_code)
+        }
+    }
+}
+
+const fn discovery_exit_code(host_state: HostState) -> ExitCode {
+    match host_state {
+        HostState::InvalidManifest | HostState::InvalidStateDir => ExitCode::Fatal,
+        HostState::Configured | HostState::Uninitialized | HostState::OrphanedState => {
+            ExitCode::Clean
         }
     }
 }
@@ -291,13 +339,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verb_exit_code_policy_is_centralized_and_total() {
+    fn verb_and_host_exit_code_policies_are_centralized_and_total() {
         assert_eq!(Verb::Status.exit_code(Verdict::Drift), ExitCode::Clean);
         assert_eq!(
             Verb::Diff.exit_code(Verdict::Pending),
             ExitCode::PendingWrites
         );
         assert_eq!(Verb::Check.exit_code(Verdict::Drift), ExitCode::Drift);
+        assert_eq!(
+            discovery_exit_code(HostState::InvalidStateDir),
+            ExitCode::Fatal
+        );
     }
 
     #[test]

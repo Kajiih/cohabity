@@ -6,8 +6,8 @@ use crate::codec::{
     FIELD_REL_PATH, FIELD_STATE_KEY, IndexedFile, manifest_entry_pointer, parse_manifest_draft,
 };
 use crate::domain::{
-    BackupSuffix, Diagnostic, DiagnosticCode, DiagnosticSubject, ManifestFile, ManifestSettings,
-    RemediationArgv, RetireSymlinkPrefix, StateDirSpec,
+    BackupSuffix, Diagnostic, DiagnosticCode, DiagnosticSubject, GroupName, ManifestFile,
+    ManifestSettings, RemediationArgv, RetireSymlinkPrefix, StateDirSpec,
 };
 
 use super::slots::{SlotOwner, path_slots, slot_collisions};
@@ -93,6 +93,19 @@ impl ManifestAnalysis {
             ManifestAnalysisKind::Invalid { diagnostics } => Err(diagnostics),
         }
     }
+}
+
+/// Returns sorted unique group names across `files`.
+#[must_use]
+pub(super) fn unique_groups<'file>(
+    files: impl IntoIterator<Item = &'file ManifestFile>,
+) -> Vec<GroupName> {
+    files
+        .into_iter()
+        .filter_map(|file| file.group.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Analyzes manifest text, accumulating schema, key, path, backup, and `<stateDir>` diagnostics.

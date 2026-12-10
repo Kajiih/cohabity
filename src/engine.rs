@@ -8,8 +8,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::analysis::{
-    BaselineIndex, Manifest, Policy, ResolvedScope, RuntimeTarget, analyze_desired,
-    analyze_manifest, lexical_state_dir_collisions, resolve_scope, runtime_collisions,
+    BaselineIndex, Discovery, DiscoveryOutcome, Manifest, ManifestDefect, ManifestSummary, Policy,
+    ProbedStateDir, ResolvedScope, RuntimeTarget, StateDirHealth, analyze_desired,
+    analyze_manifest, discovery_state_dir, lexical_state_dir_collisions, resolve_scope,
+    runtime_collisions,
 };
 use crate::codec::{self, BaselineRecordRef, encode_baseline};
 use crate::domain::{
@@ -28,9 +30,10 @@ use crate::plan::{
 };
 use crate::store::{
     BackupWrite, BaselineMutation, BaselineProgress, BaselineWrite, CommitBatch, CommitFailure,
-    ConfinedHome, InspectedTarget, IoFault, LockedTxnStore, OrphanLiveTarget, ReadOnlyStore,
-    RemovalOutcome, RemoveFailurePoint, StateDirLocation, TargetCommitFault, TargetFailureStage,
-    TargetOp, TxnError, UpsertFailurePoint, read_external_text,
+    ConfinedHome, ExternalFileProbe, InspectedTarget, IoFault, LockedTxnStore, OrphanLiveTarget,
+    ReadOnlyStore, RemovalOutcome, RemoveFailurePoint, StateDirLocation, StateDirProbe,
+    TargetCommitFault, TargetFailureStage, TargetOp, TxnError, UpsertFailurePoint,
+    probe_external_file, read_external_text,
 };
 
 /// Reconcile workflow mode making invalid `(Policy, ExecutionMode)` combinations unrepresentable.
@@ -157,6 +160,17 @@ pub fn from_env() -> EnvSnapshot {
     )
 }
 
+/// Performs strictly `O(1)` host discovery (`lstat` + manifest read only; zero `mkdir`/`flock`/`readdir`).
+pub fn discover(
+    args: &HostArgs,
+    env: &EnvSnapshot,
+    cancel: &dyn Cancel,
+) -> EngineResult<Discovery> {
+    let mut context = InvocationContext::default();
+    discover_inner(args, env, &mut context, cancel)
+        .map_err(|diagnostics| Box::new(EngineFailure::without_partial(context, diagnostics)))
+}
+
 /// Runs one complete reconciliation flow with progressive context capture and partial commit results.
 pub fn reconcile(
     request: &ReconcileRequest,
@@ -173,6 +187,100 @@ pub fn reconcile(
             Err(commit_failure_to_engine(context, plan, failure))
         }
     }
+}
+
+fn discover_inner(
+    args: &HostArgs,
+    env: &EnvSnapshot,
+    context: &mut InvocationContext,
+    cancel: &dyn Cancel,
+) -> Result<Discovery, Vec<Diagnostic>> {
+    checkpoint(cancel)?;
+    let opened = open_confined_home(args, env, context, cancel)?;
+    let manifest_path = opened.manifest_resolved.value.as_path();
+    let label = manifest_path.display();
+    let probe = probe_external_file(manifest_path);
+    checkpoint(cancel)?;
+
+    let outcome = match probe {
+        ExternalFileProbe::Missing => {
+            let location =
+                discovery_state_dir(opened.explicit_state_dir, None, &opened.home_resolved, env);
+            let state_dir = probe_state_dir_entry(&opened.home, location);
+            DiscoveryOutcome::Missing { state_dir }
+        }
+        ExternalFileProbe::BrokenSymlink => DiscoveryOutcome::DefectiveManifest {
+            defect: ManifestDefect::BrokenSymlink,
+            diagnostics: vec![Diagnostic::new(
+                DiagnosticCode::ManifestIo,
+                DiagnosticSubject::Manifest,
+                format!("manifest path `{label}` is a broken symlink"),
+            )],
+            state_dir: opened
+                .explicit_state_dir
+                .map(|location| probe_state_dir_entry(&opened.home, location)),
+        },
+        ExternalFileProbe::NotRegularFile => DiscoveryOutcome::DefectiveManifest {
+            defect: ManifestDefect::NotRegularFile,
+            diagnostics: vec![Diagnostic::new(
+                DiagnosticCode::ManifestIo,
+                DiagnosticSubject::Manifest,
+                format!("manifest path `{label}` is not a regular file"),
+            )],
+            state_dir: opened
+                .explicit_state_dir
+                .map(|location| probe_state_dir_entry(&opened.home, location)),
+        },
+        ExternalFileProbe::Unreadable(fault) => DiscoveryOutcome::DefectiveManifest {
+            defect: ManifestDefect::Unreadable,
+            diagnostics: vec![manifest_io_diagnostic(&fault)],
+            state_dir: opened
+                .explicit_state_dir
+                .map(|location| probe_state_dir_entry(&opened.home, location)),
+        },
+        ExternalFileProbe::Readable(raw) => match analyze_manifest(&raw).into_manifest() {
+            Ok(manifest) => {
+                let summary = ManifestSummary::from_manifest(&manifest);
+                let location = discovery_state_dir(
+                    opened.explicit_state_dir,
+                    summary.state_dir.as_ref(),
+                    &opened.home_resolved,
+                    env,
+                );
+                let state_dir = probe_state_dir_entry(&opened.home, location);
+                DiscoveryOutcome::Valid { summary, state_dir }
+            }
+            Err(diagnostics) => DiscoveryOutcome::DefectiveManifest {
+                defect: ManifestDefect::Invalid,
+                diagnostics,
+                state_dir: opened
+                    .explicit_state_dir
+                    .map(|location| probe_state_dir_entry(&opened.home, location)),
+            },
+        },
+    };
+
+    Ok(Discovery {
+        home: opened.home_resolved,
+        manifest: opened.manifest_resolved,
+        outcome,
+    })
+}
+
+fn probe_state_dir_entry(home: &ConfinedHome, location: Resolved<AbsDir>) -> ProbedStateDir {
+    let health = match home.classify_state_dir(&location.value) {
+        Err(fault) => {
+            StateDirHealth::Unsafe(io_fault_diagnostic(&fault, DiagnosticSubject::StateDir))
+        }
+        Ok(classified) => match home.probe_state_dir(&classified) {
+            StateDirProbe::Present => StateDirHealth::Present,
+            StateDirProbe::Missing => StateDirHealth::Missing,
+            StateDirProbe::Unsafe(fault) => {
+                StateDirHealth::Unsafe(io_fault_diagnostic(&fault, DiagnosticSubject::StateDir))
+            }
+        },
+    };
+    ProbedStateDir { location, health }
 }
 
 enum StepFailure {

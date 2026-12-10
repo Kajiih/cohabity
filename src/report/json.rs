@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use serde::{Serialize, Serializer};
 
+use crate::analysis::{Discovery, DiscoveryOutcome, HostState, ProbedStateDir};
 use crate::diff::{ConflictEntry, PatchOp};
 use crate::domain::{
     Diagnostic, DiagnosticCode, DiagnosticSubject, GroupName, IntRepr, Scope, StateKey,
@@ -55,6 +56,32 @@ pub fn render_reconcile(
         Vec::new(),
     );
     pretty_json(&envelope, "JSON reconciliation serialization failed")
+}
+
+/// Serializes an `info` discovery invocation using `schema_version: 2`.
+pub fn render_discovery(
+    discovery: &Discovery,
+    host: &HostContext,
+    diagnostics: &[&Diagnostic],
+    planned_exit: ExitCode,
+) -> Result<String, String> {
+    let envelope = JsonEnvelope::new(
+        Some(CommandName::Info.as_str()),
+        planned_exit,
+        host,
+        None,
+        JsonDiscoveryBody {
+            host_state: discovery.host_state().as_str(),
+            manifest: JsonManifestDiscovery::from_outcome(&discovery.outcome),
+            state_dir: JsonStateDir::from_probed(discovery.state_dir()),
+        },
+        diagnostics
+            .iter()
+            .copied()
+            .map(JsonDiagnostic::from_domain)
+            .collect(),
+    );
+    pretty_json(&envelope, "JSON info serialization failed")
 }
 
 /// Serializes a fatal, usage, interrupted, or partial-commit error envelope (`schema_version: 2`).
@@ -160,6 +187,13 @@ impl<'a> JsonNextStep<'a> {
             command: &step.command,
         }
     }
+}
+
+#[derive(Serialize)]
+struct JsonDiscoveryBody<'a> {
+    host_state: &'static str,
+    manifest: JsonManifestDiscovery<'a>,
+    state_dir: JsonStateDir,
 }
 
 #[derive(Serialize)]
@@ -577,6 +611,54 @@ impl<'a> JsonEntryResult<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum JsonManifestDiscovery<'a> {
+    Missing,
+    Defective {
+        defect: &'static str,
+    },
+    Valid {
+        target_count: usize,
+        groups: Vec<&'a str>,
+    },
+}
+
+impl<'a> JsonManifestDiscovery<'a> {
+    fn from_outcome(outcome: &'a DiscoveryOutcome) -> Self {
+        match outcome {
+            DiscoveryOutcome::Missing { .. } => Self::Missing,
+            DiscoveryOutcome::DefectiveManifest { defect, .. } => Self::Defective {
+                defect: defect.as_str(),
+            },
+            DiscoveryOutcome::Valid { summary, .. } => Self::Valid {
+                target_count: summary.target_count,
+                groups: summary.groups.iter().map(GroupName::as_str).collect(),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum JsonStateDir {
+    Unknown { reason: &'static str },
+    Probed { health: &'static str },
+}
+
+impl JsonStateDir {
+    const fn from_probed(probed: Option<&ProbedStateDir>) -> Self {
+        match probed {
+            None => Self::Unknown {
+                reason: HostState::InvalidManifest.as_str(),
+            },
+            Some(probed) => Self::Probed {
+                health: probed.health.as_str(),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct JsonDiagnostic<'a> {
     code: &'static str,
     subject: JsonDiagnosticSubject<'a>,
@@ -716,12 +798,15 @@ const fn exit_code_outcome(exit_code: ExitCode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::path::PathBuf;
 
     use serde_json::Value as JsonValue;
 
     use super::*;
+    use crate::analysis::StateDirHealth;
     use crate::diff::{Conflict, Patch};
-    use crate::domain::{RelPath, Val};
+    use crate::domain::{AbsDir, RelPath, Val};
+    use crate::locate::Resolved;
     use crate::plan::{ExecutedPlan, ExecutionMode, TargetOpKind};
     use crate::report::Verb;
 
@@ -880,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn action_serializes_tagged_baseline_and_omits_absent_baseline() {
+    fn action_serializes_tagged_baseline_and_discovery_flattens_state_dir_health() {
         let migrate = BaselineActionSummary::Migrate {
             upsert: StateKey::parse("new").unwrap(),
             remove: StateKey::parse("old").unwrap(),
@@ -895,9 +980,34 @@ mod tests {
                 baseline: None,
             }))
             .unwrap();
+        let discovery = Discovery {
+            home: Resolved {
+                value: AbsDir::parse(Path::new("/tmp/h")).unwrap(),
+                source: PathSource::CliFlag,
+            },
+            manifest: Resolved {
+                value: PathBuf::from("/tmp/m.json"),
+                source: PathSource::CliFlag,
+            },
+            outcome: DiscoveryOutcome::Missing {
+                state_dir: ProbedStateDir {
+                    location: Resolved {
+                        value: AbsDir::parse(Path::new("/tmp/s")).unwrap(),
+                        source: PathSource::CliFlag,
+                    },
+                    health: StateDirHealth::Missing,
+                },
+            },
+        };
+        let host = discovery.host_context();
+        let info_json: JsonValue = serde_json::from_str(
+            &render_discovery(&discovery, &host, &[], ExitCode::Clean).unwrap(),
+        )
+        .unwrap();
 
         assert_eq!(baseline_action["baseline"]["kind"], "migrate");
         assert_eq!(baseline_action["baseline"]["remove_key"], "old");
         assert!(target_action.get("baseline").is_none());
+        assert_eq!(info_json["state_dir"]["health"], "missing");
     }
 }

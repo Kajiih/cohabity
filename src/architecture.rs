@@ -138,12 +138,13 @@ define_architecture! {
         manifest => [json],
         baseline => [seed, json, toml],
     }),
-    /// Pure static analysis shared by manifest validation and runtime preflight (`analysis`).
-    Analysis => [Domain, Optic, Codec] (modules: {
-        slots    => [],
-        desired  => [],
-        manifest => [slots],
-        scope    => [manifest],
+    /// Pure static analysis shared by host discovery and runtime preflight (`analysis`).
+    Analysis => [Domain, Locate, Optic, Codec] (modules: {
+        slots      => [],
+        desired    => [],
+        manifest   => [slots],
+        discovery  => [manifest],
+        scope      => [manifest],
     }),
     /// Capability-split POSIX descriptor store (`ReadOnlyStore` and `LockedTxnStore`) (`store`).
     Store => [Domain] (owns_external: ["rustix", "sha2", "thiserror"]) (modules: {

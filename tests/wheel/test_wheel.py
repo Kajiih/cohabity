@@ -187,7 +187,7 @@ def test_wheel_end_to_end_reconciliation_parity(
         installed_venv,
         tmp_path / "native_case",
     )
-    assert wheel_transcript["exit_codes"] == [3, 0, 1, 0, 0]
+    assert wheel_transcript["exit_codes"] == [0, 3, 0, 1, 0, 0]
     assert wheel_transcript == native_transcript
 
 
@@ -420,6 +420,7 @@ def _run_reconciliation_lifecycle(
     clean_env = _isolated_subprocess_env(venv.env)
     outcomes: dict[str, subprocess.CompletedProcess[str]] = {}
     order = (
+        ("info", [*executable, "info", *host_flags, "--format", "json"]),
         ("diff", [*executable, "diff", *host_flags]),
         ("apply", [*executable, "apply", *host_flags]),
         ("check", [*executable, "check", *host_flags, "--format", "json"]),
@@ -445,6 +446,7 @@ def _run_reconciliation_lifecycle(
     return {
         "exit_codes": [outcomes[name].returncode for name, _ in order],
         "stderrs": [outcomes[name].stderr for name, _ in order],
+        "info_json": _normalize_json_paths(outcomes["info"].stdout, case_dir),
         "diff_stdout": outcomes["diff"].stdout,
         "apply_stdout": outcomes["apply"].stdout,
         "check_json": _normalize_json_paths(outcomes["check"].stdout, case_dir),

@@ -49,6 +49,68 @@ impl ReadCappedError {
     }
 }
 
+/// Result of probing an external manifest or config input without blocking on special files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalFileProbe {
+    /// Path (or an ancestor directory) does not exist.
+    Missing,
+    /// Path is a dangling symbolic link.
+    BrokenSymlink,
+    /// Path resolves to a directory, FIFO, socket, or other non-regular file.
+    NotRegularFile,
+    /// Regular UTF-8 file safely read within the `16 MiB` size cap.
+    Readable(String),
+    /// Path could not be inspected or read (permissions, invalid UTF-8, `> 16 MiB`, loop).
+    Unreadable(IoFault),
+}
+
+/// Probes and reads an external UTF-8 file (allowing store symlinks) without blocking on FIFOs.
+#[must_use]
+pub fn probe_external_file(path: &Path) -> ExternalFileProbe {
+    let label = path.display().to_string();
+    let link_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ExternalFileProbe::Missing;
+        }
+        Err(error) => {
+            return ExternalFileProbe::Unreadable(IoFault::new(format!(
+                "cannot inspect external file `{label}`: {error}"
+            )));
+        }
+    };
+
+    let target_meta = if link_meta.file_type().is_symlink() {
+        match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return ExternalFileProbe::BrokenSymlink;
+            }
+            Err(error) => {
+                return ExternalFileProbe::Unreadable(IoFault::new(format!(
+                    "cannot stat external file `{label}`: {error}"
+                )));
+            }
+        }
+    } else {
+        link_meta
+    };
+
+    if !target_meta.is_file() {
+        return ExternalFileProbe::NotRegularFile;
+    }
+
+    match read_regular_after_stat(path, &target_meta, &label) {
+        Ok(text) => ExternalFileProbe::Readable(text),
+        Err(fault) => ExternalFileProbe::Unreadable(fault),
+    }
+}
+
 /// Safely reads an external UTF-8 configuration or manifest file allowing Tier-1 store symlinks.
 pub fn read_external_text(path: &Path) -> Result<String, IoFault> {
     let label = path.display().to_string();
@@ -342,6 +404,57 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn probe_external_file_distinguishes_missing_broken_symlink_directory_and_readable() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("absent.json");
+        let broken_link = dir.path().join("broken.json");
+        symlink(dir.path().join("nowhere.json"), &broken_link).unwrap();
+        let regular = dir.path().join("ok.json");
+        fs::write(&regular, "{}\n").unwrap();
+
+        assert_eq!(probe_external_file(&missing), ExternalFileProbe::Missing);
+        assert_eq!(
+            probe_external_file(&broken_link),
+            ExternalFileProbe::BrokenSymlink
+        );
+        assert_eq!(
+            probe_external_file(dir.path()),
+            ExternalFileProbe::NotRegularFile
+        );
+        assert_eq!(
+            probe_external_file(&regular),
+            ExternalFileProbe::Readable("{}\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn probe_external_file_handles_valid_symlink_fifo_and_invalid_utf8() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("store.json");
+        let valid_link = dir.path().join("store-link.json");
+        let fifo = dir.path().join("manifest.fifo");
+        let bad_utf8 = dir.path().join("bad-utf8.json");
+        fs::write(&target, "{\"ok\":1}\n").unwrap();
+        symlink(&target, &valid_link).unwrap();
+        let mkfifo_status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        fs::write(&bad_utf8, [0xFF, 0xFE]).unwrap();
+
+        assert!(mkfifo_status.success());
+        assert_eq!(
+            probe_external_file(&valid_link),
+            ExternalFileProbe::Readable("{\"ok\":1}\n".to_owned())
+        );
+        assert_eq!(
+            probe_external_file(&fifo),
+            ExternalFileProbe::NotRegularFile
+        );
+        assert!(matches!(
+            probe_external_file(&bad_utf8),
+            ExternalFileProbe::Unreadable(_)
+        ));
+    }
 
     #[test]
     fn read_external_text_accepts_store_symlink_and_rejects_oversized_file() {

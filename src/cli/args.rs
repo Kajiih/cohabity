@@ -9,7 +9,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use crate::domain::{GroupName, StateKey};
 use crate::engine::SelectorInput;
 use crate::locate::HostArgs;
-use crate::report::{OutputFormat, Verb, Verbosity};
+use crate::report::{CommandName, OutputFormat, Verb, Verbosity};
 
 pub(super) const LONG_HOME: &str = "home";
 pub(super) const LONG_MANIFEST: &str = "manifest";
@@ -106,6 +106,12 @@ pub(super) enum CliSubcommand {
     /// Explicitly discard drift (writing `0600` backups first) for `--all` or explicit selectors.
     #[command(name = Verb::Reset.as_str())]
     Reset(ResetArgs),
+    /// Inspect resolved host paths and readiness state in `O(1)` without locking or creating directories.
+    #[command(name = CommandName::Info.as_str())]
+    Info {
+        #[command(flatten)]
+        host: CliHostArgs,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -225,7 +231,6 @@ mod tests {
     use clap::CommandFactory as _;
 
     use super::*;
-    use crate::report::CommandName;
 
     const BIN: &str = "cohabity";
     const FLAG_HOME: &str = "--home";

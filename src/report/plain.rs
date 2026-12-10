@@ -3,8 +3,9 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use crate::analysis::{Discovery, DiscoveryOutcome, HostState};
 use crate::diff::{ConflictEntry, PatchOp};
-use crate::domain::{Diagnostic, Val};
+use crate::domain::{Diagnostic, GroupName, Val};
 use crate::plan::{
     BaselineActionSummary, Change, Condition, Drift, DropReason, EntryResult, ExecutedAction,
     ExecutedItem, ExecutedPlan, Verdict,
@@ -27,6 +28,65 @@ pub fn render_reconcile(view: &ReconcileView<'_>, verbosity: Verbosity) -> Strin
         Verb::Diff => render_diff(view, verbosity),
         Verb::Status | Verb::Apply | Verb::Reset => render_standard(view, verbosity),
     }
+}
+
+/// Formats healthy `cohabity info` output as stable `key: value` lines.
+#[must_use]
+pub fn render_discovery_ok(discovery: &Discovery, verbosity: Verbosity) -> String {
+    if verbosity == Verbosity::Quiet {
+        return String::new();
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "host_state: {}", discovery.host_state().as_str());
+    let _ = writeln!(
+        out,
+        "home_dir: {}",
+        discovery.home.value.as_path().display()
+    );
+    let manifest_detail = match &discovery.outcome {
+        DiscoveryOutcome::Missing { .. } => "missing".to_owned(),
+        DiscoveryOutcome::Valid { summary, .. } if summary.target_count == 1 => {
+            "valid, 1 target".to_owned()
+        }
+        DiscoveryOutcome::Valid { summary, .. } => {
+            format!("valid, {} targets", summary.target_count)
+        }
+        DiscoveryOutcome::DefectiveManifest { defect, .. } => defect.as_str().to_owned(),
+    };
+    let _ = writeln!(
+        out,
+        "manifest: {} ({manifest_detail})",
+        discovery.manifest.value.display()
+    );
+    match discovery.state_dir() {
+        Some(probed) => {
+            let _ = writeln!(
+                out,
+                "state_dir: {} ({})",
+                probed.location.value.as_path().display(),
+                probed.health.as_str(),
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "state_dir: (unknown: {})",
+                HostState::InvalidManifest.as_str()
+            );
+        }
+    }
+    if let DiscoveryOutcome::Valid { summary, .. } = &discovery.outcome
+        && !summary.groups.is_empty()
+    {
+        let joined = summary
+            .groups
+            .iter()
+            .map(GroupName::as_str)
+            .collect::<Vec<_>>()
+            .join(LIST_SEPARATOR);
+        let _ = writeln!(out, "groups: {joined}");
+    }
+    out
 }
 
 /// Formats structured diagnostics consistently as `error[<code>]: <message>` (with optional pointer).

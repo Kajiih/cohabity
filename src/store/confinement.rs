@@ -191,6 +191,16 @@ impl ConfinedHome {
         )))
     }
 
+    /// Probes `<stateDir>` in strictly `O(1)` (`lstat`/`openat` only; zero `mkdir`, `flock`, or `readdir`).
+    #[must_use]
+    pub fn probe_state_dir(&self, location: &StateDirLocation) -> StateDirProbe {
+        match open_existing_state_dir_read_only(self, location) {
+            Ok(None) => StateDirProbe::Missing,
+            Ok(Some(_opened)) => StateDirProbe::Present,
+            Err(fault) => StateDirProbe::Unsafe(fault),
+        }
+    }
+
     /// Inspects a live active target beneath `self` using `O_NOFOLLOW` ancestor/leaf confinement.
     pub fn inspect_target(
         &self,
@@ -310,6 +320,17 @@ impl StateDirLocation {
             StateDirLocationInner::External(_) => None,
         }
     }
+}
+
+/// Strictly `O(1)` probe outcome for `<stateDir>` (zero `mkdir`, zero `flock`, zero `readdir`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateDirProbe {
+    /// `<stateDir>` (or an ancestor) does not yet exist on disk.
+    Missing,
+    /// `<stateDir>` exists as a confined, non-symlink, `UID 0`-safe directory.
+    Present,
+    /// `<stateDir>` violates symlink, directory-type, or `UID 0` safety invariants.
+    Unsafe(IoFault),
 }
 
 /// Complete live inspection result paired with its resolved physical slot beneath the home directory.
