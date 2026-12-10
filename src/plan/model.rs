@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::diff::{Conflict, Patch};
+use crate::diff::Patch;
 use crate::domain::{
     AmbiguousAlias, BaselineRecord, Diagnostic, FileMode, GroupName, ManifestFile, ObservedMode,
     RelPath, StateKey, Val,
 };
 use crate::optic::{OwnershipOptic, ValidatedDesired};
+
+use super::reconcile::Conflict;
 
 /// Parsed live state of one selected active target supplied to the planner.
 #[derive(Debug, Clone, PartialEq, Eq)]

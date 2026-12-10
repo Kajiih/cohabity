@@ -1,7 +1,6 @@
 //! Retired orphan baseline reconciliation into semantic [`PlanItem`]s.
 
 use crate::analysis::Policy;
-use crate::diff::diff_orphan_conflict;
 use crate::domain::{AliasMode, BaselineRecord};
 use crate::optic::OwnershipOptic;
 
@@ -10,6 +9,7 @@ use super::model::{
     OrphanLiveState, OrphanTargetInput, PlanAction, PlanItem, TargetAction, TargetId,
     project_live_doc,
 };
+use super::reconcile::diff_orphan_conflict;
 
 /// Evaluates selected retired baselines into command-free semantic [`PlanItem`]s.
 pub(super) fn evaluate_orphans(

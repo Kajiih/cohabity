@@ -126,7 +126,7 @@ define_architecture! {
         project => [alias, trie],
         graft   => [alias, trie],
     }),
-    /// Structural Myers tree diffing with deterministic RFC 6901 pointer output (`diff`).
+    /// Pure 2-way structural Myers diffing (`Patch`, `PatchOp`, `diff_patch`, `arrays_index_aligned`) (`diff`).
     Diff => [Domain] (owns_external: ["similar"]),
     /// Format syntax adapters and schema validators isolated from domain logic (`codec`).
     Codec => [Domain] (owns_external: ["jsonc_parser", "serde", "serde_json", "serde_saphyr", "thiserror", "toml", "toml_datetime", "toml_parser"]) (modules: {
@@ -157,9 +157,10 @@ define_architecture! {
     }),
     /// Pure semantic 3-way reconciliation planner (`plan`).
     Plan => [Domain, Optic, Diff, Analysis] (modules: {
-        model  => [],
-        active => [model],
-        orphan => [model],
+        reconcile => [],
+        model     => [reconcile],
+        active    => [model, reconcile],
+        orphan    => [model, reconcile],
     }),
     /// Imperative shell bridging POSIX storage, format codecs, and planning (`engine`).
     Engine => [Domain, Locate, Codec, Analysis, Plan, Store],

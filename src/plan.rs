@@ -6,6 +6,7 @@ architecture_component!(Plan);
 mod active;
 mod model;
 mod orphan;
+mod reconcile;
 
 #[cfg(test)]
 pub use self::model::TargetOpKind;
@@ -15,6 +16,9 @@ pub use self::model::{
     ExecutionMode, OrphanLiveState, OrphanTargetInput, Plan, PlanAction, PlanCounts, PlanItem,
     PlanSummary, ReconcileInputs, TargetAction, TargetId, Verdict,
 };
+#[cfg(test)]
+pub use self::reconcile::Conflict;
+pub use self::reconcile::ConflictEntry;
 
 use crate::analysis::{BaselineIndex, Policy};
 

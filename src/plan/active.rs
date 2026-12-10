@@ -1,7 +1,7 @@
 //! Active manifest target 3-way reconciliation into semantic [`PlanItem`]s.
 
 use crate::analysis::{BaselineIndex, Policy};
-use crate::diff::{diff_active_conflict, diff_patch};
+use crate::diff::diff_patch;
 use crate::domain::{AliasMode, BaselineRecord, ManifestFile, ObservedMode, Val};
 use crate::optic::{OwnershipOptic, ValidatedDesired};
 
@@ -9,6 +9,7 @@ use super::model::{
     ActiveLiveState, ActiveTargetInput, BaselineAction, Change, ClassifiedOutcome, Condition,
     Drift, LiveProjection, PlanAction, PlanItem, TargetAction, TargetId, project_live_doc,
 };
+use super::reconcile::diff_active_conflict;
 
 /// Evaluates selected active manifest entries into command-free semantic [`PlanItem`]s.
 pub(super) fn evaluate_active_targets(

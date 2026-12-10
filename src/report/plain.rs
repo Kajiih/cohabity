@@ -4,11 +4,11 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use crate::analysis::{Discovery, DiscoveryOutcome, HostState, Validation};
-use crate::diff::{ConflictEntry, PatchOp};
+use crate::diff::PatchOp;
 use crate::domain::{Diagnostic, GroupName, Val};
 use crate::plan::{
-    BaselineActionSummary, Change, Condition, Drift, DropReason, EntryResult, ExecutedAction,
-    ExecutedItem, ExecutedPlan, Verdict,
+    BaselineActionSummary, Change, Condition, ConflictEntry, Drift, DropReason, EntryResult,
+    ExecutedAction, ExecutedItem, ExecutedPlan, Verdict,
 };
 
 use super::{FailureView, NextStep, ReconcileView, Verb, Verbosity};
@@ -643,13 +643,13 @@ fn push_json_string(preview: &mut BoundedPreview, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::{Conflict, Patch};
+    use crate::diff::Patch;
     use crate::domain::{
         DiagnosticCode, DiagnosticSubject, FileMode, ObservedMode, RelPath, Scope, StateKey,
         Temporal, TemporalKind,
     };
     use crate::locate::HostContext;
-    use crate::plan::{ExecutionMode, TargetId, TargetOpKind};
+    use crate::plan::{Conflict, ExecutionMode, TargetId, TargetOpKind};
 
     fn make_item(
         path: &str,

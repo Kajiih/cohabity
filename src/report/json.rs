@@ -7,15 +7,15 @@ use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use serde::{Serialize, Serializer};
 
 use crate::analysis::{Discovery, DiscoveryOutcome, HostState, ProbedStateDir, Validation};
-use crate::diff::{ConflictEntry, PatchOp};
+use crate::diff::PatchOp;
 use crate::domain::{
     Diagnostic, DiagnosticCode, DiagnosticSubject, GroupName, IntRepr, Scope, StateKey,
     TargetSelector, Val,
 };
 use crate::locate::{HostContext, PathSource};
 use crate::plan::{
-    BaselineActionSummary, Change, Condition, Drift, EntryResult, ExecutedAction, ExecutedItem,
-    PlanCounts, PlanSummary, TargetId,
+    BaselineActionSummary, Change, Condition, ConflictEntry, Drift, EntryResult, ExecutedAction,
+    ExecutedItem, PlanCounts, PlanSummary, TargetId,
 };
 
 use super::{CommandName, ExitCode, FailureView, NextStep, ReconcileView};
@@ -834,10 +834,10 @@ mod tests {
 
     use super::*;
     use crate::analysis::StateDirHealth;
-    use crate::diff::{Conflict, Patch};
+    use crate::diff::Patch;
     use crate::domain::{AbsDir, RelPath, Val};
     use crate::locate::Resolved;
-    use crate::plan::{ExecutedPlan, ExecutionMode, TargetOpKind};
+    use crate::plan::{Conflict, ExecutedPlan, ExecutionMode, TargetOpKind};
     use crate::report::Verb;
 
     fn object_keys(value: &JsonValue) -> BTreeSet<String> {
