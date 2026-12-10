@@ -492,7 +492,7 @@ fn collect_missing_declarations(src_dir: &Path) -> Vec<String> {
     ArchitectureComponent::all()
         .iter()
         .filter_map(|component| {
-            let variant_name = component.as_ref();
+            let variant_name = component.as_str();
             let root_path = component_root_path(src_dir, variant_name);
             let content = match fs::read_to_string(&root_path) {
                 Ok(text) => strip_comments_and_strings(&text),
@@ -517,7 +517,7 @@ fn collect_missing_declarations(src_dir: &Path) -> Vec<String> {
 fn collect_expected_library_stems() -> BTreeSet<String> {
     ArchitectureComponent::all()
         .iter()
-        .map(AsRef::as_ref)
+        .map(|component| component.as_str())
         .filter(|variant_name| *variant_name != "Bin")
         .map(pascal_to_snake)
         .collect()

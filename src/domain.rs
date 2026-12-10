@@ -2,7 +2,7 @@
 
 architecture_component!(Domain);
 
-use std::fmt;
+use thiserror::Error;
 
 mod manifest;
 mod path;
@@ -11,7 +11,8 @@ mod txn;
 mod value;
 
 /// Validation error returned when parsing domain paths, keys, modes, pointers, or domains.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
 pub struct ValidationError(String);
 
 impl ValidationError {
@@ -19,14 +20,6 @@ impl ValidationError {
         Self(message.into())
     }
 }
-
-impl fmt::Display for ValidationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ValidationError {}
 
 pub use self::manifest::{BaselineRecord, Manifest, ManifestFile};
 pub use self::path::{

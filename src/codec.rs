@@ -14,8 +14,7 @@ pub use self::baseline::{decode_baseline, encode_baseline};
 pub use self::manifest::parse_manifest;
 pub use self::seed::to_json_value;
 
-use std::error::Error;
-use std::fmt;
+use thiserror::Error;
 
 use crate::domain::{ConfigFormat, Val};
 
@@ -29,30 +28,21 @@ const MAX_VALUE_NODES: usize = 100_000;
 const UTF8_BOM: char = '\u{FEFF}';
 
 /// Errors emitted while parsing documents, validating manifests, or reading baselines.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CodecError {
     /// Target document syntax, budget, or scalar constraint failure.
+    #[error("{0}")]
     Parse(String),
     /// Manifest schema validation failure.
+    #[error("{0}")]
     Manifest(String),
     /// Private persisted baseline decoding or verification failure.
+    #[error("{0}")]
     Baseline(String),
     /// Canonical document serialization failure.
+    #[error("{0}")]
     Serialize(String),
 }
-
-impl fmt::Display for CodecError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Parse(message)
-            | Self::Manifest(message)
-            | Self::Baseline(message)
-            | Self::Serialize(message) => formatter.write_str(message),
-        }
-    }
-}
-
-impl Error for CodecError {}
 
 /// Parses raw configuration text in `format` into a validated domain [`Val`].
 pub fn parse(format: ConfigFormat, input: &str) -> Result<Val, CodecError> {

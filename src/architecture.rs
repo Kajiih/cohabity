@@ -8,8 +8,6 @@
 
 architecture_component!(Architecture);
 
-use strum::{AsRefStr, Display, EnumString, VariantArray};
-
 macro_rules! define_submodules {
     ($(
         $sub:ident => [ $( $sub_dep:ident ),* $(,)? ] $( (modules: { $($nested:tt)* }) )?
@@ -58,25 +56,32 @@ macro_rules! define_architecture {
             $( (modules: { $($mods:tt)* }) )?
     ),* $(,)?) => {
         /// Architectural components representing bounded functional units across `cohabity`.
-        #[derive(
-            Debug,
-            Clone,
-            Copy,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            Display,
-            EnumString,
-            AsRefStr,
-            VariantArray,
-        )]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum ArchitectureComponent {
             $(
                 $(#[$meta])*
                 $node,
             )*
+        }
+
+        impl ArchitectureComponent {
+            const ALL: &'static [Self] = &[
+                $( Self::$node, )*
+            ];
+
+            /// Returns every declared [`ArchitectureComponent`] in topological order.
+            #[must_use]
+            pub const fn all() -> &'static [Self] {
+                Self::ALL
+            }
+
+            /// Returns the exact `PascalCase` identifier declared for this component.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$node => stringify!($node), )*
+                }
+            }
         }
 
         const _: () = {
@@ -102,7 +107,7 @@ macro_rules! define_architecture {
 
 define_architecture! {
     /// Architectural component catalog and compile-time DAG assertions (`architecture`).
-    Architecture => [] (owns_external: ["strum"]),
+    Architecture => [],
     /// Pure serialization-free domain values, pointers, paths, manifest, and transaction contracts (`domain`).
     Domain => [] (owns_external: ["thiserror"]) (modules: {
         value    => [],
@@ -121,7 +126,7 @@ define_architecture! {
     /// Structural Myers tree diffing with deterministic RFC 6901 pointer output (`diff`).
     Diff => [Domain] (owns_external: ["similar"]),
     /// Format syntax adapters and schema validators isolated from domain logic (`codec`).
-    Codec => [Domain] (owns_external: ["jsonc_parser", "serde", "serde_json", "serde_saphyr", "toml", "toml_datetime", "toml_parser"]) (modules: {
+    Codec => [Domain] (owns_external: ["jsonc_parser", "serde", "serde_json", "serde_saphyr", "thiserror", "toml", "toml_datetime", "toml_parser"]) (modules: {
         seed     => [],
         json     => [seed],
         jsonc    => [json],
@@ -156,12 +161,4 @@ define_architecture! {
     Cli => [Domain, Plan, Engine, Report] (owns_external: ["clap"]),
     /// Thin binary executable entrypoint (`src/bin/cohabity.rs`).
     Bin => [Cli] (owns_external: ["signal_hook"]),
-}
-
-impl ArchitectureComponent {
-    /// Returns every declared [`ArchitectureComponent`] in topological order.
-    #[must_use]
-    pub const fn all() -> &'static [Self] {
-        Self::VARIANTS
-    }
 }

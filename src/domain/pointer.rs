@@ -1,7 +1,8 @@
 //! Validated RFC 6901 pointers, target ownership domains, and canonical pointer encoding.
 
 use std::borrow::Cow;
-use std::fmt;
+
+use thiserror::Error;
 
 use super::ValidationError;
 
@@ -11,7 +12,11 @@ const ALIAS_PROTOJSON_LABEL: &str = "protojson";
 const WILDCARD_TOKEN: &str = "*";
 
 /// Conflicting `camelCase` and `snake_case` spellings found together under `aliasMode = "protojson"`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "ambiguous protojson alias at `{}`: both `{canonical}` and `{alias}` present",
+    self.location()
+)]
 pub struct AmbiguousAlias {
     /// RFC 6901 pointer to the mapping containing the conflict (`""` at root).
     pub pointer: String,
@@ -21,22 +26,15 @@ pub struct AmbiguousAlias {
     pub alias: String,
 }
 
-impl fmt::Display for AmbiguousAlias {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let location = if self.pointer.is_empty() {
+impl AmbiguousAlias {
+    const fn location(&self) -> &str {
+        if self.pointer.is_empty() {
             "<root>"
         } else {
             self.pointer.as_str()
-        };
-        write!(
-            formatter,
-            "ambiguous protojson alias at `{location}`: both `{}` and `{}` present",
-            self.canonical, self.alias
-        )
+        }
     }
 }
-
-impl std::error::Error for AmbiguousAlias {}
 
 /// Converts strict `lowerCamelCase` ASCII identifiers (leading lowercase, ASCII alphanumeric,
 /// at least one ASCII uppercase) to `snake_case`.
