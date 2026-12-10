@@ -9,7 +9,7 @@ use super::model::{
     OrphanLiveState, OrphanTargetInput, PlanAction, PlanItem, TargetAction, TargetId,
     project_live_doc,
 };
-use super::reconcile::diff_orphan_conflict;
+use super::reconcile::reconcile_orphan;
 
 /// Evaluates selected retired baselines into command-free semantic [`PlanItem`]s.
 pub(super) fn evaluate_orphans(
@@ -67,21 +67,19 @@ fn classify_orphan(
     };
     let canonical_base = match record.domain.alias_mode() {
         AliasMode::None => Some(record.base_projection.clone()),
-        AliasMode::Protojson => optic.get(&record.base_projection).ok().flatten(),
+        AliasMode::Protojson => optic.project(&record.base_projection).ok(),
     };
 
-    if canonical_base.is_some() && live_projection == canonical_base {
-        return ClassifiedOutcome {
+    match reconcile_orphan(canonical_base.as_ref(), &live_projection) {
+        Ok(()) => ClassifiedOutcome {
             condition: Condition::Pending(Change::Unlink),
             action: PlanAction::Target {
                 op: TargetAction::UnlinkRegular { backup: false },
                 baseline: Some(BaselineAction::remove(record.state_key.clone())),
             },
-        };
+        },
+        Err(conflict) => drifted_orphan(policy, record, Drift::Structural(conflict)),
     }
-
-    let conflict = diff_orphan_conflict(canonical_base.as_ref(), live_projection.as_ref());
-    drifted_orphan(policy, record, Drift::Structural(conflict))
 }
 
 fn drifted_orphan(policy: Policy, record: &BaselineRecord, drift: Drift) -> ClassifiedOutcome {

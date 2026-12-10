@@ -18,7 +18,7 @@ pub use self::model::{
 };
 #[cfg(test)]
 pub use self::reconcile::Conflict;
-pub use self::reconcile::ConflictEntry;
+pub use self::reconcile::{BaseObservation, ConflictEntry};
 
 use crate::analysis::{BaselineIndex, Policy};
 

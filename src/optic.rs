@@ -7,6 +7,7 @@ mod graft;
 mod project;
 mod trie;
 
+pub use self::project::{BaseCoverage, ProjectError};
 pub use self::trie::{I2Violation, OwnershipOptic};
 
 use crate::domain::{AmbiguousAlias, TargetDomain, Val};
@@ -67,26 +68,43 @@ impl OwnershipOptic {
             return Err(violations);
         }
         let projection = project::project_tree(&self.root, &desired, self.alias_mode)
-            .map_err(|conflict| vec![I2Violation::from(conflict)])?;
+            .map_err(|error| vec![project_error_to_violation(error)])?;
         Ok(ValidatedDesired {
             optic: self,
-            projection: projection.unwrap_or(Val::Null),
+            projection,
             tree: desired,
         })
     }
 
     /// Projects `tree` onto owned `guardedPaths` while stripping `runtimePaths` holes and siblings.
     ///
-    /// Returns `Ok(None)` when `guardedPaths` are non-root and `tree` is not a mapping container,
-    /// distinguishing an unprojectable root from a literal `null` value.
-    pub fn get(&self, tree: &Val) -> Result<Option<Val>, AmbiguousAlias> {
+    /// Returns [`ProjectError::NonMappingAncestor`] when an unowned routing ancestor holds a
+    /// non-mapping value on disk, without leaking the unowned payload.
+    pub fn project(&self, tree: &Val) -> Result<Val, ProjectError> {
         project::project_tree(&self.root, tree, self.alias_mode)
     }
 
-    /// Returns `true` when `self` owns every path guarded by `narrower` under the same `AliasMode`.
+    /// Projects a prior baseline value (recorded under `base_optic`) onto this optic's ownership
+    /// shape, preserving per-pointer coverage across narrowing, widening, and hole removal.
     #[must_use]
-    pub fn subsumes(&self, narrower: &Self) -> bool {
-        trie::subsumes(self, narrower)
+    pub fn project_base(&self, base_optic: &Self, base_val: &Val) -> BaseCoverage {
+        project::project_base(self, base_optic, base_val)
+    }
+
+    /// Returns an empty [`BaseCoverage`] tree matching this optic's ownership shape (`D_old = ∅`).
+    #[must_use]
+    pub fn uncovered_base(&self) -> BaseCoverage {
+        project::uncovered_base(&self.root)
+    }
+}
+
+fn project_error_to_violation(error: ProjectError) -> I2Violation {
+    match error {
+        ProjectError::AmbiguousAlias(conflict) => I2Violation::from(conflict),
+        ProjectError::NonMappingAncestor { pointer } => I2Violation {
+            pointer,
+            message: "expected a mapping container".to_owned(),
+        },
     }
 }
 
@@ -166,7 +184,7 @@ mod tests {
         ]);
 
         let validated = optic.validate(desired).unwrap();
-        let live_proj = validated.optic().get(&live).unwrap();
+        let live_proj = validated.optic().project(&live).unwrap();
         let grafted = validated.put(&live).unwrap();
         let expected_graft = map_of(vec![
             (
@@ -192,7 +210,7 @@ mod tests {
             ),
         ]);
 
-        assert_eq!(live_proj.as_ref(), Some(validated.projection()));
+        assert_eq!(&live_proj, validated.projection());
         assert_eq!(grafted, expected_graft);
     }
 
@@ -225,12 +243,12 @@ mod tests {
 
         let validated = optic.validate(desired).unwrap();
         assert!(matches!(
-            validated.optic().get(&ambiguous_guarded),
-            Err(AmbiguousAlias { .. })
+            validated.optic().project(&ambiguous_guarded),
+            Err(ProjectError::AmbiguousAlias(_))
         ));
         assert!(matches!(
-            validated.optic().get(&ambiguous_hole),
-            Err(AmbiguousAlias { .. })
+            validated.optic().project(&ambiguous_hole),
+            Err(ProjectError::AmbiguousAlias(_))
         ));
         assert!(matches!(
             validated.put(&ambiguous_guarded),
@@ -302,7 +320,7 @@ mod tests {
         let missing_section = map_of(vec![]);
         let seeded = validated.put(&missing_section).unwrap();
         let updated = validated.put(&live).unwrap();
-        let expected_proj = Some(validated.projection().clone());
+        let expected_proj = validated.projection().clone();
 
         assert_eq!(
             seeded,
@@ -314,25 +332,67 @@ mod tests {
                 ]),
             )])
         );
-        assert_eq!(validated.optic().get(&seeded).unwrap(), expected_proj);
-        assert_eq!(validated.optic().get(&updated).unwrap(), expected_proj);
+        assert_eq!(validated.optic().project(&seeded).unwrap(), expected_proj);
+        assert_eq!(validated.optic().project(&updated).unwrap(), expected_proj);
     }
 
     #[test]
-    fn subsumes_rejects_alias_mismatch_widening_and_unguarded_expansion() {
+    fn project_base_handles_alias_mismatch_hole_removal_and_widening() {
         let proto = test_optic(&["/userSettings"], &[], AliasMode::Protojson);
         let plain = test_optic(&["/userSettings"], &[], AliasMode::None);
-        let hole_in_broad = test_optic(
+        let with_hole = test_optic(
             &["/userSettings"],
             &["/userSettings/cache"],
             AliasMode::None,
         );
         let two_paths = test_optic(&["/userSettings", "/extra"], &[], AliasMode::None);
+        let base_val = map_of(vec![(
+            "userSettings",
+            map_of(vec![
+                ("theme", Val::String("dark".to_owned())),
+                ("cache", Val::String("stale-hole".to_owned())),
+            ]),
+        )]);
 
-        assert!(!proto.subsumes(&plain));
-        assert!(!hole_in_broad.subsumes(&plain));
-        assert!(!plain.subsumes(&two_paths));
-        assert!(two_paths.subsumes(&plain));
+        assert_eq!(
+            plain.project_base(&proto, &base_val),
+            plain.uncovered_base()
+        );
+        assert_eq!(
+            plain.project_base(&with_hole, &base_val),
+            BaseCoverage::PartialMap {
+                guarded_present: false,
+                entries: BTreeMap::from([(
+                    "userSettings".to_owned(),
+                    BaseCoverage::PartialMap {
+                        guarded_present: true,
+                        entries: BTreeMap::from([
+                            ("cache".to_owned(), BaseCoverage::Uncovered),
+                            (
+                                "theme".to_owned(),
+                                BaseCoverage::Covered(Some(Val::String("dark".to_owned()))),
+                            ),
+                        ]),
+                    },
+                )]),
+            }
+        );
+        assert_eq!(
+            two_paths.project_base(&plain, &base_val),
+            BaseCoverage::PartialMap {
+                guarded_present: false,
+                entries: BTreeMap::from([
+                    ("extra".to_owned(), BaseCoverage::Uncovered),
+                    (
+                        "userSettings".to_owned(),
+                        BaseCoverage::Covered(Some(map_of(vec![
+                            ("theme", Val::String("dark".to_owned())),
+                            ("cache", Val::String("stale-hole".to_owned())),
+                        ]))),
+                    ),
+                ]),
+            }
+        );
     }
 
     #[test]
@@ -367,11 +427,11 @@ mod tests {
         let validated = optic.validate(valid_with_star_sibling).unwrap();
         let reprojected = validated
             .optic()
-            .get(&validated.put(&live_with_hole).unwrap())
+            .project(&validated.put(&live_with_hole).unwrap())
             .unwrap();
 
         assert!(invalid_result.is_err());
-        assert_eq!(reprojected.as_ref(), Some(validated.projection()));
+        assert_eq!(&reprojected, validated.projection());
     }
 
     #[test]
@@ -388,7 +448,10 @@ mod tests {
                 ("foo_bar", Val::Int(IntVal::from_i64(2))),
             ]),
         )]);
-        let error = optic.get(&conflicted_live).unwrap_err();
+        let ProjectError::AmbiguousAlias(error) = optic.project(&conflicted_live).unwrap_err()
+        else {
+            panic!("expected AmbiguousAlias");
+        };
         assert_eq!(error.pointer, "/profiles");
         assert_eq!(error.canonical, "fooBar");
         assert_eq!(error.alias, "foo_bar");
@@ -417,9 +480,9 @@ mod tests {
         )]);
 
         let validated = optic.validate(desired).unwrap();
-        let live_proj = validated.optic().get(&live).unwrap();
+        let live_proj = validated.optic().project(&live).unwrap();
         let grafted = validated.put(&live).unwrap();
-        assert_eq!(live_proj.as_ref(), Some(validated.projection()));
+        assert_eq!(&live_proj, validated.projection());
         assert_eq!(
             grafted,
             map_of(vec![(
@@ -507,7 +570,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_collects_multiple_protojson_collisions_and_subsumes_checks_root_boundary() {
+    fn validate_collects_multiple_protojson_collisions_and_project_base_leaves_removed_hole_uncovered()
+     {
         let optic = test_optic(&[""], &["/myGroup/hole"], AliasMode::Protojson);
         let narrow = test_optic(&["/myGroup"], &[], AliasMode::Protojson);
         let bad_desired = map_of(vec![
@@ -520,10 +584,32 @@ mod tests {
                 map_of(vec![("threeFour", Val::Null), ("three_four", Val::Null)]),
             ),
         ]);
+        let base = map_of(vec![(
+            "myGroup",
+            map_of(vec![("keep", Val::Bool(true)), ("hole", Val::Null)]),
+        )]);
 
         let violations = optic.clone().validate(bad_desired).unwrap_err();
         assert_eq!(violations.len(), 2);
-        assert!(!optic.subsumes(&narrow));
+        assert_eq!(
+            narrow.project_base(&optic, &base),
+            BaseCoverage::PartialMap {
+                guarded_present: false,
+                entries: BTreeMap::from([(
+                    "myGroup".to_owned(),
+                    BaseCoverage::PartialMap {
+                        guarded_present: true,
+                        entries: BTreeMap::from([
+                            ("hole".to_owned(), BaseCoverage::Uncovered),
+                            (
+                                "keep".to_owned(),
+                                BaseCoverage::Covered(Some(Val::Bool(true)))
+                            ),
+                        ]),
+                    },
+                )]),
+            }
+        );
     }
 
     #[test]
@@ -561,8 +647,8 @@ mod tests {
         assert_eq!(applied, expected);
         assert_eq!(reset, expected);
         assert_eq!(
-            validated.optic().get(&applied).unwrap().as_ref(),
-            Some(validated.projection())
+            validated.optic().project(&applied).unwrap(),
+            *validated.projection()
         );
     }
 
@@ -590,14 +676,14 @@ mod tests {
 
         assert!(colliding.is_err());
         assert_eq!(
-            optic.get(&snake_live).unwrap(),
-            optic.get(&desired).unwrap()
+            optic.project(&snake_live).unwrap(),
+            optic.project(&desired).unwrap()
         );
-        assert!(optic.get(&colliding_live).is_err());
+        assert!(optic.project(&colliding_live).is_err());
     }
 
     #[test]
-    fn protojson_subsumption_preserves_projection_homomorphism() {
+    fn protojson_project_base_canonicalizes_and_strips_narrow_holes() {
         let broad = test_optic(&[""], &["/myGroup/secret"], AliasMode::Protojson);
         let narrow = test_optic(&["/my_group"], &["/my_group/secret"], AliasMode::Protojson);
         let tree = map_of(vec![(
@@ -607,10 +693,20 @@ mod tests {
                 ("secret", Val::String("x".to_owned())),
             ]),
         )]);
-        let broad_proj = broad.get(&tree).unwrap().unwrap();
+        let broad_proj = broad.project(&tree).unwrap();
+        let expected_narrow = narrow.project(&tree).unwrap();
 
-        assert!(broad.subsumes(&narrow));
-        assert_eq!(narrow.get(&broad_proj).unwrap(), narrow.get(&tree).unwrap());
+        assert_eq!(
+            narrow.project_base(&broad, &broad_proj),
+            BaseCoverage::PartialMap {
+                guarded_present: false,
+                entries: BTreeMap::from([(
+                    "myGroup".to_owned(),
+                    BaseCoverage::Covered(Some(map_of(vec![("a", Val::Int(IntVal::from_i64(1)))]))),
+                )]),
+            }
+        );
+        assert_eq!(narrow.project(&broad_proj).unwrap(), expected_narrow);
     }
 
     #[test]
@@ -639,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn put_for_reset_drops_array_conflict_and_get_returns_none_for_non_map() {
+    fn put_for_reset_drops_array_conflict_and_project_rejects_non_map_root() {
         let array_optic = test_optic(&[""], &["/myProfiles/*/selected"], AliasMode::Protojson);
         let array_desired = map_of(vec![(
             "myProfiles",
@@ -671,14 +767,86 @@ mod tests {
             )])
         );
         assert_eq!(
-            partial.get(&Val::Array(vec![Val::Bool(true)])).unwrap(),
-            None
+            partial.project(&Val::Array(vec![Val::Bool(true)])),
+            Err(ProjectError::NonMappingAncestor {
+                pointer: String::new(),
+            })
         );
         assert_eq!(
             test_optic(&[""], &[], AliasMode::None)
-                .get(&Val::Null)
+                .project(&Val::Null)
                 .unwrap(),
-            Some(Val::Null)
+            Val::Null
+        );
+    }
+
+    #[test]
+    fn project_reports_nested_non_mapping_routing_ancestor_and_project_base_collapses_widening() {
+        let nested = test_optic(&["/a", "/u/v/b"], &[], AliasMode::None);
+        let obstructed = map_of(vec![
+            ("a", Val::Int(IntVal::from_i64(1))),
+            ("u", map_of(vec![("v", Val::String("SECRET".to_owned()))])),
+        ]);
+        let narrow = test_optic(&["/u/a"], &[], AliasMode::None);
+        let wide = test_optic(&["/u"], &[], AliasMode::None);
+        let wide_with_hole = test_optic(&["/u"], &["/u/a"], AliasMode::None);
+        let narrow_base = map_of(vec![(
+            "u",
+            map_of(vec![("a", Val::Int(IntVal::from_i64(1)))]),
+        )]);
+
+        assert_eq!(
+            nested.project(&obstructed),
+            Err(ProjectError::NonMappingAncestor {
+                pointer: "/u/v".to_owned(),
+            })
+        );
+        assert_eq!(
+            wide.project_base(&narrow, &narrow_base),
+            BaseCoverage::PartialMap {
+                guarded_present: false,
+                entries: BTreeMap::from([(
+                    "u".to_owned(),
+                    BaseCoverage::PartialMap {
+                        guarded_present: false,
+                        entries: BTreeMap::from([(
+                            "a".to_owned(),
+                            BaseCoverage::Covered(Some(Val::Int(IntVal::from_i64(1)))),
+                        )]),
+                    },
+                )]),
+            }
+        );
+        assert_eq!(
+            wide_with_hole.project_base(&narrow, &narrow_base),
+            wide_with_hole.uncovered_base()
+        );
+    }
+
+    #[test]
+    fn project_base_degrades_removed_array_wildcard_hole_to_uncovered_keeping_siblings() {
+        let old = test_optic(&["/g", "/p"], &["/p/*/sel"], AliasMode::None);
+        let new = test_optic(&["/g", "/p"], &[], AliasMode::None);
+        let base = map_of(vec![
+            ("g", Val::Int(IntVal::from_i64(1))),
+            (
+                "p",
+                Val::Array(vec![map_of(vec![("n", Val::String("a".to_owned()))])]),
+            ),
+        ]);
+
+        assert_eq!(
+            new.project_base(&old, &base),
+            BaseCoverage::PartialMap {
+                guarded_present: false,
+                entries: BTreeMap::from([
+                    (
+                        "g".to_owned(),
+                        BaseCoverage::Covered(Some(Val::Int(IntVal::from_i64(1))))
+                    ),
+                    ("p".to_owned(), BaseCoverage::Uncovered),
+                ]),
+            }
         );
     }
 
@@ -757,39 +925,41 @@ mod tests {
             .put(live)
             .map_err(|error| TestCaseError::fail(error.to_string()))?;
         let re_projected = optic
-            .get(&grafted)
-            .map_err(|error| TestCaseError::fail(error.to_string()))?;
-        let expected = Some(validated.projection().clone());
+            .project(&grafted)
+            .map_err(|error| TestCaseError::fail(format!("{error:?}")))?;
+        let expected = validated.projection().clone();
         prop_assert_eq!(&re_projected, &expected);
         let reset = validated.put_for_reset(live);
         let reset_projected = optic
-            .get(&reset)
-            .map_err(|error| TestCaseError::fail(error.to_string()))?;
+            .project(&reset)
+            .map_err(|error| TestCaseError::fail(format!("{error:?}")))?;
         prop_assert_eq!(&reset_projected, &expected);
         Ok(grafted)
     }
 
-    fn check_subsumption_laws(
+    fn check_narrow_coverage_law(
         broad: &OwnershipOptic,
         narrow: &OwnershipOptic,
         tree: &Val,
     ) -> Result<(), TestCaseError> {
-        prop_assert!(broad.subsumes(broad));
-        prop_assert!(narrow.subsumes(narrow));
-        prop_assert!(broad.subsumes(narrow));
         let broad_projected = broad
-            .get(tree)
-            .map_err(|error| TestCaseError::fail(error.to_string()))?;
-        let narrow_of_broad = match broad_projected {
-            Some(ref value) => narrow
-                .get(value)
-                .map_err(|error| TestCaseError::fail(error.to_string()))?,
-            None => None,
-        };
+            .project(tree)
+            .map_err(|error| TestCaseError::fail(format!("{error:?}")))?;
         let narrow_direct = narrow
-            .get(tree)
-            .map_err(|error| TestCaseError::fail(error.to_string()))?;
-        prop_assert_eq!(narrow_of_broad, narrow_direct);
+            .project(tree)
+            .map_err(|error| TestCaseError::fail(format!("{error:?}")))?;
+        let Val::Map(narrow_fields) = narrow_direct else {
+            prop_assert!(false);
+            return Ok(());
+        };
+        let expected_cov = BaseCoverage::PartialMap {
+            guarded_present: false,
+            entries: narrow_fields
+                .into_iter()
+                .map(|(key, value)| (key, BaseCoverage::Covered(Some(value))))
+                .collect(),
+        };
+        prop_assert_eq!(narrow.project_base(broad, &broad_projected), expected_cov);
         Ok(())
     }
 
@@ -844,7 +1014,7 @@ mod tests {
         }
 
         #[test]
-        fn prop_subsumption_is_reflexive_and_homomorphic(
+        fn prop_project_base_narrowing_matches_direct_projection(
             star_val in arb_val(2),
             secret_val in arb_val(2),
             theme_val in arb_val(2),
@@ -866,8 +1036,8 @@ mod tests {
                 ])),
                 ("*".to_owned(), star_val),
             ]);
-            if broad.get(&Val::Map(tree.clone())).is_ok() {
-                check_subsumption_laws(&broad, &narrow, &Val::Map(tree))?;
+            if broad.project(&Val::Map(tree.clone())).is_ok() {
+                check_narrow_coverage_law(&broad, &narrow, &Val::Map(tree))?;
             }
         }
 
@@ -922,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn protojson_alias_collision_pointers_are_canonical_across_validate_get_and_put() {
+    fn protojson_alias_collision_pointers_are_canonical_across_validate_project_and_put() {
         let optic = test_optic(&["/user_settings"], &[], AliasMode::Protojson);
         let colliding = map_of(vec![(
             "user_settings",
@@ -942,7 +1112,10 @@ mod tests {
             )]),
         )]);
 
-        let get_error = optic.get(&colliding).unwrap_err();
+        let ProjectError::AmbiguousAlias(project_error) = optic.project(&colliding).unwrap_err()
+        else {
+            panic!("expected AmbiguousAlias");
+        };
         let put_error = optic
             .clone()
             .validate(clean_desired)
@@ -951,8 +1124,8 @@ mod tests {
             .unwrap_err();
         let validate_errors = optic.validate(colliding).unwrap_err();
 
-        assert_eq!(get_error.pointer, "/userSettings/nestedGroup");
-        assert_eq!(put_error.pointer, get_error.pointer);
-        assert_eq!(validate_errors[0].pointer, get_error.pointer);
+        assert_eq!(project_error.pointer, "/userSettings/nestedGroup");
+        assert_eq!(put_error.pointer, project_error.pointer);
+        assert_eq!(validate_errors[0].pointer, project_error.pointer);
     }
 }

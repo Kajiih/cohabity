@@ -423,25 +423,237 @@ fn optic_domain_narrowing_converges_cleanly() {
 }
 
 #[test]
-fn optic_domain_widening_halts_when_newly_claimed_key_differs() {
+fn optic_domain_widening_converges_absent_or_matching_keys_and_halts_on_collision() {
     let harness = Harness::new();
-    let desired = harness.write_desired("cfg.json", "{\"a\":1,\"b\":2}\n");
+    let desired = harness.write_desired("cfg.json", "{\"a\":1,\"b\":2,\"c\":3,\"m\":7}\n");
     harness.write_manifest(&json!({
         "version": 2,
         "files": [{ "relPath": "cfg.json", "stateKey": "cfg", "guardedPaths": ["/a"], "desiredSourcePath": desired }]
     }));
     harness.must_run(&[CMD_APPLY]);
-    harness.write_home_file("cfg.json", "{\"a\":1,\"b\":99}\n");
+
+    // Add newly claimed /b (absent) and /m (already matching desired) while updating /a -> converges cleanly.
+    overwrite_desired(&desired, "{\"a\":2,\"b\":3,\"c\":4,\"m\":7}\n");
+    harness.write_home_file("cfg.json", "{\"a\":1,\"m\":7,\"sibling\":\"keep\"}\n");
     harness.write_manifest(&json!({
         "version": 2,
-        "files": [{ "relPath": "cfg.json", "stateKey": "cfg", "guardedPaths": ["/a", "/b"], "desiredSourcePath": desired }]
+        "files": [{ "relPath": "cfg.json", "stateKey": "cfg", "guardedPaths": ["/a", "/b", "/m"], "desiredSourcePath": desired }]
+    }));
+    let absent_and_matching = harness.run(&[CMD_APPLY]);
+    let after_widening: JsonValue = read_json(&harness.home_path("cfg.json"));
+
+    // Add /c when /c already exists with differing value -> halts with base_covered: false at /c only.
+    overwrite_desired(&desired, "{\"a\":5,\"b\":3,\"c\":4,\"m\":7}\n");
+    harness.write_home_file(
+        "cfg.json",
+        "{\"a\":2,\"b\":3,\"c\":99,\"m\":7,\"sibling\":\"keep\"}\n",
+    );
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "cfg.json", "stateKey": "cfg", "guardedPaths": ["/a", "/b", "/c", "/m"], "desiredSourcePath": desired }]
+    }));
+    let colliding = harness.run(&[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON]);
+    let colliding_json: JsonValue = serde_json::from_str(&colliding.stdout).unwrap();
+
+    assert_eq!(absent_and_matching.exit_code, 0);
+    assert_eq!(
+        after_widening,
+        json!({"a": 2, "b": 3, "m": 7, "sibling": "keep"})
+    );
+    assert_eq!(colliding.exit_code, 1);
+    assert_eq!(
+        colliding_json["entries"][0]["condition"]["drift"]["conflicts"],
+        json!([
+            { "pointer": "/c", "base_covered": false, "desired": 4, "live": 99 }
+        ])
+    );
+}
+
+#[test]
+fn optic_cold_adoption_halts_on_existing_empty_guarded_container() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cold.json", "{\"u\":{\"a\":1}}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cold.json",
+            "stateKey": "cold",
+            "guardedPaths": ["/u"],
+            "desiredSourcePath": desired
+        }]
+    }));
+    harness.write_home_file("cold.json", "{\"u\":{}}\n");
+
+    let halted = harness.run(&[CMD_APPLY, FLAG_FORMAT, FORMAT_JSON]);
+    let halted_json: JsonValue = serde_json::from_str(&halted.stdout).unwrap();
+
+    assert_eq!(halted.exit_code, 1);
+    assert_eq!(
+        halted_json["entries"][0]["condition"]["drift"]["conflicts"],
+        json!([
+            { "pointer": "/u/a", "base_covered": false, "desired": 1 }
+        ])
+    );
+}
+
+#[test]
+fn optic_domain_widening_handles_hole_removal_container_widening_and_simultaneous_narrow_widen() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cfg.json", "{\"a\":1,\"old\":1,\"u\":{\"x\":1}}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "guardedPaths": ["/a", "/old", "/u/x"],
+            "desiredSourcePath": desired
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+
+    // Simultaneous narrow (/old dropped) + widen (/new added) + container widen (/u/x -> /u).
+    harness.write_home_file("cfg.json", "{\"a\":1,\"old\":99,\"u\":{\"x\":1}}\n");
+    overwrite_desired(&desired, "{\"a\":2,\"new\":3,\"u\":{\"x\":2,\"y\":4}}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "guardedPaths": ["/a", "/new", "/u"],
+            "runtimePaths": ["/u/hole"],
+            "desiredSourcePath": desired
+        }]
+    }));
+    let step1 = harness.run(&[CMD_APPLY]);
+
+    // Remove map runtimePath hole /u/hole while absent on disk -> converges cleanly.
+    overwrite_desired(
+        &desired,
+        "{\"a\":3,\"new\":3,\"u\":{\"x\":3,\"y\":4,\"hole\":7}}\n",
+    );
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "guardedPaths": ["/a", "/new", "/u"],
+            "desiredSourcePath": desired
+        }]
+    }));
+    let step2 = harness.run(&[CMD_APPLY]);
+    let final_live: JsonValue = read_json(&harness.home_path("cfg.json"));
+
+    assert_eq!(step1.exit_code, 0);
+    assert_eq!(step2.exit_code, 0);
+    assert_eq!(
+        final_live,
+        json!({"a": 3, "new": 3, "old": 99, "u": {"x": 3, "y": 4, "hole": 7}})
+    );
+}
+
+#[test]
+fn optic_mixed_promoted_edit_and_first_time_partial_adoption_converge_while_null_and_proto_collide()
+{
+    let harness = Harness::new();
+    let desired = harness.write_desired(
+        "mix.json",
+        "{\"a\":1,\"b\":1,\"u\":{\"k\":1},\"fooBar\":true,\"nullKey\":\"x\"}\n",
+    );
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "mix.json",
+            "stateKey": "mix",
+            "aliasMode": "protojson",
+            "guardedPaths": ["/a", "/b", "/u/k"],
+            "desiredSourcePath": desired
+        }]
+    }));
+    // Cold partial adoption with absent guarded leaves and unguarded sibling -> converges cleanly.
+    harness.write_home_file("mix.json", "{\"auth\":\"tok\"}\n");
+    let cold_partial = harness.run(&[CMD_APPLY]);
+
+    // Mixed promoted local edit (/a == desired) + upstream update (/b == base) -> converges cleanly.
+    harness.write_home_file(
+        "mix.json",
+        "{\"auth\":\"tok\",\"a\":2,\"b\":1,\"u\":{\"k\":1}}\n",
+    );
+    overwrite_desired(
+        &desired,
+        "{\"a\":2,\"b\":2,\"u\":{\"k\":1},\"fooBar\":true,\"nullKey\":\"x\"}\n",
+    );
+    let mixed = harness.run(&[CMD_APPLY]);
+
+    // Newly claimed keys with literal null and protojson alias on disk -> halt cleanly.
+    harness.write_home_file(
+        "mix.json",
+        "{\"auth\":\"tok\",\"a\":2,\"b\":2,\"u\":{\"k\":1},\"foo_bar\":false,\"nullKey\":null}\n",
+    );
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "mix.json",
+            "stateKey": "mix",
+            "aliasMode": "protojson",
+            "guardedPaths": ["/a", "/b", "/u/k", "/fooBar", "/nullKey"],
+            "desiredSourcePath": desired
+        }]
+    }));
+    let collided = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let collided_json: JsonValue = serde_json::from_str(&collided.stdout).unwrap();
+
+    assert_eq!(cold_partial.exit_code, 0);
+    assert_eq!(mixed.exit_code, 0);
+    assert_eq!(collided.exit_code, 1);
+    assert_eq!(
+        collided_json["entries"][0]["condition"]["drift"]["conflicts"],
+        json!([
+            { "pointer": "/fooBar", "base_covered": false, "desired": true, "live": false },
+            { "pointer": "/nullKey", "base_covered": false, "desired": "x", "live": null }
+        ])
+    );
+}
+
+#[test]
+fn optic_removed_array_wildcard_hole_preserves_sibling_base_and_halts_on_present_hole() {
+    let harness = Harness::new();
+    let desired = harness.write_desired(
+        "arr.json",
+        "{\"g\":1,\"p\":[{\"n\":\"a\",\"sel\":false}]}\n",
+    );
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "arr.json",
+            "stateKey": "arr",
+            "guardedPaths": ["/g", "/p"],
+            "runtimePaths": ["/p/*/sel"],
+            "desiredSourcePath": desired
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_home_file("arr.json", "{\"g\":1,\"p\":[{\"n\":\"a\",\"sel\":true}]}\n");
+    overwrite_desired(&desired, "{\"g\":2,\"p\":[{\"n\":\"a\",\"sel\":false}]}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "arr.json",
+            "stateKey": "arr",
+            "guardedPaths": ["/g", "/p"],
+            "desiredSourcePath": desired
+        }]
     }));
 
-    let widened = harness.run(&[CMD_APPLY]);
-    let live: JsonValue = read_json(&harness.home_path("cfg.json"));
+    let drifted = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let drifted_json: JsonValue = serde_json::from_str(&drifted.stdout).unwrap();
 
-    assert_eq!(widened.exit_code, 1);
-    assert_eq!(live["b"], json!(99));
+    assert_eq!(drifted.exit_code, 1);
+    assert_eq!(
+        drifted_json["entries"][0]["condition"]["drift"]["conflicts"],
+        json!([
+            { "pointer": "/p/0/sel", "base_covered": false, "desired": false, "live": true }
+        ])
+    );
 }
 
 #[test]
@@ -2464,7 +2676,77 @@ fn next_steps_replays_cleanly_under_chain_rename_and_partial_orphan_key_reuse() 
 }
 
 #[test]
-fn non_map_root_omits_live_in_conflict_and_corrupt_reset_preserves_skeleton_keys() {
+fn non_mapping_routing_ancestor_halts_without_leakage() {
+    let harness = Harness::new();
+    let secret = "nonMapSecretPayloadNeverLeak";
+    let desired = harness.write_desired(
+        "partial.json",
+        "{\"userSettings\":{\"theme\":\"dark\"},\"plugins\":{\"default\":true}}\n",
+    );
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "partial.json",
+            "stateKey": "partial",
+            "guardedPaths": ["/userSettings/theme"],
+            "desiredSourcePath": desired
+        }]
+    }));
+    harness.write_home_file("partial.json", "[1, 2, 3]\n");
+    let root_check = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let root_json: JsonValue = serde_json::from_str(&root_check.stdout).unwrap();
+
+    harness.write_home_file(
+        "partial.json",
+        &format!("{{\"keep\":true,\"userSettings\":\"{secret}\"}}\n"),
+    );
+    let nested_check = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let nested_json: JsonValue = serde_json::from_str(&nested_check.stdout).unwrap();
+
+    assert_eq!(
+        root_json["entries"][0]["condition"]["drift"],
+        json!({ "kind": "non_mapping_ancestor", "pointer": "" })
+    );
+    assert_eq!(
+        nested_json["entries"][0]["condition"]["drift"],
+        json!({ "kind": "non_mapping_ancestor", "pointer": "/userSettings" })
+    );
+    assert!(!nested_check.contains_text(secret));
+}
+
+#[test]
+fn non_mapping_routing_ancestor_reset_writes_0600_backup_and_preserves_siblings() {
+    let harness = Harness::new();
+    let desired = harness.write_desired(
+        "partial.json",
+        "{\"userSettings\":{\"theme\":\"dark\"},\"plugins\":{\"default\":true}}\n",
+    );
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "partial.json",
+            "stateKey": "partial",
+            "guardedPaths": ["/userSettings/theme"],
+            "desiredSourcePath": desired
+        }]
+    }));
+    let live_raw = "{\"keep\":true,\"userSettings\":42}\n";
+    harness.write_home_file("partial.json", live_raw);
+
+    let reset = harness.run(&[CMD_RESET, "-k", "partial"]);
+    let backup = harness.home_path(&format!("partial.json{BACKUP_SUFFIX}"));
+
+    assert_eq!(reset.exit_code, 0);
+    assert_eq!(file_identity(&backup).mode, 0o600);
+    assert_eq!(fs::read_to_string(&backup).unwrap(), live_raw);
+    assert_eq!(
+        read_json(&harness.home_path("partial.json")),
+        json!({"keep": true, "userSettings": {"theme": "dark"}})
+    );
+}
+
+#[test]
+fn corrupt_partial_target_reset_preserves_skeleton_keys() {
     let harness = Harness::new();
     let desired = harness.write_desired(
         "partial.json",
@@ -2479,16 +2761,10 @@ fn non_map_root_omits_live_in_conflict_and_corrupt_reset_preserves_skeleton_keys
             "desiredSourcePath": desired
         }]
     }));
-    harness.write_home_file("partial.json", "[1, 2, 3]\n");
-    let array_check: JsonValue =
-        serde_json::from_str(&harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]).stdout).unwrap();
-    let conflict = array_check["entries"][0]["condition"]["drift"]["conflicts"][0]
-        .as_object()
-        .unwrap();
     harness.write_home_file("partial.json", "{corrupt");
+
     let reset = harness.run(&[CMD_RESET, "-k", "partial"]);
 
-    assert!(!conflict.contains_key("live"));
     assert_eq!(reset.exit_code, 0);
     assert_eq!(
         read_json(&harness.home_path("partial.json")),

@@ -1,4 +1,4 @@
-//! Two-level `OpticNode` / `GuardedOptic` trie construction, `I2` validation, and domain subsumption.
+//! Two-level `OpticNode` / `GuardedOptic` trie construction, `I2` validation, and guarded subsumption.
 
 use std::collections::BTreeMap;
 
@@ -116,8 +116,37 @@ pub(super) fn collect_desired_errors(
     errors
 }
 
-pub(super) fn subsumes(broad: &OwnershipOptic, narrow: &OwnershipOptic) -> bool {
-    broad.alias_mode == narrow.alias_mode && node_subsumes(&broad.root, &narrow.root)
+pub(super) fn guarded_subsumes(broad: &GuardedOptic, narrow: &GuardedOptic) -> bool {
+    match (broad, narrow) {
+        (GuardedOptic::Opaque, _) => true,
+        (GuardedOptic::Array(broad_elem), GuardedOptic::Array(narrow_elem)) => {
+            guarded_subsumes(broad_elem, narrow_elem)
+        }
+        (GuardedOptic::Array(_), _) | (_, GuardedOptic::Array(_)) => false,
+        (GuardedOptic::Map(broad_children), GuardedOptic::Opaque) => {
+            broad_children.values().all(child_subsumes_opaque)
+        }
+        (GuardedOptic::Map(broad_children), GuardedOptic::Map(narrow_children)) => {
+            let narrow_covered =
+                narrow_children
+                    .iter()
+                    .all(|(key, narrow_child)| match narrow_child {
+                        GuardedChild::RuntimeHole => true,
+                        GuardedChild::Subtree(narrow_sub) => match broad_children.get(key) {
+                            None => true,
+                            Some(GuardedChild::RuntimeHole) => false,
+                            Some(GuardedChild::Subtree(broad_sub)) => {
+                                guarded_subsumes(broad_sub, narrow_sub)
+                            }
+                        },
+                    });
+            let broad_unmentioned_opaque = broad_children
+                .iter()
+                .filter(|(key, _)| !narrow_children.contains_key(*key))
+                .all(|(_, broad_child)| child_subsumes_opaque(broad_child));
+            narrow_covered && broad_unmentioned_opaque
+        }
+    }
 }
 
 fn insert_guarded_path(root: &mut OpticNode, segments: &[String], alias_mode: AliasMode) {
@@ -352,84 +381,6 @@ fn expected_container_error(article_and_kind: &str, pointer: &PointerBuilder) ->
     I2Violation {
         pointer: pointer.as_str().to_owned(),
         message: format!("expected {article_and_kind} container"),
-    }
-}
-
-fn node_subsumes(broad: &OpticNode, narrow: &OpticNode) -> bool {
-    match (broad, narrow) {
-        (OpticNode::Guarded(broad_guarded), OpticNode::Guarded(narrow_guarded)) => {
-            guarded_subsumes(broad_guarded, narrow_guarded)
-        }
-        (OpticNode::Guarded(broad_guarded), OpticNode::Routing(narrow_children)) => {
-            guarded_subsumes_routing(broad_guarded, narrow_children)
-        }
-        (OpticNode::Routing(_), OpticNode::Guarded(_)) => false,
-        (OpticNode::Routing(broad_children), OpticNode::Routing(narrow_children)) => {
-            narrow_children.iter().all(|(key, narrow_child)| {
-                broad_children
-                    .get(key)
-                    .is_some_and(|broad_child| node_subsumes(broad_child, narrow_child))
-            })
-        }
-    }
-}
-
-fn guarded_subsumes_routing(
-    broad: &GuardedOptic,
-    narrow_children: &BTreeMap<String, OpticNode>,
-) -> bool {
-    match broad {
-        GuardedOptic::Opaque => true,
-        GuardedOptic::Array(_) => false,
-        GuardedOptic::Map(broad_children) => {
-            narrow_children
-                .iter()
-                .all(|(key, narrow_child)| match broad_children.get(key) {
-                    None => true,
-                    Some(GuardedChild::RuntimeHole) => false,
-                    Some(GuardedChild::Subtree(broad_subtree)) => match narrow_child {
-                        OpticNode::Guarded(narrow_guarded) => {
-                            guarded_subsumes(broad_subtree, narrow_guarded)
-                        }
-                        OpticNode::Routing(grand_children) => {
-                            guarded_subsumes_routing(broad_subtree, grand_children)
-                        }
-                    },
-                })
-        }
-    }
-}
-
-fn guarded_subsumes(broad: &GuardedOptic, narrow: &GuardedOptic) -> bool {
-    match (broad, narrow) {
-        (GuardedOptic::Opaque, _) => true,
-        (GuardedOptic::Array(broad_elem), GuardedOptic::Array(narrow_elem)) => {
-            guarded_subsumes(broad_elem, narrow_elem)
-        }
-        (GuardedOptic::Array(_), _) | (_, GuardedOptic::Array(_)) => false,
-        (GuardedOptic::Map(broad_children), GuardedOptic::Opaque) => {
-            broad_children.values().all(child_subsumes_opaque)
-        }
-        (GuardedOptic::Map(broad_children), GuardedOptic::Map(narrow_children)) => {
-            let narrow_covered =
-                narrow_children
-                    .iter()
-                    .all(|(key, narrow_child)| match narrow_child {
-                        GuardedChild::RuntimeHole => true,
-                        GuardedChild::Subtree(narrow_sub) => match broad_children.get(key) {
-                            None => true,
-                            Some(GuardedChild::RuntimeHole) => false,
-                            Some(GuardedChild::Subtree(broad_sub)) => {
-                                guarded_subsumes(broad_sub, narrow_sub)
-                            }
-                        },
-                    });
-            let broad_unmentioned_opaque = broad_children
-                .iter()
-                .filter(|(key, _)| !narrow_children.contains_key(*key))
-                .all(|(_, broad_child)| child_subsumes_opaque(broad_child));
-            narrow_covered && broad_unmentioned_opaque
-        }
     }
 }
 

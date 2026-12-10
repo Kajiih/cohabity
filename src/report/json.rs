@@ -14,8 +14,8 @@ use crate::domain::{
 };
 use crate::locate::{HostContext, PathSource};
 use crate::plan::{
-    BaselineActionSummary, Change, Condition, ConflictEntry, Drift, EntryResult, ExecutedAction,
-    ExecutedItem, PlanCounts, PlanSummary, TargetId,
+    BaseObservation, BaselineActionSummary, Change, Condition, ConflictEntry, Drift, EntryResult,
+    ExecutedAction, ExecutedItem, PlanCounts, PlanSummary, TargetId,
 };
 
 use super::{CommandName, ExitCode, FailureView, NextStep, ReconcileView};
@@ -466,7 +466,6 @@ impl<'a> JsonPatchOp<'a> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum JsonDrift<'a> {
     Structural {
-        has_base: bool,
         conflicts: Vec<JsonConflictEntry<'a>>,
     },
     ParseError {
@@ -477,13 +476,15 @@ enum JsonDrift<'a> {
         canonical: &'a str,
         alias: &'a str,
     },
+    NonMappingAncestor {
+        pointer: &'a str,
+    },
 }
 
 impl<'a> JsonDrift<'a> {
     fn from_drift(drift: &'a Drift) -> Self {
         match drift {
             Drift::Structural(conflict) => Self::Structural {
-                has_base: conflict.has_base(),
                 conflicts: conflict
                     .as_slice()
                     .iter()
@@ -496,6 +497,7 @@ impl<'a> JsonDrift<'a> {
                 canonical: &conflict.canonical,
                 alias: &conflict.alias,
             },
+            Drift::NonMappingAncestor { pointer } => Self::NonMappingAncestor { pointer },
         }
     }
 }
@@ -503,6 +505,7 @@ impl<'a> JsonDrift<'a> {
 #[derive(Serialize)]
 struct JsonConflictEntry<'a> {
     pointer: &'a str,
+    base_covered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     base: Option<JsonVal<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -513,9 +516,15 @@ struct JsonConflictEntry<'a> {
 
 impl<'a> JsonConflictEntry<'a> {
     fn from_entry(entry: &'a ConflictEntry) -> Self {
+        let (base_covered, base) = match &entry.base {
+            BaseObservation::Uncovered => (false, None),
+            BaseObservation::Absent => (true, None),
+            BaseObservation::Present(value) => (true, Some(JsonVal(value))),
+        };
         Self {
             pointer: &entry.pointer,
-            base: entry.base.as_ref().map(JsonVal),
+            base_covered,
+            base,
             desired: entry.desired.as_ref().map(JsonVal),
             live: entry.live.as_ref().map(JsonVal),
         }
@@ -845,29 +854,55 @@ mod tests {
     }
 
     #[test]
-    fn conflict_omits_absent_sides_preserves_literal_null_and_has_base() {
-        let conflict = Conflict::from_entries(
-            false,
-            vec![ConflictEntry {
+    fn conflict_omits_absent_sides_preserves_literal_null_and_per_entry_base_covered() {
+        let conflict = Conflict::from_entries(vec![
+            ConflictEntry {
+                pointer: "/absent".to_owned(),
+                base: BaseObservation::Absent,
+                desired: Some(Val::Bool(true)),
+                live: Some(Val::Bool(false)),
+            },
+            ConflictEntry {
                 pointer: "/nullable".to_owned(),
-                base: None,
+                base: BaseObservation::Uncovered,
                 desired: Some(Val::Null),
                 live: None,
-            }],
-        );
+            },
+            ConflictEntry {
+                pointer: "/presentNull".to_owned(),
+                base: BaseObservation::Present(Val::Null),
+                desired: Some(Val::Bool(true)),
+                live: Some(Val::Bool(false)),
+            },
+        ]);
         let executed = ExecutedPlan {
             mode: ExecutionMode::Inspect,
-            items: vec![ExecutedItem {
-                target: TargetId {
-                    path: RelPath::parse("a.json").unwrap(),
-                    key: StateKey::parse("a").unwrap(),
-                    group: None,
-                    retired: false,
+            items: vec![
+                ExecutedItem {
+                    target: TargetId {
+                        path: RelPath::parse("a.json").unwrap(),
+                        key: StateKey::parse("a").unwrap(),
+                        group: None,
+                        retired: false,
+                    },
+                    condition: Condition::Drifted(Drift::Structural(conflict)),
+                    action: ExecutedAction::Blocked,
+                    result: EntryResult::NotAttempted,
                 },
-                condition: Condition::Drifted(Drift::Structural(conflict)),
-                action: ExecutedAction::Blocked,
-                result: EntryResult::NotAttempted,
-            }],
+                ExecutedItem {
+                    target: TargetId {
+                        path: RelPath::parse("b.json").unwrap(),
+                        key: StateKey::parse("b").unwrap(),
+                        group: None,
+                        retired: false,
+                    },
+                    condition: Condition::Drifted(Drift::NonMappingAncestor {
+                        pointer: "/u".to_owned(),
+                    }),
+                    action: ExecutedAction::Blocked,
+                    result: EntryResult::NotAttempted,
+                },
+            ],
         };
         let host = HostContext::default();
         let summary = executed.summary();
@@ -885,12 +920,24 @@ mod tests {
         .unwrap();
         let parsed: JsonValue = serde_json::from_str(&raw).unwrap();
         let drift = &parsed["entries"][0]["condition"]["drift"];
-        let object = drift["conflicts"][0].as_object().unwrap();
+        let obstructed_drift = &parsed["entries"][1]["condition"]["drift"];
 
         assert_eq!(parsed["outcome"], "drift");
-        assert_eq!(drift["has_base"], false);
-        assert!(!object.contains_key("base"));
-        assert_eq!(object.get("desired"), Some(&JsonValue::Null));
+        assert_eq!(
+            *drift,
+            serde_json::json!({
+                "kind": "structural",
+                "conflicts": [
+                    { "pointer": "/absent", "base_covered": true, "desired": true, "live": false },
+                    { "pointer": "/nullable", "base_covered": false, "desired": null },
+                    { "pointer": "/presentNull", "base_covered": true, "base": null, "desired": true, "live": false },
+                ],
+            })
+        );
+        assert_eq!(
+            *obstructed_drift,
+            serde_json::json!({ "kind": "non_mapping_ancestor", "pointer": "/u" })
+        );
     }
 
     #[test]

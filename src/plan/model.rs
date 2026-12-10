@@ -8,7 +8,7 @@ use crate::domain::{
     AmbiguousAlias, BaselineRecord, Diagnostic, FileMode, GroupName, ManifestFile, ObservedMode,
     RelPath, StateKey, Val,
 };
-use crate::optic::{OwnershipOptic, ValidatedDesired};
+use crate::optic::{OwnershipOptic, ProjectError, ValidatedDesired};
 
 use super::reconcile::Conflict;
 
@@ -118,7 +118,7 @@ pub enum Change {
         /// Desired file mode.
         to: FileMode,
     },
-    /// Clean regular file matching its compatible baseline while `desired` changed.
+    /// Clean regular file whose guarded pointers converge cleanly to `desired`.
     Update(Patch),
     /// Retired whole-file regular target still matching its baseline.
     Unlink,
@@ -135,6 +135,11 @@ pub enum Drift {
     ParseError(String),
     /// Live file has colliding `protojson` aliases in a guarded path or runtime hole.
     AmbiguousAlias(AmbiguousAlias),
+    /// An unowned routing ancestor held a non-mapping value on disk (payload withheld).
+    NonMappingAncestor {
+        /// Canonical RFC 6901 pointer to the non-mapping ancestor (`""` for document root).
+        pointer: String,
+    },
 }
 
 /// Command-free classification of one target on disk.
@@ -708,9 +713,9 @@ pub(super) struct ClassifiedOutcome {
     pub(super) action: PlanAction,
 }
 
-/// Projects a decoded live document through `optic` or converts parse/alias failures into [`Drift`].
+/// Projects a decoded live document through `optic` or converts parse/projection errors into [`Drift`].
 pub(super) enum LiveProjection {
-    Ready { tree: Val, projection: Option<Val> },
+    Ready { tree: Val, projection: Val },
     Drifted { drift: Drift, tree: Option<Val> },
 }
 
@@ -724,13 +729,17 @@ pub(super) fn project_live_doc(doc: Result<Val, String>, optic: &OwnershipOptic)
             };
         }
     };
-    match optic.get(&live_tree) {
+    match optic.project(&live_tree) {
         Ok(projection) => LiveProjection::Ready {
             tree: live_tree,
             projection,
         },
-        Err(alias_conflict) => LiveProjection::Drifted {
+        Err(ProjectError::AmbiguousAlias(alias_conflict)) => LiveProjection::Drifted {
             drift: Drift::AmbiguousAlias(alias_conflict),
+            tree: Some(live_tree),
+        },
+        Err(ProjectError::NonMappingAncestor { pointer }) => LiveProjection::Drifted {
+            drift: Drift::NonMappingAncestor { pointer },
             tree: Some(live_tree),
         },
     }

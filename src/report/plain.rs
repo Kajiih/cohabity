@@ -7,8 +7,8 @@ use crate::analysis::{Discovery, DiscoveryOutcome, HostState, Validation};
 use crate::diff::PatchOp;
 use crate::domain::{Diagnostic, GroupName, Val};
 use crate::plan::{
-    BaselineActionSummary, Change, Condition, ConflictEntry, Drift, DropReason, EntryResult,
-    ExecutedAction, ExecutedItem, ExecutedPlan, Verdict,
+    BaseObservation, BaselineActionSummary, Change, Condition, ConflictEntry, Drift, DropReason,
+    EntryResult, ExecutedAction, ExecutedItem, ExecutedPlan, Verdict,
 };
 
 use super::{FailureView, NextStep, ReconcileView, Verb, Verbosity};
@@ -394,21 +394,28 @@ fn append_drift_detail(out: &mut String, drift: &Drift, retired: bool) {
                 escape_control_chars(&alias.alias)
             );
         }
+        Drift::NonMappingAncestor { pointer } => {
+            let location = display_pointer(pointer);
+            let _ = writeln!(
+                out,
+                "  ! non-mapping ancestor at {location}: expected a mapping container on disk"
+            );
+        }
         Drift::Structural(conflict) => {
             for entry in conflict.as_slice() {
-                append_conflict_line(out, entry, conflict.has_base(), retired);
+                append_conflict_line(out, entry, retired);
             }
         }
     }
 }
 
-fn append_conflict_line(out: &mut String, entry: &ConflictEntry, has_base: bool, retired: bool) {
+fn append_conflict_line(out: &mut String, entry: &ConflictEntry, retired: bool) {
     let pointer = display_pointer(&entry.pointer);
-    let (base, desired, live) = (
-        entry.base.as_ref(),
-        entry.desired.as_ref(),
-        entry.live.as_ref(),
-    );
+    let base = match &entry.base {
+        BaseObservation::Present(value) => Some(value),
+        BaseObservation::Absent | BaseObservation::Uncovered => None,
+    };
+    let (desired, live) = (entry.desired.as_ref(), entry.live.as_ref());
     let marker = match (base, desired, live) {
         (None, None, Some(_)) => '+',
         (Some(_), _, None) | (_, Some(_), None) => '-',
@@ -427,7 +434,7 @@ fn append_conflict_line(out: &mut String, entry: &ConflictEntry, has_base: bool,
         sides.push(format!("live {}", format_preview(live_val)));
     }
     let mut notes = Vec::new();
-    if has_base && base.is_none() && desired.is_some() {
+    if entry.base == BaseObservation::Absent && desired.is_some() {
         notes.push("absent in base");
     }
     if !retired && base.is_some() && desired.is_none() {
@@ -717,15 +724,12 @@ mod tests {
             create_action(),
             EntryResult::NotAttempted,
         );
-        let conflict = Conflict::from_entries(
-            true,
-            vec![ConflictEntry {
-                pointer: "/theme".to_owned(),
-                base: Some(Val::String("base".to_owned())),
-                desired: Some(Val::String("dark".to_owned())),
-                live: Some(Val::String("x".repeat(120))),
-            }],
-        );
+        let conflict = Conflict::from_entries(vec![ConflictEntry {
+            pointer: "/theme".to_owned(),
+            base: BaseObservation::Present(Val::String("base".to_owned())),
+            desired: Some(Val::String("dark".to_owned())),
+            live: Some(Val::String("x".repeat(120))),
+        }]);
         let drifted = make_item(
             "app.json",
             "app",
@@ -815,15 +819,12 @@ mod tests {
 
     #[test]
     fn reset_dry_run_displays_conflict_details_while_applied_reset_uses_past_tense() {
-        let conflict = Conflict::from_entries(
-            false,
-            vec![ConflictEntry {
-                pointer: "/k".to_owned(),
-                base: None,
-                desired: Some(Val::Bool(true)),
-                live: Some(Val::Bool(false)),
-            }],
-        );
+        let conflict = Conflict::from_entries(vec![ConflictEntry {
+            pointer: "/k".to_owned(),
+            base: BaseObservation::Uncovered,
+            desired: Some(Val::Bool(true)),
+            live: Some(Val::Bool(false)),
+        }]);
         let action = ExecutedAction::Target {
             kind: TargetOpKind::ReplaceRegular,
             backup: true,
@@ -942,15 +943,12 @@ mod tests {
 
     #[test]
     fn plain_marks_absent_in_base_and_diff_verbose_shows_baseline_housekeeping() {
-        let conflict = Conflict::from_entries(
-            true,
-            vec![ConflictEntry {
-                pointer: "/sub".to_owned(),
-                base: None,
-                desired: Some(Val::Map(std::collections::BTreeMap::new())),
-                live: Some(Val::Map(std::collections::BTreeMap::new())),
-            }],
-        );
+        let conflict = Conflict::from_entries(vec![ConflictEntry {
+            pointer: "/sub".to_owned(),
+            base: BaseObservation::Absent,
+            desired: Some(Val::Map(std::collections::BTreeMap::new())),
+            live: Some(Val::Map(std::collections::BTreeMap::new())),
+        }]);
         let drifted = make_item(
             "a.json",
             "a",
@@ -998,15 +996,12 @@ mod tests {
             )),
             EntryResult::NotAttempted,
         );
-        let conflict = Conflict::from_entries(
-            true,
-            vec![ConflictEntry {
-                pointer: "/added".to_owned(),
-                base: None,
-                desired: Some(Val::Bool(true)),
-                live: None,
-            }],
-        );
+        let conflict = Conflict::from_entries(vec![ConflictEntry {
+            pointer: "/added".to_owned(),
+            base: BaseObservation::Absent,
+            desired: Some(Val::Bool(true)),
+            live: None,
+        }]);
         let missing_item = make_item(
             "miss.json",
             "miss",
@@ -1037,5 +1032,45 @@ mod tests {
         assert!(diff_text.contains("old.json: retire partial orphan\n"));
         assert!(diff_text.contains("  - /added: desired true (absent in base, missing on disk)\n"));
         assert_eq!(format_preview(&nested_temporal), "[2026-11-30]");
+    }
+
+    #[test]
+    fn plain_renders_uncovered_conflict_without_base_note_and_non_mapping_ancestor() {
+        let uncovered_item = make_item(
+            "widen.json",
+            "widen",
+            Condition::Drifted(Drift::Structural(Conflict::from_entries(vec![
+                ConflictEntry {
+                    pointer: "/newKey".to_owned(),
+                    base: BaseObservation::Uncovered,
+                    desired: Some(Val::Bool(true)),
+                    live: Some(Val::Bool(false)),
+                },
+            ]))),
+            ExecutedAction::Blocked,
+            EntryResult::NotAttempted,
+        );
+        let obstructed_item = make_item(
+            "obstructed.json",
+            "obstructed",
+            Condition::Drifted(Drift::NonMappingAncestor {
+                pointer: "/u".to_owned(),
+            }),
+            ExecutedAction::Blocked,
+            EntryResult::NotAttempted,
+        );
+
+        let rendered = render(
+            Verb::Check,
+            ExecutionMode::Inspect,
+            vec![uncovered_item, obstructed_item],
+            &[],
+            Verbosity::Normal,
+        );
+        assert!(rendered.contains("  ~ /newKey: desired true, live false\n"));
+        assert!(
+            rendered
+                .contains("  ! non-mapping ancestor at /u: expected a mapping container on disk\n")
+        );
     }
 }

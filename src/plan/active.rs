@@ -1,15 +1,14 @@
 //! Active manifest target 3-way reconciliation into semantic [`PlanItem`]s.
 
 use crate::analysis::{BaselineIndex, Policy};
-use crate::diff::diff_patch;
-use crate::domain::{AliasMode, BaselineRecord, ManifestFile, ObservedMode, Val};
-use crate::optic::{OwnershipOptic, ValidatedDesired};
+use crate::domain::{BaselineRecord, ManifestFile, ObservedMode, Val};
+use crate::optic::{BaseCoverage, OwnershipOptic, ValidatedDesired};
 
 use super::model::{
     ActiveLiveState, ActiveTargetInput, BaselineAction, Change, ClassifiedOutcome, Condition,
     Drift, LiveProjection, PlanAction, PlanItem, TargetAction, TargetId, project_live_doc,
 };
-use super::reconcile::diff_active_conflict;
+use super::reconcile::reconcile_active;
 
 /// Evaluates selected active manifest entries into command-free semantic [`PlanItem`]s.
 pub(super) fn evaluate_active_targets(
@@ -97,7 +96,6 @@ fn evaluate_regular(
 ) -> ClassifiedOutcome {
     let optic = validated.optic();
     let desired_projection = validated.projection();
-    let compatible_base = compatible_base_projection(existing_baseline, file, optic);
 
     let (live_tree, live_projection) = match project_live_doc(doc, optic) {
         LiveProjection::Ready { tree, projection } => (tree, projection),
@@ -113,54 +111,49 @@ fn evaluate_regular(
         }
     };
 
-    if live_projection.as_ref() == Some(desired_projection) {
+    if live_projection == *desired_projection {
         return converged_regular_outcome(file, desired_projection, existing_baseline, mode);
     }
 
-    if let Some(ref projected_live) = live_projection
-        && compatible_base.as_ref() == Some(projected_live)
-    {
-        let grafted = match validated.put(&live_tree) {
-            Ok(tree) => tree,
-            Err(alias_conflict) => {
-                return drift_outcome(
-                    policy,
-                    file,
-                    validated,
-                    Drift::AmbiguousAlias(alias_conflict),
-                    Some(&live_tree),
-                    existing_baseline,
-                );
-            }
-        };
-        let baseline = build_baseline_update(file, desired_projection.clone(), existing_baseline);
-        let patch = diff_patch(projected_live, desired_projection);
-        return ClassifiedOutcome {
-            condition: Condition::Pending(Change::Update(patch)),
-            action: PlanAction::Target {
-                op: TargetAction::ReplaceRegular {
-                    tree: grafted,
-                    mode: file.mode,
-                    backup: false,
+    let base_coverage = build_base_coverage(existing_baseline, file, optic);
+    match reconcile_active(&base_coverage, desired_projection, &live_projection) {
+        Ok(patch) => {
+            let grafted = match validated.put(&live_tree) {
+                Ok(tree) => tree,
+                Err(alias_conflict) => {
+                    return drift_outcome(
+                        policy,
+                        file,
+                        validated,
+                        Drift::AmbiguousAlias(alias_conflict),
+                        Some(&live_tree),
+                        existing_baseline,
+                    );
+                }
+            };
+            let baseline =
+                build_baseline_update(file, desired_projection.clone(), existing_baseline);
+            ClassifiedOutcome {
+                condition: Condition::Pending(Change::Update(patch)),
+                action: PlanAction::Target {
+                    op: TargetAction::ReplaceRegular {
+                        tree: grafted,
+                        mode: file.mode,
+                        backup: false,
+                    },
+                    baseline: Some(baseline),
                 },
-                baseline: Some(baseline),
-            },
-        };
+            }
+        }
+        Err(conflict) => drift_outcome(
+            policy,
+            file,
+            validated,
+            Drift::Structural(conflict),
+            Some(&live_tree),
+            existing_baseline,
+        ),
     }
-
-    let conflict = diff_active_conflict(
-        compatible_base.as_ref(),
-        desired_projection,
-        live_projection.as_ref(),
-    );
-    drift_outcome(
-        policy,
-        file,
-        validated,
-        Drift::Structural(conflict),
-        Some(&live_tree),
-        existing_baseline,
-    )
 }
 
 fn converged_regular_outcome(
@@ -246,32 +239,22 @@ fn build_baseline_update(
     BaselineAction::upsert_or_migrate(record, remove)
 }
 
-fn compatible_base_projection(
+fn build_base_coverage(
     existing_baseline: Option<&BaselineRecord>,
     file: &ManifestFile,
     target_optic: &OwnershipOptic,
-) -> Option<Val> {
-    let base_record = existing_baseline?;
+) -> BaseCoverage {
+    let Some(base_record) = existing_baseline else {
+        return target_optic.uncovered_base();
+    };
     if base_record.format != file.format {
-        return None;
+        return target_optic.uncovered_base();
     }
     if base_record.domain == file.domain {
-        return match file.domain.alias_mode() {
-            AliasMode::None => Some(base_record.base_projection.clone()),
-            AliasMode::Protojson => target_optic
-                .get(&base_record.base_projection)
-                .ok()
-                .flatten(),
-        };
+        return target_optic.project_base(target_optic, &base_record.base_projection);
     }
     let base_optic = OwnershipOptic::from_domain(&base_record.domain);
-    if !base_optic.subsumes(target_optic) {
-        return None;
-    }
-    target_optic
-        .get(&base_record.base_projection)
-        .ok()
-        .flatten()
+    target_optic.project_base(&base_optic, &base_record.base_projection)
 }
 
 fn baseline_needs_write(
@@ -470,7 +453,7 @@ mod tests {
             group: Some(GroupName::parse("editors").unwrap()),
             format: ConfigFormat::Json,
             domain,
-            base_projection: optic.get(&base_tree).unwrap().unwrap(),
+            base_projection: optic.project(&base_tree).unwrap(),
         };
         let desired = map_of(vec![
             (
@@ -665,5 +648,56 @@ mod tests {
         assert_eq!(plan.summary().verdict, Verdict::Housekeeping);
         assert_eq!(plan.items[0].condition, Condition::Converged);
         assert!(matches!(plan.items[0].action, PlanAction::Baseline(_)));
+    }
+
+    #[test]
+    fn non_mapping_routing_ancestor_halts_and_resets_preserving_siblings() {
+        let domain = make_domain(&["/a", "/u/b"], &[], AliasMode::None);
+        let manifest = manifest_with_entry(CONFIG_PATH, "0600", true, domain, None);
+        let desired = map_of(vec![
+            ("a", Val::Int(IntVal::from_i64(1))),
+            ("u", map_of(vec![("b", Val::Int(IntVal::from_i64(2)))])),
+        ]);
+        let live = ActiveLiveState::Regular {
+            mode: ObservedMode::from_raw(0o600),
+            doc: Ok(map_of(vec![
+                ("a", Val::Int(IntVal::from_i64(1))),
+                ("keep", Val::String("sibling".to_owned())),
+                ("u", Val::String("SECRET".to_owned())),
+            ])),
+        };
+
+        let blocked = plan_single(
+            &manifest,
+            Policy::Converge,
+            desired.clone(),
+            live.clone(),
+            Vec::new(),
+        );
+        let forced = plan_single(&manifest, Policy::Force, desired, live, Vec::new());
+
+        assert_eq!(
+            blocked.items[0].condition,
+            Condition::Drifted(Drift::NonMappingAncestor {
+                pointer: "/u".to_owned(),
+            })
+        );
+        assert!(!blocked.is_committable());
+        assert!(forced.items[0].action.needs_backup());
+        let PlanAction::Target {
+            op: TargetAction::ReplaceRegular { tree, .. },
+            ..
+        } = &forced.items[0].action
+        else {
+            panic!("expected ReplaceRegular");
+        };
+        assert_eq!(
+            tree,
+            &map_of(vec![
+                ("a", Val::Int(IntVal::from_i64(1))),
+                ("keep", Val::String("sibling".to_owned())),
+                ("u", map_of(vec![("b", Val::Int(IntVal::from_i64(2)))])),
+            ])
+        );
     }
 }
