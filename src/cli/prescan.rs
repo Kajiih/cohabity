@@ -169,14 +169,14 @@ mod tests {
         let json_args =
             [BIN, CMD_STATUS, "--format=json", "--", "--format=plain"].map(OsString::from);
         let plain_args =
-            [BIN, FLAG_FORMAT, "json", "info", FLAG_FORMAT, "plain"].map(OsString::from);
+            [BIN, FLAG_FORMAT, "json", "validate", FLAG_FORMAT, "plain"].map(OsString::from);
 
         let first = prescan_args(&json_args);
         let second = prescan_args(&plain_args);
         assert_eq!(first.format, OutputFormat::Json);
         assert_eq!(first.command, Some(CommandName::Reconcile(Verb::Status)));
         assert_eq!(second.format, OutputFormat::Plain);
-        assert_eq!(second.command, Some(CommandName::Info));
+        assert_eq!(second.command, Some(CommandName::Validate));
     }
 
     #[test]

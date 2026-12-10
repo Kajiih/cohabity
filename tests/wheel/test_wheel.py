@@ -176,7 +176,7 @@ def test_wheel_end_to_end_reconciliation_parity(
     native_runner: NativeRunner,
     tmp_path: pathlib.Path,
 ) -> None:
-    """Verify full diff/apply/check/status/reset parity across wheel and binary."""
+    """Verify full validate/info/diff/apply/check/status/reset parity across wheel and binary."""
     wheel_transcript = _run_reconciliation_lifecycle(
         [str(installed_venv.executable("cohabity"))],
         installed_venv,
@@ -187,7 +187,7 @@ def test_wheel_end_to_end_reconciliation_parity(
         installed_venv,
         tmp_path / "native_case",
     )
-    assert wheel_transcript["exit_codes"] == [0, 3, 0, 1, 0, 0]
+    assert wheel_transcript["exit_codes"] == [0, 0, 3, 0, 1, 0, 0]
     assert wheel_transcript == native_transcript
 
 
@@ -407,7 +407,7 @@ def _run_reconciliation_lifecycle(
     venv: Venv,
     case_dir: pathlib.Path,
 ) -> dict[str, object]:
-    """Execute apply, drifted JSON check/status, and reset, returning a normalized transcript."""
+    """Execute validate, info, diff, apply, drifted JSON check/status, and reset, returning a normalized transcript."""
     home_dir, manifest_path, state_dir = _setup_reconciliation_fixture(case_dir)
     host_flags = [
         "--home",
@@ -420,6 +420,7 @@ def _run_reconciliation_lifecycle(
     clean_env = _isolated_subprocess_env(venv.env)
     outcomes: dict[str, subprocess.CompletedProcess[str]] = {}
     order = (
+        ("validate", [*executable, "validate", "--manifest", str(manifest_path), "--format", "json"]),
         ("info", [*executable, "info", *host_flags, "--format", "json"]),
         ("diff", [*executable, "diff", *host_flags]),
         ("apply", [*executable, "apply", *host_flags]),
@@ -446,6 +447,7 @@ def _run_reconciliation_lifecycle(
     return {
         "exit_codes": [outcomes[name].returncode for name, _ in order],
         "stderrs": [outcomes[name].stderr for name, _ in order],
+        "validate_json": _normalize_json_paths(outcomes["validate"].stdout, case_dir),
         "info_json": _normalize_json_paths(outcomes["info"].stdout, case_dir),
         "diff_stdout": outcomes["diff"].stdout,
         "apply_stdout": outcomes["apply"].stdout,

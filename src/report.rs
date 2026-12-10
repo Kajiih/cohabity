@@ -9,12 +9,13 @@ mod plain;
 
 pub use self::io::{StreamTarget, write_stream};
 
-use crate::analysis::{Discovery, HostState};
+use crate::analysis::{Discovery, HostState, Validation};
 use crate::domain::{Diagnostic, DiagnosticCode, DiagnosticSubject, Scope};
 use crate::locate::HostContext;
 use crate::plan::{ExecutedPlan, Verdict};
 
 const CMD_INFO: &str = "info";
+const CMD_VALIDATE: &str = "validate";
 
 /// The complete set of process exit codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -133,17 +134,20 @@ pub enum CommandName {
     Reconcile(Verb),
     /// Strictly `O(1)` host discovery (`info`).
     Info,
+    /// Offline manifest and desired-source validation (`validate`).
+    Validate,
 }
 
 impl CommandName {
     /// Canonical list of every top-level CLI subcommand.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Reconcile(Verb::Status),
         Self::Reconcile(Verb::Diff),
         Self::Reconcile(Verb::Check),
         Self::Reconcile(Verb::Apply),
         Self::Reconcile(Verb::Reset),
         Self::Info,
+        Self::Validate,
     ];
 
     /// Parses a canonical lowercase CLI subcommand token.
@@ -160,6 +164,7 @@ impl CommandName {
         match self {
             Self::Reconcile(verb) => verb.as_str(),
             Self::Info => CMD_INFO,
+            Self::Validate => CMD_VALIDATE,
         }
     }
 }
@@ -281,6 +286,35 @@ pub fn emit_discovery(
     }
 }
 
+/// Emits an offline `validate` report, preserving the planned [`ExitCode`] on `BrokenPipe`.
+#[must_use]
+pub fn emit_validation(
+    host: &HostContext,
+    validation: &Validation,
+    format: OutputFormat,
+    verbosity: Verbosity,
+) -> ExitCode {
+    let planned_exit = validation_exit_code(validation);
+    match format {
+        OutputFormat::Plain => {
+            if planned_exit == ExitCode::Clean {
+                let rendered = plain::render_validation_ok(validation, verbosity);
+                write_stream(StreamTarget::Stdout, &rendered, planned_exit)
+            } else {
+                let rendered = plain::render_diagnostics(&validation.diagnostics);
+                write_stream(StreamTarget::Stderr, &rendered, planned_exit)
+            }
+        }
+        OutputFormat::Json => emit_json_or_fail(
+            json::render_validation(host, validation, planned_exit),
+            planned_exit,
+            Some(CommandName::Validate),
+            host,
+            None,
+        ),
+    }
+}
+
 /// Emits a fatal, usage, or interrupted failure (plain on stderr, JSON v2 on stdout).
 #[must_use]
 pub fn emit_failure(view: &FailureView<'_>, format: OutputFormat) -> ExitCode {
@@ -306,6 +340,14 @@ const fn discovery_exit_code(host_state: HostState) -> ExitCode {
         HostState::Configured | HostState::Uninitialized | HostState::OrphanedState => {
             ExitCode::Clean
         }
+    }
+}
+
+const fn validation_exit_code(validation: &Validation) -> ExitCode {
+    if validation.diagnostics.is_empty() {
+        ExitCode::Clean
+    } else {
+        ExitCode::Fatal
     }
 }
 
@@ -353,15 +395,23 @@ mod tests {
     }
 
     #[test]
-    fn failure_exit_code_distinguishes_interrupted_from_fatal() {
+    fn failure_and_validation_exit_codes_distinguish_interrupted_from_fatal() {
         let interrupted = [Diagnostic::interrupted(DiagnosticSubject::Invocation)];
         let io_error = [Diagnostic::new(
             DiagnosticCode::Io,
             DiagnosticSubject::Invocation,
             "io failed",
         )];
+        let clean_validation = Validation {
+            target_count: 1,
+            groups: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let invalid_validation = Validation::unreadable(io_error[0].clone());
 
         assert_eq!(ExitCode::for_failure(&interrupted), ExitCode::Interrupted);
         assert_eq!(ExitCode::for_failure(&io_error), ExitCode::Fatal);
+        assert_eq!(validation_exit_code(&clean_validation), ExitCode::Clean);
+        assert_eq!(validation_exit_code(&invalid_validation), ExitCode::Fatal);
     }
 }

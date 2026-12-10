@@ -153,6 +153,40 @@ pub fn resolve_manifest(
     Ok(manifest_under(&base))
 }
 
+/// Resolves the manifest for offline commands without a verified home directory: explicit
+/// override, `COHABITY_MANIFEST`, `$XDG_CONFIG_HOME/cohabity/manifest.json`, then
+/// `$HOME/.config/cohabity/manifest.json`.
+pub fn resolve_offline_manifest(
+    cli: Option<&Path>,
+    env: &EnvSnapshot,
+) -> Result<Resolved<PathBuf>, Diagnostic> {
+    if let Some(explicit) = explicit_manifest(cli, env)? {
+        return Ok(explicit);
+    }
+    if let Some(xdg) = &env.xdg_config_home {
+        return Ok(manifest_under(&Resolved::new(
+            xdg.clone(),
+            PathSource::XdgDefault,
+        )));
+    }
+    let Some(raw_home) = env.home.as_deref() else {
+        return Err(location_error(
+            DiagnosticSubject::Manifest,
+            "cannot locate the manifest: provide an explicit manifest path or set `COHABITY_MANIFEST`, `XDG_CONFIG_HOME`, or `HOME`",
+        ));
+    };
+    let home = AbsDir::parse(raw_home).map_err(|error| {
+        location_error(
+            DiagnosticSubject::Manifest,
+            format!("cannot locate the manifest from `HOME`: {error}"),
+        )
+    })?;
+    Ok(manifest_under(&Resolved::new(
+        home.join_literal(DEFAULT_CONFIG_REL),
+        PathSource::HomeDefault,
+    )))
+}
+
 /// Resolves an explicit CLI `<stateDir>` override against `home`, failing with `Location`.
 pub fn resolve_explicit_state_dir(
     cli: &Path,
@@ -305,6 +339,53 @@ mod tests {
     }
 
     #[test]
+    fn offline_manifest_validates_and_normalizes_home_like_host_commands() {
+        let empty = EnvSnapshot::default();
+        let relative_home = EnvSnapshot::from_vars(Some("rel/home".into()), None, None, None);
+        let unnormalized = EnvSnapshot::from_vars(Some("/tmp/x/../alice".into()), None, None, None);
+        let bad_home_error = resolve_offline_manifest(None, &relative_home).unwrap_err();
+
+        assert_eq!(
+            resolve_offline_manifest(None, &empty).unwrap_err().code,
+            DiagnosticCode::Location
+        );
+        assert_eq!(bad_home_error.code, DiagnosticCode::Location);
+        assert_eq!(bad_home_error.subject, DiagnosticSubject::Manifest);
+        assert_eq!(
+            resolve_offline_manifest(None, &unnormalized).unwrap().value,
+            PathBuf::from("/tmp/alice/.config/cohabity/manifest.json")
+        );
+    }
+
+    #[test]
+    fn offline_manifest_precedence_ignores_invalid_home_when_overridden() {
+        let with_env = EnvSnapshot::from_vars(
+            Some("rel/home".into()),
+            Some("/etc/cohabity.json".into()),
+            Some("/tmp/xdg-cfg".into()),
+            None,
+        );
+        let with_xdg = EnvSnapshot::from_vars(
+            Some("rel/home".into()),
+            None,
+            Some("/tmp/xdg-cfg".into()),
+            None,
+        );
+
+        let from_cli = resolve_offline_manifest(Some(Path::new("/cli.json")), &with_env).unwrap();
+        let from_env = resolve_offline_manifest(None, &with_env).unwrap();
+        let from_xdg = resolve_offline_manifest(None, &with_xdg).unwrap();
+
+        assert_eq!(from_cli.source, PathSource::CliFlag);
+        assert_eq!(from_env.source, PathSource::EnvVar);
+        assert_eq!(from_xdg.source, PathSource::XdgDefault);
+        assert_eq!(
+            from_xdg.value,
+            PathBuf::from("/tmp/xdg-cfg/cohabity/manifest.json")
+        );
+    }
+
+    #[test]
     fn explicit_manifest_rejects_empty_and_nul_paths() {
         let env = ambient_env();
         let home = resolve_home(None, &env).unwrap();
@@ -316,7 +397,7 @@ mod tests {
             DiagnosticCode::Location
         );
         assert_eq!(
-            resolve_manifest(Some(Path::new("/tmp/bad\0.json")), &home, &env)
+            resolve_offline_manifest(Some(Path::new("/tmp/bad\0.json")), &env)
                 .unwrap_err()
                 .code,
             DiagnosticCode::Location

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use crate::analysis::{Discovery, DiscoveryOutcome, HostState};
+use crate::analysis::{Discovery, DiscoveryOutcome, HostState, Validation};
 use crate::diff::{ConflictEntry, PatchOp};
 use crate::domain::{Diagnostic, GroupName, Val};
 use crate::plan::{
@@ -87,6 +87,18 @@ pub fn render_discovery_ok(discovery: &Discovery, verbosity: Verbosity) -> Strin
         let _ = writeln!(out, "groups: {joined}");
     }
     out
+}
+
+/// Formats successful `cohabity validate` output for stdout.
+#[must_use]
+pub fn render_validation_ok(validation: &Validation, verbosity: Verbosity) -> String {
+    if verbosity == Verbosity::Quiet {
+        return String::new();
+    }
+    match validation.target_count {
+        1 => "Manifest valid (1 target).\n".to_owned(),
+        count => format!("Manifest valid ({count} targets).\n"),
+    }
 }
 
 /// Formats structured diagnostics consistently as `error[<code>]: <message>` (with optional pointer).

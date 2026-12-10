@@ -1,5 +1,6 @@
 //! Black-box v2 contract conformance and adversarial test suite for the `cohabity` CLI.
 
+use std::collections::BTreeSet;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
@@ -8,10 +9,10 @@ use std::process::Command;
 use serde_json::{Value as JsonValue, json};
 
 use self::support::{
-    BACKUP_SUFFIX, CMD_APPLY, CMD_CHECK, CMD_DIFF, CMD_INFO, CMD_RESET, CMD_STATUS, COHABITY_BIN,
-    FLAG_ALL, FLAG_DRY_RUN, FLAG_FORMAT, FORMAT_JSON, FileIdentity, Harness, NIX_PREFIX,
-    REASON_PARSE_ERROR, dir_mode, file_identity, has_temp_prefix, overwrite_desired, read_json,
-    run_contended_flock_sigint, run_parallel_applies, set_past_mtime, setup_ab_pair,
+    BACKUP_SUFFIX, CMD_APPLY, CMD_CHECK, CMD_DIFF, CMD_INFO, CMD_RESET, CMD_STATUS, CMD_VALIDATE,
+    COHABITY_BIN, FLAG_ALL, FLAG_DRY_RUN, FLAG_FORMAT, FORMAT_JSON, FileIdentity, Harness,
+    NIX_PREFIX, REASON_PARSE_ERROR, dir_mode, file_identity, has_temp_prefix, overwrite_desired,
+    read_json, run_contended_flock_sigint, run_parallel_applies, set_past_mtime, setup_ab_pair,
     write_manifest_at,
 };
 
@@ -1685,6 +1686,189 @@ fn info_resolves_manifest_state_dir_keeps_quiet_stderr_and_does_not_block_on_flo
 }
 
 #[test]
+fn validate_runs_offline_under_empty_env_and_rejects_home_or_state_dir_flags() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("a.json", "{\"theme\":\"dark\"}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "a.json", "stateKey": "a", "guardedPaths": ["/theme"], "desiredSourcePath": desired }]
+    }));
+    let manifest_path = harness.root_path("manifest.json");
+
+    let ok_output = Command::new(COHABITY_BIN)
+        .env_clear()
+        .arg(CMD_VALIDATE)
+        .arg("--manifest")
+        .arg(&manifest_path)
+        .output()
+        .unwrap();
+    let quiet_output = Command::new(COHABITY_BIN)
+        .env_clear()
+        .arg("-q")
+        .arg(CMD_VALIDATE)
+        .arg("--manifest")
+        .arg(&manifest_path)
+        .output()
+        .unwrap();
+    let rejected_home = harness.run(&[CMD_VALIDATE]);
+
+    assert_eq!(ok_output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&ok_output.stdout),
+        "Manifest valid (1 target).\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&quiet_output.stdout), "");
+    assert_eq!(rejected_home.exit_code, 2);
+}
+
+#[test]
+fn validate_accumulates_schema_collision_syntax_and_i2_diagnostics_in_one_pass() {
+    let harness = Harness::new();
+    let bad_i2 = harness.write_desired("a.json", "{\"other\": 1}\n");
+    let bad_syntax = harness.write_desired("b.json", "{broken");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "a.json", "stateKey": "dup", "guardedPaths": ["/theme"], "desiredSourcePath": bad_i2 },
+            { "relPath": "b.json", "stateKey": "DUP", "desiredSourcePath": bad_syntax },
+            { "relPath": "c.json", "stateKey": "c", "group": "BadGroup", "desiredSourcePath": bad_i2 }
+        ]
+    }));
+    let manifest_path = harness.root_path("manifest.json");
+
+    let output = Command::new(COHABITY_BIN)
+        .env_clear()
+        .arg(FLAG_FORMAT)
+        .arg(FORMAT_JSON)
+        .arg(CMD_VALIDATE)
+        .arg("--manifest")
+        .arg(&manifest_path)
+        .output()
+        .unwrap();
+    let parsed: JsonValue = serde_json::from_slice(&output.stdout).unwrap();
+    let codes: BTreeSet<&str> = parsed["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["code"].as_str().unwrap())
+        .collect();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        codes,
+        BTreeSet::from([
+            "desired_i2",
+            "desired_syntax",
+            "manifest_collision",
+            "manifest_schema",
+        ])
+    );
+}
+
+#[test]
+fn validate_rejects_state_dir_alone_and_emits_plain_stderr_for_syntax_and_io_errors() {
+    let harness = Harness::new();
+    let bad_syntax = harness.write_desired("b.json", "{broken");
+    let missing_desired = harness.desired_path("absent.json");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "b.json", "stateKey": "b", "desiredSourcePath": bad_syntax },
+            { "relPath": "m.json", "stateKey": "m", "desiredSourcePath": missing_desired }
+        ]
+    }));
+    let manifest_path = harness.root_path("manifest.json");
+
+    let rejected_state = Command::new(COHABITY_BIN)
+        .env_clear()
+        .arg(CMD_VALIDATE)
+        .arg("--manifest")
+        .arg(&manifest_path)
+        .arg("--state-dir")
+        .arg(harness.state_path(""))
+        .output()
+        .unwrap();
+    let plain_errors = Command::new(COHABITY_BIN)
+        .env_clear()
+        .arg(CMD_VALIDATE)
+        .arg("--manifest")
+        .arg(&manifest_path)
+        .output()
+        .unwrap();
+    let stderr_text = String::from_utf8_lossy(&plain_errors.stderr);
+
+    assert_eq!(rejected_state.status.code(), Some(2));
+    assert_eq!(plain_errors.status.code(), Some(2));
+    assert!(stderr_text.contains("error[desired_syntax]:"));
+    assert!(stderr_text.contains("error[desired_io]:"));
+}
+
+#[test]
+fn validate_json_omits_host_context_and_reports_target_count_and_sorted_groups() {
+    let harness = Harness::new();
+    let shell_desired = harness.write_desired("shell.json", "{\"shell\":2}\n");
+    let editor_desired = harness.write_desired("editor.json", "{\"editor\":1}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            { "relPath": "shell.json", "stateKey": "shell", "group": "shell", "desiredSourcePath": shell_desired },
+            { "relPath": "editor.json", "stateKey": "editor", "group": "editors", "desiredSourcePath": editor_desired }
+        ]
+    }));
+    let manifest_path = harness.root_path("manifest.json");
+
+    let output = Command::new(COHABITY_BIN)
+        .env_clear()
+        .arg(CMD_VALIDATE)
+        .arg(FLAG_FORMAT)
+        .arg(FORMAT_JSON)
+        .arg("--manifest")
+        .arg(&manifest_path)
+        .output()
+        .unwrap();
+    let parsed: JsonValue = serde_json::from_slice(&output.stdout).unwrap();
+
+    assert!(parsed["context"]["home"].is_null());
+    assert!(parsed["context"]["state_dir"].is_null());
+    assert_eq!(parsed["target_count"], json!(2));
+    assert_eq!(parsed["groups"], json!(["editors", "shell"]));
+}
+
+#[test]
+fn validate_quiet_exits_zero_on_valid_manifest_and_writes_stderr_on_error() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("only.json", "{\"ok\":true}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{ "relPath": "only.json", "stateKey": "only", "desiredSourcePath": desired }]
+    }));
+    let manifest_path = harness.root_path("manifest.json");
+
+    let quiet_ok = Command::new(COHABITY_BIN)
+        .env_clear()
+        .arg(CMD_VALIDATE)
+        .arg("-q")
+        .arg("--manifest")
+        .arg(&manifest_path)
+        .output()
+        .unwrap();
+    fs::write(&manifest_path, "{broken").unwrap();
+    let quiet_error = Command::new(COHABITY_BIN)
+        .env_clear()
+        .arg(CMD_VALIDATE)
+        .arg("-q")
+        .arg("--manifest")
+        .arg(&manifest_path)
+        .output()
+        .unwrap();
+
+    assert_eq!(quiet_ok.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&quiet_ok.stdout), "");
+    assert_eq!(quiet_error.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&quiet_error.stderr).contains("error[manifest_schema]:"));
+}
+
+#[test]
 fn info_reports_broken_symlink_manifest_plain_stderr_and_ignores_ambient_xdg_under_home_flag() {
     let harness = Harness::new();
     let broken_manifest = harness.root_path("broken-manifest.json");
@@ -1761,9 +1945,36 @@ fn epipe_on_drifted_check_preserves_exit_code_1() {
 }
 
 #[test]
+fn validate_unreadable_manifest_emits_json_v2_manifest_io_diagnostic() {
+    let harness = Harness::new();
+    let missing_manifest = harness.root_path("missing-manifest.json");
+    let output = Command::new(COHABITY_BIN)
+        .env_clear()
+        .args([
+            CMD_VALIDATE,
+            FLAG_FORMAT,
+            FORMAT_JSON,
+            "--manifest",
+            missing_manifest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let parsed: JsonValue = serde_json::from_slice(&output.stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(parsed["schema_version"], json!(2));
+    assert_eq!(parsed["outcome"], json!("error"));
+    assert_eq!(parsed["diagnostics"][0]["code"], json!("manifest_io"));
+}
+
+#[test]
 fn json_usage_errors_emit_v2_envelope_with_usage_code() {
     let unknown = Command::new(COHABITY_BIN)
         .args([FLAG_FORMAT, FORMAT_JSON, CMD_STATUS, "--bogus-flag"])
+        .output()
+        .unwrap();
+    let validate_home = Command::new(COHABITY_BIN)
+        .args([CMD_VALIDATE, FLAG_FORMAT, FORMAT_JSON, "--home", "/tmp/h"])
         .output()
         .unwrap();
     let bare_reset = Command::new(COHABITY_BIN)
@@ -1771,10 +1982,12 @@ fn json_usage_errors_emit_v2_envelope_with_usage_code() {
         .output()
         .unwrap();
     let unknown_json: JsonValue = serde_json::from_slice(&unknown.stdout).unwrap();
+    let validate_json: JsonValue = serde_json::from_slice(&validate_home.stdout).unwrap();
     let reset_json: JsonValue = serde_json::from_slice(&bare_reset.stdout).unwrap();
 
     assert_eq!(unknown.status.code(), Some(2));
     assert_eq!(unknown_json["diagnostics"][0]["code"], json!("usage"));
+    assert_eq!(validate_json["diagnostics"][0]["code"], json!("usage"));
     assert_eq!(reset_json["diagnostics"][0]["code"], json!("usage"));
 }
 
@@ -1985,6 +2198,42 @@ fn prescan_clears_command_when_subcommand_flag_precedes_verb() {
 }
 
 #[test]
+fn plain_validate_shows_i2_pointer_and_rejects_relative_home_env() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("i2.json", "{\"editor\":{}}\n");
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "i2.json",
+            "stateKey": "i2",
+            "desiredSourcePath": desired,
+            "guardedPaths": ["/editor/theme"]
+        }]
+    }));
+    let plain_i2 = Command::new(COHABITY_BIN)
+        .env_clear()
+        .args([
+            CMD_VALIDATE,
+            "--manifest",
+            harness.root_path("manifest.json").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let relative_home = Command::new(COHABITY_BIN)
+        .env_clear()
+        .env("HOME", "relative/dir")
+        .args([CMD_VALIDATE, FLAG_FORMAT, FORMAT_JSON])
+        .output()
+        .unwrap();
+    let relative_json: JsonValue = serde_json::from_slice(&relative_home.stdout).unwrap();
+
+    assert_eq!(plain_i2.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&plain_i2.stderr).contains("(/editor/theme)"));
+    assert_eq!(relative_home.status.code(), Some(2));
+    assert_eq!(relative_json["diagnostics"][0]["code"], json!("location"));
+}
+
+#[test]
 fn quiet_silences_healthy_info_and_pending_status() {
     let harness = Harness::new();
     let desired = harness.write_desired("pending.json", "{\"v\":1}\n");
@@ -2021,15 +2270,7 @@ fn empty_host_cli_flags_emit_location_diagnostics_with_typed_subjects() {
         .unwrap();
     let empty_manifest = Command::new(COHABITY_BIN)
         .env_clear()
-        .args([
-            FLAG_FORMAT,
-            FORMAT_JSON,
-            CMD_INFO,
-            "--home",
-            harness.home_dir().to_str().unwrap(),
-            "--manifest",
-            "",
-        ])
+        .args([FLAG_FORMAT, FORMAT_JSON, CMD_VALIDATE, "--manifest", ""])
         .output()
         .unwrap();
     let empty_state = harness
@@ -2437,6 +2678,7 @@ mod support {
     pub const CMD_APPLY: &str = "apply";
     pub const CMD_RESET: &str = "reset";
     pub const CMD_INFO: &str = "info";
+    pub const CMD_VALIDATE: &str = "validate";
     pub const FLAG_DRY_RUN: &str = "--dry-run";
     pub const FLAG_ALL: &str = "--all";
     pub const FLAG_FORMAT: &str = "--format";

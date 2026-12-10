@@ -12,7 +12,8 @@ mod yaml;
 
 pub use self::baseline::{BaselineRecordRef, decode_baseline, encode_baseline};
 pub use self::manifest::{
-    FIELD_REL_PATH, FIELD_STATE_KEY, IndexedFile, manifest_entry_pointer, parse_manifest_draft,
+    FIELD_DESIRED_SOURCE_PATH, FIELD_REL_PATH, FIELD_STATE_KEY, IndexedFile,
+    manifest_entry_pointer, parse_manifest_draft,
 };
 
 use std::collections::BTreeMap;

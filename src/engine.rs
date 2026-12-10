@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use crate::analysis::{
     BaselineIndex, Discovery, DiscoveryOutcome, Manifest, ManifestDefect, ManifestSummary, Policy,
-    ProbedStateDir, ResolvedScope, RuntimeTarget, StateDirHealth, analyze_desired,
+    ProbedStateDir, ResolvedScope, RuntimeTarget, StateDirHealth, Validation, analyze_desired,
     analyze_manifest, discovery_state_dir, lexical_state_dir_collisions, resolve_scope,
-    runtime_collisions,
+    runtime_collisions, validate as run_validation,
 };
 use crate::codec::{self, BaselineRecordRef, encode_baseline};
 use crate::domain::{
@@ -21,7 +21,7 @@ use crate::domain::{
 };
 use crate::locate::{
     EnvSnapshot, HostArgs, HostContext, Resolved, resolve_default_state_dir,
-    resolve_explicit_state_dir, resolve_home, resolve_manifest,
+    resolve_explicit_state_dir, resolve_home, resolve_manifest, resolve_offline_manifest,
 };
 use crate::plan::{
     ActiveLiveState, ActiveTargetInput, BaselineAction, BaselineActionKind, EntryResult,
@@ -125,6 +125,15 @@ impl ReconcileOutcome {
     }
 }
 
+/// Completed offline validation invocation (`cohabity validate`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationOutcome {
+    /// Resolved manifest location (`home` and `state_dir` remain `None`).
+    pub host: HostContext,
+    /// Accumulated validation findings (`diagnostics` empty iff valid).
+    pub validation: Validation,
+}
+
 /// Operational or signal failure preserving resolved context and any partial commit progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineFailure {
@@ -168,6 +177,17 @@ pub fn discover(
 ) -> EngineResult<Discovery> {
     let mut context = InvocationContext::default();
     discover_inner(args, env, &mut context, cancel)
+        .map_err(|diagnostics| Box::new(EngineFailure::without_partial(context, diagnostics)))
+}
+
+/// Validates a manifest and every desired source offline without touching `$HOME` or `<stateDir>`.
+pub fn validate(
+    manifest_arg: Option<&Path>,
+    env: &EnvSnapshot,
+    cancel: &dyn Cancel,
+) -> EngineResult<ValidationOutcome> {
+    let mut context = InvocationContext::default();
+    validate_inner(manifest_arg, env, &mut context, cancel)
         .map_err(|diagnostics| Box::new(EngineFailure::without_partial(context, diagnostics)))
 }
 
@@ -281,6 +301,39 @@ fn probe_state_dir_entry(home: &ConfinedHome, location: Resolved<AbsDir>) -> Pro
         },
     };
     ProbedStateDir { location, health }
+}
+
+fn validate_inner(
+    manifest_arg: Option<&Path>,
+    env: &EnvSnapshot,
+    context: &mut InvocationContext,
+    cancel: &dyn Cancel,
+) -> Result<ValidationOutcome, Vec<Diagnostic>> {
+    checkpoint(cancel)?;
+    let manifest = resolve_offline_manifest(manifest_arg, env).map_err(|error| vec![error])?;
+    context.host.manifest = Some(manifest.clone());
+
+    let raw_manifest = match read_external_text(manifest.value.as_path()) {
+        Ok(text) => text,
+        Err(fault) => {
+            return Ok(ValidationOutcome {
+                host: context.host.clone(),
+                validation: Validation::unreadable(manifest_io_diagnostic(&fault)),
+            });
+        }
+    };
+    checkpoint(cancel)?;
+
+    let analysis = analyze_manifest(&raw_manifest);
+    let validation = run_validation(analysis, cancel, |file| {
+        read_external_text(file.desired_source_path.as_path())
+    })
+    .map_err(|_| vec![Diagnostic::interrupted(DiagnosticSubject::Invocation)])?;
+
+    Ok(ValidationOutcome {
+        host: context.host.clone(),
+        validation,
+    })
 }
 
 enum StepFailure {

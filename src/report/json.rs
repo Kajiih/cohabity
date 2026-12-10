@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use serde::{Serialize, Serializer};
 
-use crate::analysis::{Discovery, DiscoveryOutcome, HostState, ProbedStateDir};
+use crate::analysis::{Discovery, DiscoveryOutcome, HostState, ProbedStateDir, Validation};
 use crate::diff::{ConflictEntry, PatchOp};
 use crate::domain::{
     Diagnostic, DiagnosticCode, DiagnosticSubject, GroupName, IntRepr, Scope, StateKey,
@@ -82,6 +82,30 @@ pub fn render_discovery(
             .collect(),
     );
     pretty_json(&envelope, "JSON info serialization failed")
+}
+
+/// Serializes an offline `validate` invocation using `schema_version: 2`.
+pub fn render_validation(
+    host: &HostContext,
+    validation: &Validation,
+    planned_exit: ExitCode,
+) -> Result<String, String> {
+    let envelope = JsonEnvelope::new(
+        Some(CommandName::Validate.as_str()),
+        planned_exit,
+        host,
+        None,
+        JsonValidationBody {
+            target_count: validation.target_count,
+            groups: validation.groups.iter().map(GroupName::as_str).collect(),
+        },
+        validation
+            .diagnostics
+            .iter()
+            .map(JsonDiagnostic::from_domain)
+            .collect(),
+    );
+    pretty_json(&envelope, "JSON validation serialization failed")
 }
 
 /// Serializes a fatal, usage, interrupted, or partial-commit error envelope (`schema_version: 2`).
@@ -194,6 +218,12 @@ struct JsonDiscoveryBody<'a> {
     host_state: &'static str,
     manifest: JsonManifestDiscovery<'a>,
     state_dir: JsonStateDir,
+}
+
+#[derive(Serialize)]
+struct JsonValidationBody<'a> {
+    target_count: usize,
+    groups: Vec<&'a str>,
 }
 
 #[derive(Serialize)]

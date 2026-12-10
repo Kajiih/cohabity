@@ -16,7 +16,7 @@ use crate::engine::{self, EngineFailure, ReconcileMode, ReconcileRequest};
 use crate::locate::{EnvSnapshot, HostContext};
 use crate::report::{
     CommandName, ExitCode, FailureView, OutputFormat, ReconcileView, StreamTarget, Verb, Verbosity,
-    emit_discovery, emit_failure, emit_reconcile, write_stream,
+    emit_discovery, emit_failure, emit_reconcile, emit_validation, write_stream,
 };
 
 use self::args::{CliArgs, CliHostArgs, CliSubcommand, SelectorArgs};
@@ -214,6 +214,19 @@ fn dispatch(subcommand: CliSubcommand, run_env: &RunEnv<'_>) -> ExitCode {
             match engine::discover(&host.to_host_args(), run_env.env, run_env.cancel) {
                 Ok(discovery) => emit_discovery(&discovery, run_env.format, run_env.verbosity),
                 Err(failure) => emit_engine_failure(CommandName::Info, &failure, run_env.format),
+            }
+        }
+        CliSubcommand::Validate { manifest } => {
+            match engine::validate(manifest.as_deref(), run_env.env, run_env.cancel) {
+                Ok(outcome) => emit_validation(
+                    &outcome.host,
+                    &outcome.validation,
+                    run_env.format,
+                    run_env.verbosity,
+                ),
+                Err(failure) => {
+                    emit_engine_failure(CommandName::Validate, &failure, run_env.format)
+                }
             }
         }
     }

@@ -81,7 +81,14 @@ impl Manifest {
     }
 }
 
-/// Outcome of analyzing manifest text: either a collision-free [`Manifest`] or every diagnostic.
+/// Owned entries and accumulated diagnostics extracted without cloning from [`ManifestAnalysis`].
+pub(super) struct AnalyzedEntries {
+    pub(super) entries: Vec<IndexedFile>,
+    pub(super) diagnostics: Vec<Diagnostic>,
+}
+
+/// Outcome of analyzing manifest text: either a collision-free [`Manifest`] or every diagnostic
+/// plus schema-valid entries still eligible for offline desired-source validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestAnalysis(ManifestAnalysisKind);
 
@@ -90,7 +97,29 @@ impl ManifestAnalysis {
     pub fn into_manifest(self) -> Result<Manifest, Vec<Diagnostic>> {
         match self.0 {
             ManifestAnalysisKind::Valid(manifest) => Ok(manifest),
-            ManifestAnalysisKind::Invalid { diagnostics } => Err(diagnostics),
+            ManifestAnalysisKind::Invalid { diagnostics, .. } => Err(diagnostics),
+        }
+    }
+
+    /// Moves all parsed entries and accumulated diagnostics out without cloning.
+    pub(super) fn into_entries_and_diagnostics(self) -> AnalyzedEntries {
+        match self.0 {
+            ManifestAnalysisKind::Valid(manifest) => AnalyzedEntries {
+                entries: manifest
+                    .files
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, file)| IndexedFile { index, file })
+                    .collect(),
+                diagnostics: Vec::new(),
+            },
+            ManifestAnalysisKind::Invalid {
+                entries,
+                diagnostics,
+            } => AnalyzedEntries {
+                entries,
+                diagnostics,
+            },
         }
     }
 }
@@ -138,7 +167,10 @@ pub fn analyze_manifest(raw: &str) -> ManifestAnalysis {
                 !diagnostics.is_empty(),
                 "invalid manifest draft must carry at least one diagnostic"
             );
-            ManifestAnalysis(ManifestAnalysisKind::Invalid { diagnostics })
+            ManifestAnalysis(ManifestAnalysisKind::Invalid {
+                entries: parts.files,
+                diagnostics,
+            })
         }
     }
 }
@@ -187,7 +219,7 @@ fn lexical_slot_collisions(
     slot_collisions(&slots, state_dir, DiagnosticCode::ManifestCollision)
 }
 
-fn entry_subject(index: usize, file: &ManifestFile) -> DiagnosticSubject {
+pub(super) fn entry_subject(index: usize, file: &ManifestFile) -> DiagnosticSubject {
     DiagnosticSubject::manifest_entry(
         index,
         Some(file.rel_path.clone()),
@@ -198,7 +230,10 @@ fn entry_subject(index: usize, file: &ManifestFile) -> DiagnosticSubject {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ManifestAnalysisKind {
     Valid(Manifest),
-    Invalid { diagnostics: Vec<Diagnostic> },
+    Invalid {
+        entries: Vec<IndexedFile>,
+        diagnostics: Vec<Diagnostic>,
+    },
 }
 
 #[cfg(test)]

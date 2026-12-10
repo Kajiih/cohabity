@@ -112,6 +112,13 @@ pub(super) enum CliSubcommand {
         #[command(flatten)]
         host: CliHostArgs,
     },
+    /// Validate manifest schema, collisions, and desired sources offline without touching `$HOME`.
+    #[command(name = CommandName::Validate.as_str())]
+    Validate {
+        /// Explicit path to `manifest.json`.
+        #[arg(long = LONG_MANIFEST, value_name = "PATH", value_parser = raw_path_parser())]
+        manifest: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -242,6 +249,17 @@ mod tests {
     const CMD_RESET: &str = "reset";
 
     #[test]
+    fn validate_rejects_home_and_state_dir_at_parse_time() {
+        let with_home = CliArgs::try_parse_from([BIN, "validate", FLAG_HOME, "/tmp/h"]);
+        let with_state = CliArgs::try_parse_from([BIN, "validate", FLAG_STATE_DIR, "/tmp/s"]);
+        let valid = CliArgs::try_parse_from([BIN, "validate", FLAG_MANIFEST, "/tmp/m.json"]);
+
+        assert!(with_home.is_err());
+        assert!(with_state.is_err());
+        assert!(valid.is_ok());
+    }
+
+    #[test]
     fn reset_arg_group_requires_all_xor_selectors() {
         let bare = CliArgs::try_parse_from([BIN, CMD_RESET]);
         let both = CliArgs::try_parse_from([BIN, CMD_RESET, "--all", FLAG_KEY_SHORT, "app"]);
@@ -289,7 +307,7 @@ mod tests {
     fn quiet_and_verbose_conflict() {
         let both = CliArgs::try_parse_from([BIN, CMD_STATUS, "-q", "-v"]);
         let empty_home = CliArgs::try_parse_from([BIN, CMD_STATUS, FLAG_HOME, ""]);
-        let empty_manifest = CliArgs::try_parse_from([BIN, CMD_STATUS, FLAG_MANIFEST, ""]);
+        let empty_manifest = CliArgs::try_parse_from([BIN, "validate", FLAG_MANIFEST, ""]);
         let empty_state = CliArgs::try_parse_from([BIN, CMD_STATUS, FLAG_STATE_DIR, ""]);
 
         assert!(both.is_err());

@@ -34,7 +34,8 @@ const FIELD_CREATE_IF_MISSING: &str = "createIfMissing";
 const FIELD_ALIAS_MODE: &str = "aliasMode";
 const FIELD_GUARDED_PATHS: &str = "guardedPaths";
 const FIELD_RUNTIME_PATHS: &str = "runtimePaths";
-const FIELD_DESIRED_SOURCE_PATH: &str = "desiredSourcePath";
+/// Manifest entry field holding the immutable desired source file path (`desiredSourcePath`).
+pub const FIELD_DESIRED_SOURCE_PATH: &str = "desiredSourcePath";
 const ALLOWED_ROOT_FIELDS: &[&str] = &[
     FIELD_VERSION,
     FIELD_STATE_DIR,
