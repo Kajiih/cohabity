@@ -11,12 +11,10 @@ use rustix::fs::{
 use rustix::process::geteuid;
 use sha2::{Digest as _, Sha256};
 
-use crate::domain::{DevIno, ObservedMode};
+use crate::domain::{DevIno, MAX_FILE_BYTES, ObservedMode};
 
 use super::txn::{IoFault, TargetCommitFault};
 
-/// Maximum bytes read from any single configuration, manifest, or baseline file (`16 MiB`).
-pub(super) const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const PRIVATE_FILE_MODE: u32 = 0o600;
 const MODE_ALL_BITS_MASK: u32 = 0o7777;
 /// Open-then-create rounds before [`open_or_create_at`] gives up on a name that another

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diff::Patch;
 use crate::domain::{
-    AmbiguousAlias, BaselineRecord, Diagnostic, FileMode, GroupName, ManifestFile, ObservedMode,
-    RelPath, StateKey, Val,
+    AmbiguousAlias, BaselineRecord, Diagnostic, DriftIgnore, FileMode, GroupName, ManifestFile,
+    ObservedMode, RelPath, StateKey, Val,
 };
 use crate::optic::{OwnershipOptic, ProjectError, ValidatedDesired};
 
@@ -205,7 +205,8 @@ pub enum TargetAction {
         tree: Val,
         /// Desired file mode.
         mode: FileMode,
-        /// `true` on forced drift override (`reset`); `false` on convergent updates.
+        /// `true` on forced drift override (`reset`) or `reset` updates carrying active ignores;
+        /// `false` on convergent updates.
         backup: bool,
     },
     /// Repair permissions on a clean regular file without rewriting bytes.
@@ -324,7 +325,7 @@ pub enum PlanAction {
         /// Optional baseline metadata update persisted after target commit.
         baseline: Option<BaselineAction>,
     },
-    /// Blocked by unacknowledged drift under [`crate::analysis::Policy::Converge`].
+    /// Blocked by unacknowledged drift under [`super::PlanPolicy::Converge`].
     Blocked,
 }
 
@@ -377,8 +378,14 @@ pub struct PlanItem {
     pub target: TargetId,
     /// Observed on-disk condition independent of the CLI verb.
     pub condition: Condition,
-    /// Semantic action chosen under the requested [`crate::analysis::Policy`].
+    /// Semantic action chosen under the requested policy.
     pub action: PlanAction,
+    /// Currently active host-local drift ignores preserved for this target.
+    pub active_ignores: Vec<DriftIgnore>,
+    /// Total stored drift ignores retained in the target's baseline after this planned action.
+    pub stored_ignore_count: usize,
+    /// `true` when unapplied structural drift on this active target can be waived via `ignore`.
+    pub ignore_eligible: bool,
 }
 
 /// Payload-free summary of a baseline mutation retained in [`ExecutedPlan`] for reporting.
@@ -413,7 +420,7 @@ pub enum ExecutedAction {
         /// Optional baseline metadata update.
         baseline: Option<BaselineActionSummary>,
     },
-    /// Blocked by unacknowledged drift under [`crate::analysis::Policy::Converge`].
+    /// Blocked by unacknowledged drift under [`super::PlanPolicy::Converge`].
     Blocked,
 }
 
@@ -492,9 +499,9 @@ pub struct PlanSummary {
 pub enum ExecutionMode {
     /// Read-only inspection verb (`status`, `diff`, `check`).
     Inspect,
-    /// Preview of a mutating verb (`apply --dry-run`, `reset --dry-run`).
+    /// Preview of a mutating verb (`apply --dry-run`, `reset --dry-run`, `ignore --dry-run`).
     DryRun,
-    /// Live mutating verb (`apply`, `reset`).
+    /// Live mutating verb (`apply`, `reset`, `ignore`).
     Execute,
 }
 
@@ -543,6 +550,12 @@ pub struct ExecutedItem {
     pub action: ExecutedAction,
     /// Observed commit result for this entry.
     pub result: EntryResult,
+    /// Currently active host-local drift ignores preserved for this target.
+    pub active_ignores: Vec<DriftIgnore>,
+    /// Total stored drift ignores retained in the target's baseline after this planned action.
+    pub stored_ignore_count: usize,
+    /// `true` when unapplied structural drift on this active target can be waived via `ignore`.
+    pub ignore_eligible: bool,
 }
 
 /// Pure reconciliation plan containing no invocation paths, CLI flags, byte payloads, or exit codes.
@@ -617,6 +630,9 @@ impl Plan {
                     condition: item.condition,
                     action,
                     result,
+                    active_ignores: item.active_ignores,
+                    stored_ignore_count: item.stored_ignore_count,
+                    ignore_eligible: item.ignore_eligible,
                 }
             })
             .collect();
@@ -705,12 +721,83 @@ impl ExecutedPlan {
         }
         keys
     }
+
+    /// Returns deduplicated state keys of active drifted entries eligible for `cohabity ignore`.
+    #[must_use]
+    pub fn unapplied_ignore_keys(&self) -> Vec<&StateKey> {
+        let mut keys = Vec::new();
+        let mut seen = BTreeSet::new();
+        for executed in &self.items {
+            if executed.ignore_eligible
+                && matches!(executed.condition, Condition::Drifted(_))
+                && executed.result != EntryResult::Applied
+                && seen.insert(&executed.target.key)
+            {
+                keys.push(&executed.target.key);
+            }
+        }
+        keys
+    }
+}
+
+/// Two-variant drift policy shared by non-`ignore` active and orphan evaluators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DriftPolicy {
+    Converge,
+    Force,
+}
+
+impl DriftPolicy {
+    pub(super) const fn is_force(self) -> bool {
+        matches!(self, Self::Force)
+    }
 }
 
 /// Classified condition/action pair shared by active and orphan evaluators.
 pub(super) struct ClassifiedOutcome {
     pub(super) condition: Condition,
     pub(super) action: PlanAction,
+    pub(super) active_ignores: Vec<DriftIgnore>,
+    pub(super) stored_ignore_count: usize,
+    pub(super) ignore_eligible: bool,
+}
+
+impl ClassifiedOutcome {
+    pub(super) const fn plain(condition: Condition, action: PlanAction) -> Self {
+        Self {
+            condition,
+            action,
+            active_ignores: Vec::new(),
+            stored_ignore_count: 0,
+            ignore_eligible: false,
+        }
+    }
+
+    pub(super) const fn with_ignores(
+        condition: Condition,
+        action: PlanAction,
+        active_ignores: Vec<DriftIgnore>,
+    ) -> Self {
+        let stored_ignore_count = active_ignores.len();
+        Self {
+            condition,
+            action,
+            active_ignores,
+            stored_ignore_count,
+            ignore_eligible: false,
+        }
+    }
+
+    pub(super) fn into_plan_item(self, target: TargetId) -> PlanItem {
+        PlanItem {
+            target,
+            condition: self.condition,
+            action: self.action,
+            active_ignores: self.active_ignores,
+            stored_ignore_count: self.stored_ignore_count,
+            ignore_eligible: self.ignore_eligible,
+        }
+    }
 }
 
 /// Projects a decoded live document through `optic` or converts parse/projection errors into [`Drift`].

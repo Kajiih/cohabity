@@ -26,7 +26,7 @@ use crate::locate::{
 use crate::plan::{
     ActiveLiveState, ActiveTargetInput, BaselineAction, BaselineActionKind, EntryResult,
     ExecutedPlan, ExecutionMode, OrphanLiveState, OrphanTargetInput, Plan, PlanAction, PlanItem,
-    ReconcileInputs, TargetAction, plan_reconciliation,
+    PlanPolicy, ReconcileInputs, TargetAction, plan_reconciliation,
 };
 use crate::store::{
     BackupWrite, BaselineMutation, BaselineProgress, BaselineWrite, CommitBatch, CommitFailure,
@@ -37,7 +37,7 @@ use crate::store::{
 };
 
 /// Reconcile workflow mode making invalid `(Policy, ExecutionMode)` combinations unrepresentable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconcileMode {
     /// Read-only inspection under convergence policy (`status`, `diff`, `check`).
     Inspect,
@@ -51,23 +51,48 @@ pub enum ReconcileMode {
         /// Plan without acquiring locks or writing files.
         dry_run: bool,
     },
+    /// Record or clear host-local pinned drift ignores (`ignore`, optionally `--dry-run`).
+    Ignore {
+        /// Plan without acquiring locks or writing baseline files.
+        dry_run: bool,
+        /// Remove matching (or all) stored ignores instead of adding new ones.
+        clear: bool,
+        /// Optional RFC 6901 pointer filters.
+        pointers: Vec<String>,
+    },
 }
 
 impl ReconcileMode {
-    const fn policy(self) -> Policy {
+    const fn policy(&self) -> Policy {
         match self {
             Self::Inspect | Self::Apply { .. } => Policy::Converge,
             Self::Reset { .. } => Policy::Force,
+            Self::Ignore { .. } => Policy::Ignore,
         }
     }
 
-    const fn execution_mode(self) -> ExecutionMode {
+    fn plan_policy(&self) -> PlanPolicy<'_> {
+        match self {
+            Self::Inspect | Self::Apply { .. } => PlanPolicy::Converge,
+            Self::Reset { .. } => PlanPolicy::Force,
+            Self::Ignore {
+                clear, pointers, ..
+            } => PlanPolicy::Ignore {
+                clear: *clear,
+                pointers,
+            },
+        }
+    }
+
+    const fn execution_mode(&self) -> ExecutionMode {
         match self {
             Self::Inspect => ExecutionMode::Inspect,
-            Self::Apply { dry_run: true } | Self::Reset { dry_run: true } => ExecutionMode::DryRun,
-            Self::Apply { dry_run: false } | Self::Reset { dry_run: false } => {
-                ExecutionMode::Execute
-            }
+            Self::Apply { dry_run: true }
+            | Self::Reset { dry_run: true }
+            | Self::Ignore { dry_run: true, .. } => ExecutionMode::DryRun,
+            Self::Apply { dry_run: false }
+            | Self::Reset { dry_run: false }
+            | Self::Ignore { dry_run: false, .. } => ExecutionMode::Execute,
         }
     }
 }
@@ -83,7 +108,8 @@ pub enum SelectorInput {
     Path(OsString),
 }
 
-/// Parameters for one reconciliation invocation (`status`, `diff`, `check`, `apply`, or `reset`).
+/// Parameters for one reconciliation invocation (`status`, `diff`, `check`, `apply`, `reset`, or
+/// `ignore`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcileRequest {
     /// Host-location overrides (`--home`, `--manifest`, `--state-dir`).
@@ -122,6 +148,12 @@ impl ReconcileOutcome {
     #[must_use]
     pub fn unapplied_drift_keys(&self) -> Vec<&StateKey> {
         self.executed.unapplied_drift_keys()
+    }
+
+    /// Returns deduplicated state keys of active drifted entries eligible for `cohabity ignore`.
+    #[must_use]
+    pub fn unapplied_ignore_keys(&self) -> Vec<&StateKey> {
+        self.executed.unapplied_ignore_keys()
     }
 }
 
@@ -356,6 +388,7 @@ fn reconcile_inner(
     checkpoint(cancel)?;
 
     let policy = request.mode.policy();
+    let plan_policy = request.mode.plan_policy();
     let execution_mode = request.mode.execution_mode();
     let session = open_verified_session(&request.host, env, context, cancel)?;
     let state_dir = match session.opened.explicit_state_dir {
@@ -393,7 +426,7 @@ fn reconcile_inner(
             false,
             cancel,
         )?;
-        let plan = plan_reconciliation(policy, &index, prepared.inputs);
+        let plan = plan_reconciliation(plan_policy, &index, prepared.inputs)?;
         return Ok(ReconcileOutcome {
             host: context.host.clone(),
             scope,
@@ -402,7 +435,7 @@ fn reconcile_inner(
         });
     }
 
-    if matches!(scope, Scope::Selected(_)) {
+    if matches!(scope, Scope::Selected(_)) || policy == Policy::Ignore {
         preflight_mutating_scope(&session, &state_location, &scope, policy, cancel)?;
     }
     preflight_active_runtime_collisions(&session, state_dir_under_home, cancel)?;
@@ -416,10 +449,10 @@ fn reconcile_inner(
         &resolved_scope,
         &index,
         state_dir_under_home,
-        true,
+        policy != Policy::Ignore,
         cancel,
     )?;
-    let plan = plan_reconciliation(policy, &index, prepared.inputs);
+    let plan = plan_reconciliation(plan_policy, &index, prepared.inputs)?;
 
     if !plan.has_committable_mutations() {
         return Ok(ReconcileOutcome {
@@ -1438,6 +1471,7 @@ mod tests {
             format: ConfigFormat::Json,
             domain: whole_domain(),
             base_projection: Val::Map(BTreeMap::new()),
+            ignores: Vec::new(),
         }
     }
 
@@ -1512,6 +1546,9 @@ mod tests {
                             None,
                         )),
                     },
+                    active_ignores: Vec::new(),
+                    stored_ignore_count: 0,
+                    ignore_eligible: false,
                 },
                 PlanItem {
                     target: target_id("old.json", "old", true),
@@ -1519,6 +1556,9 @@ mod tests {
                     action: PlanAction::Baseline(BaselineAction::remove(
                         StateKey::parse("old").unwrap(),
                     )),
+                    active_ignores: Vec::new(),
+                    stored_ignore_count: 0,
+                    ignore_eligible: false,
                 },
             ],
         };
@@ -1550,6 +1590,9 @@ mod tests {
                         },
                         baseline: None,
                     },
+                    active_ignores: Vec::new(),
+                    stored_ignore_count: 0,
+                    ignore_eligible: false,
                 },
                 PlanItem {
                     target: target_id("b.json", "b", false),
@@ -1564,6 +1607,9 @@ mod tests {
                             None,
                         )),
                     },
+                    active_ignores: Vec::new(),
+                    stored_ignore_count: 0,
+                    ignore_eligible: false,
                 },
                 PlanItem {
                     target: target_id("c.json", "c", false),
@@ -1575,6 +1621,9 @@ mod tests {
                         },
                         baseline: None,
                     },
+                    active_ignores: Vec::new(),
+                    stored_ignore_count: 0,
+                    ignore_eligible: false,
                 },
             ],
         };
@@ -1620,6 +1669,9 @@ mod tests {
                             None,
                         )),
                     },
+                    active_ignores: Vec::new(),
+                    stored_ignore_count: 0,
+                    ignore_eligible: false,
                 },
                 PlanItem {
                     target: target_id("b.json", "b", false),
@@ -1628,6 +1680,9 @@ mod tests {
                         sample_record("b.json", "b"),
                         Some(key_old.clone()),
                     )),
+                    active_ignores: Vec::new(),
+                    stored_ignore_count: 0,
+                    ignore_eligible: false,
                 },
             ],
         };
@@ -1684,6 +1739,9 @@ mod tests {
                     sample_record("app.json", "shared"),
                     Some(key_old.clone()),
                 )),
+                active_ignores: Vec::new(),
+                stored_ignore_count: 0,
+                ignore_eligible: false,
             }],
         };
         let failure = CommitFailure::Baselines {

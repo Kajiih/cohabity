@@ -89,6 +89,8 @@ pub enum Verb {
     Apply,
     /// Discard drift with `0600` backups (`exit 0`).
     Reset,
+    /// Record or clear host-local pinned drift ignores (`exit 0`).
+    Ignore,
 }
 
 impl Verb {
@@ -101,6 +103,7 @@ impl Verb {
             Self::Check => "check",
             Self::Apply => "apply",
             Self::Reset => "reset",
+            Self::Ignore => "ignore",
         }
     }
 
@@ -110,17 +113,14 @@ impl Verb {
         match (self, verdict) {
             (Self::Diff | Self::Check | Self::Apply, Verdict::Drift) => ExitCode::Drift,
             (Self::Diff, Verdict::Pending) => ExitCode::PendingWrites,
-            (Self::Reset, Verdict::Drift) => {
-                debug_assert!(
-                    false,
-                    "reset executes under Policy::Force and never produces Verdict::Drift"
-                );
+            (Self::Reset | Self::Ignore, Verdict::Drift) => {
+                debug_assert!(false, "reset and ignore never produce Verdict::Drift");
                 ExitCode::Clean
             }
             (Self::Status, _)
             | (Self::Diff, Verdict::Clean | Verdict::Housekeeping)
             | (
-                Self::Check | Self::Apply | Self::Reset,
+                Self::Check | Self::Apply | Self::Reset | Self::Ignore,
                 Verdict::Clean | Verdict::Housekeeping | Verdict::Pending,
             ) => ExitCode::Clean,
         }
@@ -140,12 +140,13 @@ pub enum CommandName {
 
 impl CommandName {
     /// Canonical list of every top-level CLI subcommand.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Reconcile(Verb::Status),
         Self::Reconcile(Verb::Diff),
         Self::Reconcile(Verb::Check),
         Self::Reconcile(Verb::Apply),
         Self::Reconcile(Verb::Reset),
+        Self::Reconcile(Verb::Ignore),
         Self::Info,
         Self::Validate,
     ];
@@ -169,12 +170,33 @@ impl CommandName {
     }
 }
 
+/// Action kind carried by a [`NextStep`] follow-up command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextStepAction {
+    /// Discard drift with a `0600` backup (`reset`).
+    Reset,
+    /// Record host-local pinned drift waivers (`ignore`).
+    Ignore,
+}
+
+impl NextStepAction {
+    /// Returns the canonical lowercase wire tag.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reset => Verb::Reset.as_str(),
+            Self::Ignore => Verb::Ignore.as_str(),
+        }
+    }
+}
+
 /// Structured copy-pasteable follow-up command constructed by `Cli`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextStep {
-    /// Action tag (e.g., `"reset"`).
-    pub action: &'static str,
-    /// Exact argument vector (manifest prefix, propagated CLI overrides, `-k <stateKey>` pairs).
+    /// Action tag (`reset` or `ignore`).
+    pub action: NextStepAction,
+    /// Exact argument vector (manifest `remediationCommand` prefix for `reset` or
+    /// `["cohabity", "ignore"]` for `ignore`, propagated CLI overrides, and `-k <stateKey>` pairs).
     pub argv: Vec<String>,
     /// POSIX-shell-quoted command line rendered from [`Self::argv`].
     pub command: String,

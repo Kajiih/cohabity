@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::builder::{OsStringValueParser, TypedValueParser as _, ValueParser};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
-use crate::domain::{GroupName, StateKey};
+use crate::domain::{GroupName, StateKey, validate_rfc6901_pointer};
 use crate::engine::SelectorInput;
 use crate::locate::HostArgs;
 use crate::report::{CommandName, OutputFormat, Verb, Verbosity};
@@ -106,6 +106,9 @@ pub(super) enum CliSubcommand {
     /// Explicitly discard drift (writing `0600` backups first) for `--all` or explicit selectors.
     #[command(name = Verb::Reset.as_str())]
     Reset(ResetArgs),
+    /// Record or clear host-local pinned drift ignores for explicit selectors (no `--all`).
+    #[command(name = Verb::Ignore.as_str())]
+    Ignore(IgnoreArgs),
     /// Inspect resolved host paths and readiness state in `O(1)` without locking or creating directories.
     #[command(name = CommandName::Info.as_str())]
     Info {
@@ -154,6 +157,29 @@ pub(super) struct ResetArgs {
     /// Reset every managed target and retired baseline.
     #[arg(short = 'a', long, conflicts_with_all = ["keys", "groups", "paths"])]
     pub(super) all: bool,
+    #[command(flatten)]
+    pub(super) host: CliHostArgs,
+    #[command(flatten)]
+    pub(super) selectors: SelectorArgs,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("ignore_scope")
+        .required(true)
+        .multiple(true)
+        .args(["keys", "groups", "paths"]),
+))]
+pub(super) struct IgnoreArgs {
+    /// Plan baseline ignore changes without acquiring locks or writing files.
+    #[arg(short = 'n', long)]
+    pub(super) dry_run: bool,
+    /// Remove stored ignores matching `-p` (or all stored ignores) without touching target files.
+    #[arg(long)]
+    pub(super) clear: bool,
+    /// Limit ignoring or clearing to specific RFC 6901 pointer(s) (repeatable).
+    #[arg(short = 'p', long = "pointer", value_name = "POINTER", value_parser = parse_pointer)]
+    pub(super) pointers: Vec<String>,
     #[command(flatten)]
     pub(super) host: CliHostArgs,
     #[command(flatten)]
@@ -231,6 +257,11 @@ fn parse_group_name(raw: &str) -> Result<GroupName, String> {
     GroupName::parse(raw).map_err(|error| error.to_string())
 }
 
+fn parse_pointer(raw: &str) -> Result<String, String> {
+    validate_rfc6901_pointer(raw).map_err(|error| error.to_string())?;
+    Ok(raw.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -271,6 +302,28 @@ mod tests {
         assert!(both.is_err());
         assert!(all_only.is_ok());
         assert!(keyed.is_ok());
+    }
+
+    #[test]
+    fn ignore_requires_explicit_selectors_rejects_all_and_validates_pointers() {
+        let bare = CliArgs::try_parse_from([BIN, "ignore"]);
+        let with_all = CliArgs::try_parse_from([BIN, "ignore", "--all"]);
+        let bad_pointer =
+            CliArgs::try_parse_from([BIN, "ignore", FLAG_KEY_SHORT, "app", "-p", "no-slash"]);
+        let valid = CliArgs::try_parse_from([
+            BIN,
+            "ignore",
+            "--clear",
+            FLAG_KEY_SHORT,
+            "app",
+            "-p",
+            "/allow",
+        ]);
+
+        assert!(bare.is_err());
+        assert!(with_all.is_err());
+        assert!(bad_pointer.is_err());
+        assert!(valid.is_ok());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use super::path::{
     BackupSuffix, ConfigFormat, DesiredSourcePath, FileMode, GroupName, RelPath,
     RetireSymlinkPrefix, StateDirSpec, StateKey,
 };
-use super::pointer::TargetDomain;
+use super::pointer::{AliasMode, TargetDomain, validate_rfc6901_pointer};
 use super::value::Val;
 
 /// Default argv prefix emitted in copy-pasteable drift remediation hints.
@@ -78,6 +78,67 @@ pub struct ManifestFile {
     pub desired_source_path: DesiredSourcePath,
 }
 
+/// Pinned divergence tolerated by one host-local [`DriftIgnore`] entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DriftIgnoreKind {
+    /// Extra non-null scalar present on disk at a `setPaths` pointer and absent from `Desired`.
+    SetAdd(Val),
+    /// Desired non-null scalar absent from disk at a `setPaths` pointer.
+    SetRemove(Val),
+    /// Exact `(desired, live)` mismatch at a strict guarded pointer (`None` = absent, distinct
+    /// from `Some(Val::Null)`).
+    Value {
+        /// Desired projected value when the ignore was recorded.
+        desired: Option<Val>,
+        /// Live projected value when the ignore was recorded.
+        live: Option<Val>,
+    },
+}
+
+/// Validated value- or element-pinned host-local drift waiver stored inside a [`BaselineRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DriftIgnore {
+    pointer: String,
+    kind: DriftIgnoreKind,
+}
+
+impl DriftIgnore {
+    /// Constructs a validated drift ignore, requiring a valid RFC 6901 pointer, non-null scalars
+    /// for set entries, and `desired != live` for value entries.
+    pub fn new(pointer: String, kind: DriftIgnoreKind) -> Result<Self, ValidationError> {
+        validate_rfc6901_pointer(&pointer)?;
+        match &kind {
+            DriftIgnoreKind::SetAdd(value) | DriftIgnoreKind::SetRemove(value) => {
+                if !value.is_set_scalar() {
+                    return Err(ValidationError::new(
+                        "set drift ignore value must be a non-null scalar",
+                    ));
+                }
+            }
+            DriftIgnoreKind::Value { desired, live } => {
+                if desired == live {
+                    return Err(ValidationError::new(
+                        "value drift ignore requires distinct `desired` and `live` sides",
+                    ));
+                }
+            }
+        }
+        Ok(Self { pointer, kind })
+    }
+
+    /// Returns the canonical RFC 6901 pointer addressed by this ignore.
+    #[must_use]
+    pub fn pointer(&self) -> &str {
+        &self.pointer
+    }
+
+    /// Returns the pinned divergence kind.
+    #[must_use]
+    pub const fn kind(&self) -> &DriftIgnoreKind {
+        &self.kind
+    }
+}
+
 /// Persisted private 3-way reconciliation baseline record (`Base`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaselineRecord {
@@ -93,6 +154,16 @@ pub struct BaselineRecord {
     pub domain: TargetDomain,
     /// Canonical projected declarative state (`Project(D, G, R)`).
     pub base_projection: Val,
+    /// Host-local value- or element-pinned drift ignores (sticky until resolved or cleared).
+    pub ignores: Vec<DriftIgnore>,
+}
+
+impl BaselineRecord {
+    /// Returns `true` when this baseline was recorded under the same `format` and `alias_mode`.
+    #[must_use]
+    pub fn matches_codec(&self, format: ConfigFormat, alias_mode: AliasMode) -> bool {
+        self.format == format && self.domain.alias_mode() == alias_mode
+    }
 }
 
 #[cfg(test)]
@@ -108,5 +179,37 @@ mod tests {
         ]
         .map(|argv| RemediationArgv::parse(argv).is_err());
         assert_eq!(results, [true; 3]);
+    }
+
+    #[test]
+    fn drift_ignore_rejects_bad_pointer_non_scalar_set_value_and_equal_value_sides() {
+        assert!(
+            DriftIgnore::new(
+                "relative".to_owned(),
+                DriftIgnoreKind::SetAdd(Val::Bool(true))
+            )
+            .is_err()
+        );
+        assert!(DriftIgnore::new("/allow".to_owned(), DriftIgnoreKind::SetAdd(Val::Null)).is_err());
+        assert!(
+            DriftIgnore::new(
+                "/theme".to_owned(),
+                DriftIgnoreKind::Value {
+                    desired: Some(Val::String("dark".to_owned())),
+                    live: Some(Val::String("dark".to_owned())),
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            DriftIgnore::new(
+                "/theme".to_owned(),
+                DriftIgnoreKind::Value {
+                    desired: None,
+                    live: Some(Val::Null),
+                },
+            )
+            .is_ok()
+        );
     }
 }

@@ -1,9 +1,10 @@
 //! Strict RFC 8259 JSON parser and canonical 2-space pretty emitter.
 
 use std::cell::Cell;
+use std::io;
 
 use serde::Serialize;
-use serde::de::DeserializeSeed as _;
+use serde::de::DeserializeSeed;
 use serde_json::Deserializer;
 
 use crate::domain::Val;
@@ -20,14 +21,28 @@ pub fn parse(raw: &str) -> Result<Val, CodecError> {
 
 /// Parses strict JSON under custom `max_depth` and `max_nodes` bounds without leaking snippets.
 pub fn parse_with_limits(raw: &str, max_depth: usize, max_nodes: usize) -> Result<Val, CodecError> {
+    let node_count = Cell::new(0usize);
+    let seed_reason = Cell::new(None);
+    let seed = ValSeed::new(max_depth, max_nodes, &node_count, &seed_reason);
+    parse_seed_with_limits(raw, max_depth, max_nodes, &seed_reason, seed)
+}
+
+/// Runs the `O(1)`-memory JSON lexical budget pre-scan and deserializes `raw` using `seed`
+/// without leaking source snippets on failure.
+pub(super) fn parse_seed_with_limits<'de, S>(
+    raw: &'de str,
+    max_depth: usize,
+    max_nodes: usize,
+    seed_reason: &Cell<Option<&'static str>>,
+    seed: S,
+) -> Result<S::Value, CodecError>
+where
+    S: DeserializeSeed<'de>,
+{
     let stripped = raw.strip_prefix(UTF8_BOM).unwrap_or(raw);
     check_brace_lexical_budget(stripped, max_depth, max_nodes, false, FORMAT_LABEL)?;
 
-    let node_count = Cell::new(0usize);
-    let seed_reason = Cell::new(None);
     let mut deserializer = Deserializer::from_str(stripped);
-    let seed = ValSeed::new(max_depth, max_nodes, &node_count, &seed_reason);
-
     let parsed = seed
         .deserialize(&mut deserializer)
         .map_err(|error| format_json_error(&error, seed_reason.get()))?;
@@ -51,6 +66,43 @@ pub(super) fn emit_serializable<T: Serialize + ?Sized>(value: &T) -> Result<Stri
     Ok(rendered)
 }
 
+/// Error returned by [`emit_serializable_capped`] when output exceeds the byte cap or fails.
+#[derive(Debug)]
+pub(super) enum CappedSerializeError {
+    /// Serialized UTF-8 output (including the trailing newline) would exceed the caller's cap.
+    TooLarge,
+    /// Underlying `serde_json` serialization failed before hitting the cap.
+    Serialize(CodecError),
+}
+
+/// Serializes `value` as 2-space pretty JSON terminated by `\n`, failing with
+/// [`CappedSerializeError::TooLarge`] as soon as output would exceed `max_bytes` instead of
+/// buffering the full payload.
+pub(super) fn emit_serializable_capped<T: Serialize + ?Sized>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CappedSerializeError> {
+    let mut writer = BoundedWriter {
+        bytes: Vec::new(),
+        max_bytes,
+        exceeded: false,
+    };
+    if let Err(error) = serde_json::to_writer_pretty(&mut writer, value) {
+        return if writer.exceeded {
+            Err(CappedSerializeError::TooLarge)
+        } else {
+            Err(CappedSerializeError::Serialize(CodecError::Serialize(
+                format!("JSON serialization failed: {error}"),
+            )))
+        };
+    }
+    if writer.bytes.len() >= max_bytes {
+        return Err(CappedSerializeError::TooLarge);
+    }
+    writer.bytes.push(b'\n');
+    Ok(writer.bytes)
+}
+
 fn format_json_error(error: &serde_json::Error, seed_reason: Option<&'static str>) -> CodecError {
     if let Some(reason) = seed_reason {
         return CodecError::Parse(format!(
@@ -65,6 +117,28 @@ fn format_json_error(error: &serde_json::Error, seed_reason: Option<&'static str
         error.line(),
         error.column()
     ))
+}
+
+struct BoundedWriter {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl io::Write for BoundedWriter {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        if chunk.len() > self.max_bytes.saturating_sub(self.bytes.len()) {
+            self.exceeded = true;
+            return Err(io::Error::other("JSON output exceeds byte limit"));
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = self;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -129,5 +203,29 @@ mod tests {
             entries.get("max"),
             Some(&Val::Int(IntVal::from_u64(u64::MAX)))
         );
+    }
+
+    #[test]
+    fn emit_serializable_capped_enforces_exact_trailing_newline_boundary() {
+        let value = ["alpha", "beta"];
+        let rendered = emit_serializable(&value).unwrap();
+        let exact = rendered.len();
+
+        assert_eq!(
+            emit_serializable_capped(&value, exact).unwrap().as_slice(),
+            rendered.as_bytes()
+        );
+        assert!(matches!(
+            emit_serializable_capped(&value, exact - 1),
+            Err(CappedSerializeError::TooLarge)
+        ));
+        assert!(matches!(
+            emit_serializable_capped(&value, 0),
+            Err(CappedSerializeError::TooLarge)
+        ));
+        assert!(matches!(
+            emit_serializable_capped(&"x".repeat(64), 10),
+            Err(CappedSerializeError::TooLarge)
+        ));
     }
 }

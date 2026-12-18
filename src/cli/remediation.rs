@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 
 use crate::domain::{RemediationArgv, StateKey};
-use crate::report::{NextStep, Verb};
+use crate::report::{NextStep, NextStepAction, Verb};
 
 use super::args::{CliHostArgs, LONG_HOME, LONG_MANIFEST, LONG_STATE_DIR, SHORT_KEY};
 
@@ -11,16 +11,38 @@ const POSIX_RESERVED_WORDS: &[&str] = &[
     "if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "while", "until", "for", "in",
 ];
 
-/// Builds a copy-pasteable `reset -k ...` follow-up step, omitting it when any path override is non-UTF-8.
+/// Builds copy-pasteable `reset -k ...` and (when eligible) `ignore -k ...` follow-up steps,
+/// omitting any step when a host path override is non-UTF-8.
 pub(super) fn build_next_steps(
     prefix: &RemediationArgv,
     host: &CliHostArgs,
     reset_keys: &[&StateKey],
+    ignore_keys: &[&StateKey],
+) -> Vec<NextStep> {
+    let mut steps = Vec::new();
+    let reset_prefix: Vec<&str> = prefix.as_slice().iter().map(String::as_str).collect();
+    if let Some(step) = build_command_step(NextStepAction::Reset, &reset_prefix, host, reset_keys) {
+        steps.push(step);
+    }
+    let ignore_prefix = [env!("CARGO_PKG_NAME"), Verb::Ignore.as_str()];
+    if let Some(step) =
+        build_command_step(NextStepAction::Ignore, &ignore_prefix, host, ignore_keys)
+    {
+        steps.push(step);
+    }
+    steps
+}
+
+fn build_command_step(
+    action: NextStepAction,
+    prefix: &[&str],
+    host: &CliHostArgs,
+    keys: &[&StateKey],
 ) -> Option<NextStep> {
-    if reset_keys.is_empty() {
+    if keys.is_empty() {
         return None;
     }
-    let mut argv = prefix.as_slice().to_vec();
+    let mut argv: Vec<String> = prefix.iter().map(|token| (*token).to_owned()).collect();
     if let Some(home) = &host.home {
         push_override_flag(&mut argv, LONG_HOME, home.as_os_str())?;
     }
@@ -31,7 +53,7 @@ pub(super) fn build_next_steps(
         push_override_flag(&mut argv, LONG_STATE_DIR, state_dir.as_os_str())?;
     }
     let key_flag = format!("-{SHORT_KEY}");
-    for key in reset_keys {
+    for key in keys {
         argv.push(key_flag.clone());
         argv.push(key.as_str().to_owned());
     }
@@ -41,7 +63,7 @@ pub(super) fn build_next_steps(
         .map(|(index, arg)| quote_shell_arg(index, arg))
         .collect::<Option<Vec<_>>>()?;
     Some(NextStep {
-        action: Verb::Reset.as_str(),
+        action,
         argv,
         command: quoted.join(" "),
     })
@@ -93,7 +115,8 @@ mod tests {
         let beta = StateKey::parse("beta").unwrap();
         let keys = [&alpha, &beta];
 
-        let step = build_next_steps(&RemediationArgv::default(), &host, &keys).unwrap();
+        let steps = build_next_steps(&RemediationArgv::default(), &host, &keys, &keys);
+        let step = &steps[0];
         assert_eq!(
             step.argv,
             vec![
@@ -110,6 +133,11 @@ mod tests {
             ]
         );
         assert_eq!(shlex::split(&step.command).unwrap(), step.argv);
+        assert_eq!(steps[1].action, NextStepAction::Ignore);
+        assert_eq!(
+            &steps[1].argv[steps[1].argv.len() - 4..],
+            ["-k", "alpha", "-k", "beta"]
+        );
     }
 
     #[test]
@@ -126,10 +154,16 @@ mod tests {
         let reserved_prefix =
             RemediationArgv::parse(vec!["if".to_owned(), CMD_RESET.to_owned()]).unwrap();
 
-        let step = build_next_steps(&prefix, &CliHostArgs::default(), &keys).unwrap();
-        let reserved_step =
-            build_next_steps(&reserved_prefix, &CliHostArgs::default(), &keys).unwrap();
-        assert!(build_next_steps(&RemediationArgv::default(), &non_utf8_host, &keys).is_none());
+        let step = build_next_steps(&prefix, &CliHostArgs::default(), &keys, &[])
+            .pop()
+            .unwrap();
+        let reserved_step = build_next_steps(&reserved_prefix, &CliHostArgs::default(), &keys, &[])
+            .pop()
+            .unwrap();
+        assert_eq!(
+            build_next_steps(&RemediationArgv::default(), &non_utf8_host, &keys, &[]),
+            Vec::new()
+        );
         assert!(step.command.starts_with("'FOO=bar' "));
         assert!(reserved_step.command.starts_with("'if' "));
         assert_eq!(shlex::split(&step.command).unwrap(), step.argv);

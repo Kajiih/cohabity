@@ -9,8 +9,8 @@ use serde::{Serialize, Serializer};
 use crate::analysis::{Discovery, DiscoveryOutcome, HostState, ProbedStateDir, Validation};
 use crate::diff::PatchOp;
 use crate::domain::{
-    Diagnostic, DiagnosticCode, DiagnosticSubject, GroupName, IntRepr, Scope, StateKey,
-    TargetSelector, Val,
+    Diagnostic, DiagnosticCode, DiagnosticSubject, DriftIgnore, DriftIgnoreKind, GroupName,
+    IntRepr, Scope, StateKey, TargetSelector, Val,
 };
 use crate::locate::{HostContext, PathSource};
 use crate::plan::{
@@ -206,7 +206,7 @@ struct JsonNextStep<'a> {
 impl<'a> JsonNextStep<'a> {
     fn from_step(step: &'a NextStep) -> Self {
         Self {
-            action: step.action,
+            action: step.action.as_str(),
             argv: &step.argv,
             command: &step.command,
         }
@@ -339,6 +339,8 @@ struct JsonEntry<'a> {
     condition: JsonCondition<'a>,
     action: JsonAction<'a>,
     result: JsonEntryResult<'a>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    active_ignores: Vec<JsonDriftIgnore<'a>>,
 }
 
 impl<'a> JsonEntry<'a> {
@@ -348,6 +350,52 @@ impl<'a> JsonEntry<'a> {
             condition: JsonCondition::from_condition(&executed.condition),
             action: JsonAction::from_action(&executed.action),
             result: JsonEntryResult::from_result(&executed.result),
+            active_ignores: executed
+                .active_ignores
+                .iter()
+                .map(JsonDriftIgnore::from_ignore)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum JsonDriftIgnore<'a> {
+    SetAdd {
+        pointer: &'a str,
+        value: JsonVal<'a>,
+    },
+    SetRemove {
+        pointer: &'a str,
+        value: JsonVal<'a>,
+    },
+    Value {
+        pointer: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        desired: Option<JsonVal<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        live: Option<JsonVal<'a>>,
+    },
+}
+
+impl<'a> JsonDriftIgnore<'a> {
+    fn from_ignore(ignore: &'a DriftIgnore) -> Self {
+        let pointer = ignore.pointer();
+        match ignore.kind() {
+            DriftIgnoreKind::SetAdd(value) => Self::SetAdd {
+                pointer,
+                value: JsonVal(value),
+            },
+            DriftIgnoreKind::SetRemove(value) => Self::SetRemove {
+                pointer,
+                value: JsonVal(value),
+            },
+            DriftIgnoreKind::Value { desired, live } => Self::Value {
+                pointer,
+                desired: desired.as_ref().map(JsonVal),
+                live: live.as_ref().map(JsonVal),
+            },
         }
     }
 }
@@ -923,6 +971,9 @@ mod tests {
                     condition: Condition::Drifted(Drift::Structural(conflict)),
                     action: ExecutedAction::Blocked,
                     result: EntryResult::NotAttempted,
+                    active_ignores: Vec::new(),
+                    stored_ignore_count: 0,
+                    ignore_eligible: false,
                 },
                 ExecutedItem {
                     target: TargetId {
@@ -936,6 +987,9 @@ mod tests {
                     }),
                     action: ExecutedAction::Blocked,
                     result: EntryResult::NotAttempted,
+                    active_ignores: Vec::new(),
+                    stored_ignore_count: 0,
+                    ignore_eligible: false,
                 },
             ],
         };
@@ -1006,6 +1060,9 @@ mod tests {
                         baseline: None,
                     },
                     result: EntryResult::Partial { diagnostic: None },
+                    active_ignores: Vec::new(),
+                    stored_ignore_count: 0,
+                    ignore_eligible: false,
                 },
                 ExecutedItem {
                     target: TargetId {
@@ -1021,6 +1078,9 @@ mod tests {
                         baseline: None,
                     },
                     result: EntryResult::Failed(failure_diagnostic.clone()),
+                    active_ignores: Vec::new(),
+                    stored_ignore_count: 0,
+                    ignore_eligible: false,
                 },
             ],
         };

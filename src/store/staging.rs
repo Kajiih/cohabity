@@ -851,10 +851,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::domain::MAX_FILE_BYTES;
     use crate::domain::{
         AbsDir, BackupSuffix, CancelAfterPolls, FileMode, Interrupted, NeverCancel, RelPath,
     };
-    use crate::store::io::MAX_FILE_BYTES;
     use crate::store::txn::InspectedTarget;
 
     struct TestHome {

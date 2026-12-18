@@ -1,19 +1,18 @@
 //! Retired orphan baseline reconciliation into semantic [`PlanItem`]s.
 
-use crate::analysis::Policy;
 use crate::domain::{AliasMode, BaselineRecord};
 use crate::optic::OwnershipOptic;
 
 use super::model::{
-    BaselineAction, Change, ClassifiedOutcome, Condition, Drift, DropReason, LiveProjection,
-    OrphanLiveState, OrphanTargetInput, PlanAction, PlanItem, TargetAction, TargetId,
-    project_live_doc,
+    BaselineAction, Change, ClassifiedOutcome, Condition, Drift, DriftPolicy, DropReason,
+    LiveProjection, OrphanLiveState, OrphanTargetInput, PlanAction, PlanItem, TargetAction,
+    TargetId, project_live_doc,
 };
 use super::reconcile::reconcile_orphan;
 
 /// Evaluates selected retired baselines into command-free semantic [`PlanItem`]s.
 pub(super) fn evaluate_orphans(
-    policy: Policy,
+    policy: DriftPolicy,
     inputs: Vec<OrphanTargetInput<'_>>,
 ) -> Vec<PlanItem> {
     inputs
@@ -22,38 +21,33 @@ pub(super) fn evaluate_orphans(
         .collect()
 }
 
-fn evaluate_single_orphan(policy: Policy, input: OrphanTargetInput<'_>) -> PlanItem {
+fn evaluate_single_orphan(policy: DriftPolicy, input: OrphanTargetInput<'_>) -> PlanItem {
     let record = input.record;
-    let outcome = classify_orphan(policy, record, input.live);
-    PlanItem {
-        target: TargetId {
-            path: record.rel_path.clone(),
-            key: record.state_key.clone(),
-            group: record.group.clone(),
-            retired: true,
-        },
-        condition: outcome.condition,
-        action: outcome.action,
-    }
+    classify_orphan(policy, record, input.live).into_plan_item(TargetId {
+        path: record.rel_path.clone(),
+        key: record.state_key.clone(),
+        group: record.group.clone(),
+        retired: true,
+    })
 }
 
 fn classify_orphan(
-    policy: Policy,
+    policy: DriftPolicy,
     record: &BaselineRecord,
     live: OrphanLiveState,
 ) -> ClassifiedOutcome {
     let doc = match live {
         OrphanLiveState::PartialOrphan => {
-            return ClassifiedOutcome {
-                condition: Condition::Pending(Change::DropBaseline(DropReason::PartialOrphan)),
-                action: PlanAction::Baseline(BaselineAction::remove(record.state_key.clone())),
-            };
+            return ClassifiedOutcome::plain(
+                Condition::Pending(Change::DropBaseline(DropReason::PartialOrphan)),
+                PlanAction::Baseline(BaselineAction::remove(record.state_key.clone())),
+            );
         }
         OrphanLiveState::AbsentOrSymlink => {
-            return ClassifiedOutcome {
-                condition: Condition::Pending(Change::DropBaseline(DropReason::AbsentOrSymlink)),
-                action: PlanAction::Baseline(BaselineAction::remove(record.state_key.clone())),
-            };
+            return ClassifiedOutcome::plain(
+                Condition::Pending(Change::DropBaseline(DropReason::AbsentOrSymlink)),
+                PlanAction::Baseline(BaselineAction::remove(record.state_key.clone())),
+            );
         }
         OrphanLiveState::Regular { doc } => doc,
     };
@@ -72,29 +66,31 @@ fn classify_orphan(
 
     let set_paths = record.domain.canonical_set_pointers();
     match reconcile_orphan(canonical_base.as_ref(), &live_projection, &set_paths) {
-        Ok(()) => ClassifiedOutcome {
-            condition: Condition::Pending(Change::Unlink),
-            action: PlanAction::Target {
+        Ok(()) => ClassifiedOutcome::plain(
+            Condition::Pending(Change::Unlink),
+            PlanAction::Target {
                 op: TargetAction::UnlinkRegular { backup: false },
                 baseline: Some(BaselineAction::remove(record.state_key.clone())),
             },
-        },
+        ),
         Err(conflict) => drifted_orphan(policy, record, Drift::Structural(conflict)),
     }
 }
 
-fn drifted_orphan(policy: Policy, record: &BaselineRecord, drift: Drift) -> ClassifiedOutcome {
-    let action = match policy {
-        Policy::Converge => PlanAction::Blocked,
-        Policy::Force => PlanAction::Target {
+fn drifted_orphan(policy: DriftPolicy, record: &BaselineRecord, drift: Drift) -> ClassifiedOutcome {
+    let action = if policy.is_force() {
+        PlanAction::Target {
             op: TargetAction::UnlinkRegular { backup: true },
             baseline: Some(BaselineAction::remove(record.state_key.clone())),
-        },
+        }
+    } else {
+        PlanAction::Blocked
     };
-    ClassifiedOutcome {
-        condition: Condition::Drifted(drift),
-        action,
+    let mut outcome = ClassifiedOutcome::plain(Condition::Drifted(drift), action);
+    if !policy.is_force() {
+        outcome.stored_ignore_count = record.ignores.len();
     }
+    outcome
 }
 
 #[cfg(test)]
@@ -104,10 +100,10 @@ mod tests {
     use super::*;
     use crate::analysis::{BaselineIndex, Manifest};
     use crate::domain::{
-        AliasMode, ConfigFormat, GuardedPath, IntVal, ManifestSettings, RelPath, StateKey,
-        TargetDomain, Val,
+        AliasMode, ConfigFormat, DriftIgnore, DriftIgnoreKind, GuardedPath, IntVal,
+        ManifestSettings, RelPath, StateKey, TargetDomain, Val,
     };
-    use crate::plan::{Plan, ReconcileInputs, Verdict, plan_reconciliation};
+    use crate::plan::{Plan, PlanPolicy, ReconcileInputs, Verdict, plan_reconciliation};
 
     const RETIRED_TOML: &str = "old.toml";
 
@@ -144,10 +140,11 @@ mod tests {
             format,
             domain,
             base_projection,
+            ignores: Vec::new(),
         }
     }
 
-    fn run_orphan(policy: Policy, record: &BaselineRecord, live: OrphanLiveState) -> Plan {
+    fn run_orphan(policy: PlanPolicy<'_>, record: &BaselineRecord, live: OrphanLiveState) -> Plan {
         let manifest = Manifest::validate_parts(ManifestSettings::default(), Vec::new()).unwrap();
         let index = BaselineIndex::new(&manifest, [record.clone()]).unwrap();
         plan_reconciliation(
@@ -158,6 +155,7 @@ mod tests {
                 orphans: vec![OrphanTargetInput { record, live }],
             },
         )
+        .unwrap()
     }
 
     #[test]
@@ -180,7 +178,11 @@ mod tests {
             )]),
         );
 
-        let plan = run_orphan(Policy::Converge, &record, OrphanLiveState::PartialOrphan);
+        let plan = run_orphan(
+            PlanPolicy::Converge,
+            &record,
+            OrphanLiveState::PartialOrphan,
+        );
         assert_eq!(plan.summary().verdict, Verdict::Housekeeping);
         assert_eq!(
             plan.items[0].condition,
@@ -199,7 +201,11 @@ mod tests {
             map_of(vec![("k", Val::Int(IntVal::from_i64(1)))]),
         );
 
-        let plan = run_orphan(Policy::Converge, &record, OrphanLiveState::AbsentOrSymlink);
+        let plan = run_orphan(
+            PlanPolicy::Converge,
+            &record,
+            OrphanLiveState::AbsentOrSymlink,
+        );
         assert_eq!(plan.summary().verdict, Verdict::Housekeeping);
         assert_eq!(
             plan.items[0].condition,
@@ -221,19 +227,19 @@ mod tests {
         let drifted = map_of(vec![("k", Val::Int(IntVal::from_i64(2)))]);
 
         let clean = run_orphan(
-            Policy::Converge,
+            PlanPolicy::Converge,
             &record,
             OrphanLiveState::Regular { doc: Ok(base) },
         );
         let blocked = run_orphan(
-            Policy::Converge,
+            PlanPolicy::Converge,
             &record,
             OrphanLiveState::Regular {
                 doc: Ok(drifted.clone()),
             },
         );
         let forced = run_orphan(
-            Policy::Force,
+            PlanPolicy::Force,
             &record,
             OrphanLiveState::Regular { doc: Ok(drifted) },
         );
@@ -257,8 +263,8 @@ mod tests {
             doc: Err("invalid TOML".to_owned()),
         };
 
-        let blocked = run_orphan(Policy::Converge, &record, broken.clone());
-        let forced = run_orphan(Policy::Force, &record, broken);
+        let blocked = run_orphan(PlanPolicy::Converge, &record, broken.clone());
+        let forced = run_orphan(PlanPolicy::Force, &record, broken);
 
         assert!(matches!(
             blocked.items[0].condition,
@@ -266,5 +272,58 @@ mod tests {
         ));
         assert!(!blocked.is_committable());
         assert!(forced.items[0].action.needs_backup());
+    }
+
+    #[test]
+    fn blocked_drifted_orphan_retains_stored_ignore_count_until_forced() {
+        let base = map_of(vec![("k", Val::Int(IntVal::from_i64(1)))]);
+        let mut record = baseline_record(
+            RETIRED_TOML,
+            "retired-toml",
+            ConfigFormat::Toml,
+            whole_domain(),
+            base.clone(),
+        );
+        record.ignores = vec![
+            DriftIgnore::new(
+                "/k".to_owned(),
+                DriftIgnoreKind::Value {
+                    desired: Some(Val::Int(IntVal::from_i64(1))),
+                    live: Some(Val::Int(IntVal::from_i64(2))),
+                },
+            )
+            .unwrap(),
+        ];
+        let structural = run_orphan(
+            PlanPolicy::Converge,
+            &record,
+            OrphanLiveState::Regular {
+                doc: Ok(map_of(vec![("k", Val::Int(IntVal::from_i64(2)))])),
+            },
+        );
+        let parse_error = run_orphan(
+            PlanPolicy::Converge,
+            &record,
+            OrphanLiveState::Regular {
+                doc: Err("invalid TOML".to_owned()),
+            },
+        );
+        let forced = run_orphan(
+            PlanPolicy::Force,
+            &record,
+            OrphanLiveState::Regular {
+                doc: Err("invalid TOML".to_owned()),
+            },
+        );
+        let clean = run_orphan(
+            PlanPolicy::Converge,
+            &record,
+            OrphanLiveState::Regular { doc: Ok(base) },
+        );
+
+        assert_eq!(structural.items[0].stored_ignore_count, 1);
+        assert_eq!(parse_error.items[0].stored_ignore_count, 1);
+        assert_eq!(forced.items[0].stored_ignore_count, 0);
+        assert_eq!(clean.items[0].stored_ignore_count, 0);
     }
 }

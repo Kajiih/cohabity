@@ -407,6 +407,119 @@ pub const fn format_pointer_label(wire: &str) -> &str {
     if wire.is_empty() { "\"\"" } else { wire }
 }
 
+/// Validates an RFC 6901 pointer without allocating, rejecting bare `"/"`, missing leading
+/// slashes, and malformed `~` escapes.
+pub fn validate_rfc6901_pointer(raw: &str) -> Result<(), ValidationError> {
+    let Some(rest) = strip_rfc6901_leading_slash(raw)? else {
+        return Ok(());
+    };
+    for token in rest.split('/') {
+        let mut characters = token.chars();
+        while let Some(character) = characters.next() {
+            if character != ESCAPE_TILDE {
+                continue;
+            }
+            match characters.next() {
+                Some('0' | '1') => {}
+                Some(other) => return Err(invalid_escape_error(other)),
+                None => return Err(dangling_escape_error()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compares two validated RFC 6901 pointers lexicographically by raw encoded reference token
+/// without allocating, placing each prefix immediately before the contiguous range of its
+/// descendants (for example `"/a" < "/a/b" < "/a/c" < "/a-b"`), so any overlapping pair yields an
+/// adjacent overlapping pair in sorted order.
+#[must_use]
+pub fn cmp_rfc6901_pointers(left: &str, right: &str) -> Ordering {
+    let left_segments = left
+        .strip_prefix('/')
+        .into_iter()
+        .flat_map(|rest| rest.split('/'));
+    let right_segments = right
+        .strip_prefix('/')
+        .into_iter()
+        .flat_map(|rest| rest.split('/'));
+    left_segments.cmp(right_segments)
+}
+
+/// Returns `true` when `candidate` equals, prefixes, or is prefixed by any entry in
+/// `sorted_disjoint` (which must be pairwise prefix-disjoint and ordered by
+/// [`cmp_rfc6901_pointers`]), in `O(log N)` segment-sequence comparisons with zero allocations.
+#[must_use]
+pub fn sorted_pointers_overlap(sorted_disjoint: &[&str], candidate: &str) -> bool {
+    match sorted_disjoint.binary_search_by(|entry| cmp_rfc6901_pointers(entry, candidate)) {
+        Ok(_) => true,
+        Err(index) => {
+            index
+                .checked_sub(1)
+                .is_some_and(|prev| rfc6901_pointers_overlap(sorted_disjoint[prev], candidate))
+                || sorted_disjoint
+                    .get(index)
+                    .is_some_and(|next| rfc6901_pointers_overlap(candidate, next))
+        }
+    }
+}
+
+/// Parses an RFC 6901 pointer into decoded reference tokens, rejecting bare `"/"`, missing
+/// leading slashes, and malformed `~` escapes.
+pub fn decode_rfc6901_segments(raw: &str) -> Result<Vec<String>, ValidationError> {
+    let Some(rest) = strip_rfc6901_leading_slash(raw)? else {
+        return Ok(Vec::new());
+    };
+    rest.split('/').map(unescape_rfc6901_segment).collect()
+}
+
+/// Canonicalizes each token of a validated RFC 6901 pointer under `alias_mode` in a single pass,
+/// borrowing `raw` directly whenever no `_` is present or `alias_mode` is [`AliasMode::None`].
+/// Any `~0`/`~1`-escaped token contains non-identifier characters once decoded, so
+/// [`protojson_canonical_key`] leaves it unchanged.
+#[must_use]
+pub fn canonicalize_raw_rfc6901_pointer(raw: &str, alias_mode: AliasMode) -> Cow<'_, str> {
+    if alias_mode == AliasMode::None || raw.is_empty() || !raw.contains('_') {
+        return Cow::Borrowed(raw);
+    }
+    let Some(rest) = raw.strip_prefix('/') else {
+        return Cow::Borrowed(raw);
+    };
+    let mut out = String::with_capacity(raw.len());
+    for token in rest.split('/') {
+        out.push('/');
+        out.push_str(protojson_canonical_key(token).as_ref());
+    }
+    Cow::Owned(out)
+}
+
+/// Parses an RFC 6901 array index token (`"0"` or `[1-9][0-9]*`, rejecting leading zeros and signs).
+#[must_use]
+pub fn parse_rfc6901_array_index(token: &str) -> Option<usize> {
+    if token.is_empty()
+        || (token.len() > 1 && token.starts_with('0'))
+        || !token.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    token.parse::<usize>().ok()
+}
+
+/// Returns `true` when canonical RFC 6901 pointers `left` and `right` are equal or one is a
+/// strict segment-boundary prefix of the other.
+#[must_use]
+pub fn rfc6901_pointers_overlap(left: &str, right: &str) -> bool {
+    is_rfc6901_prefix(left, right) || is_rfc6901_prefix(right, left)
+}
+
+fn is_rfc6901_prefix(prefix: &str, target: &str) -> bool {
+    prefix.is_empty()
+        || prefix == target
+        || (target.len() > prefix.len()
+            && target.starts_with(prefix)
+            && target.as_bytes()[prefix.len()] == b'/')
+}
+
 fn parse_literal_segments(raw: &str, label: &str) -> Result<Vec<String>, ValidationError> {
     let segments = decode_rfc6901_segments(raw)?;
     if segments.iter().any(|segment| segment == WILDCARD_TOKEN) {
@@ -417,21 +530,20 @@ fn parse_literal_segments(raw: &str, label: &str) -> Result<Vec<String>, Validat
     Ok(segments)
 }
 
-fn decode_rfc6901_segments(raw: &str) -> Result<Vec<String>, ValidationError> {
+fn strip_rfc6901_leading_slash(raw: &str) -> Result<Option<&str>, ValidationError> {
     if raw.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     if raw == "/" {
         return Err(ValidationError::new(
             "bare `\"/\"` pointer is rejected as ambiguous; use `\"\"` for document root",
         ));
     }
-    let Some(rest) = raw.strip_prefix('/') else {
-        return Err(ValidationError::new(format!(
+    raw.strip_prefix('/').map(Some).ok_or_else(|| {
+        ValidationError::new(format!(
             "RFC 6901 pointer `{raw}` must be empty or start with `/`"
-        )));
-    };
-    rest.split('/').map(unescape_rfc6901_segment).collect()
+        ))
+    })
 }
 
 /// Unescapes a single RFC 6901 reference token (`~1` → `/`, `~0` → `~`) in one pass.
@@ -446,19 +558,21 @@ fn unescape_rfc6901_segment(raw: &str) -> Result<String, ValidationError> {
         match characters.next() {
             Some('0') => out.push('~'),
             Some('1') => out.push('/'),
-            Some(other) => {
-                return Err(ValidationError::new(format!(
-                    "invalid RFC 6901 escape `~{other}` in pointer token"
-                )));
-            }
-            None => {
-                return Err(ValidationError::new(
-                    "dangling `~` escape at end of RFC 6901 pointer token",
-                ));
-            }
+            Some(other) => return Err(invalid_escape_error(other)),
+            None => return Err(dangling_escape_error()),
         }
     }
     Ok(out)
+}
+
+fn invalid_escape_error(other: char) -> ValidationError {
+    ValidationError::new(format!(
+        "invalid RFC 6901 escape `~{other}` in pointer token"
+    ))
+}
+
+fn dangling_escape_error() -> ValidationError {
+    ValidationError::new("dangling `~` escape at end of RFC 6901 pointer token")
 }
 
 fn encode_rfc6901_segments(segments: &[String]) -> String {
@@ -1146,7 +1260,6 @@ mod tests {
         assert!(set_prefixes_runtime.is_err());
         assert!(root_set_with_runtime.is_err());
     }
-
     #[test]
     fn sorted_domain_validation_catches_non_adjacent_wildcards_and_keeps_canonical_order() {
         let interleaved_runtime = TargetDomain::new(
@@ -1185,5 +1298,29 @@ mod tests {
         assert!(set_hits_wildcard_container.is_err());
         assert!(runtime_under_wildcard_like_key.is_ok());
         assert_eq!(set_canonical, "/userSettings/a~1b/allowList");
+    }
+
+    #[test]
+    fn cmp_and_sorted_pointers_overlap_handle_hyphen_neighbors_and_root() {
+        let mut pointers = ["/a-b", "/a/b", "/a", ""];
+        pointers.sort_unstable_by(|left, right| cmp_rfc6901_pointers(left, right));
+        let disjoint = ["/a", "/a-b"];
+
+        assert_eq!(pointers, ["", "/a", "/a/b", "/a-b"]);
+        assert!(sorted_pointers_overlap(&disjoint, "/a/b"));
+        assert!(!sorted_pointers_overlap(&disjoint, "/a-c"));
+        assert!(sorted_pointers_overlap(&disjoint, ""));
+    }
+
+    #[test]
+    fn validate_and_canonicalize_raw_pointer_handle_escapes_and_rejections() {
+        let canonical =
+            canonicalize_raw_rfc6901_pointer("/user_settings/a_b~1c", AliasMode::Protojson);
+        let borrowed = canonicalize_raw_rfc6901_pointer("/userSettings/a", AliasMode::Protojson);
+
+        assert_eq!(canonical, "/userSettings/a_b~1c");
+        assert!(matches!(borrowed, Cow::Borrowed("/userSettings/a")));
+        assert!(validate_rfc6901_pointer("/").is_err());
+        assert!(validate_rfc6901_pointer("/bad~2").is_err());
     }
 }

@@ -10,8 +10,22 @@ mod trie;
 pub use self::project::{BaseCoverage, ProjectError};
 pub use self::trie::{I2Violation, OwnershipOptic};
 
-use self::alias::{EntryMatch, lookup_entry};
-use crate::domain::{AmbiguousAlias, PointerBuilder, TargetDomain, Val};
+use std::collections::BTreeMap;
+
+use self::alias::{EntryMatch, lookup_entry, lookup_key_name};
+use self::trie::{GuardedChild, GuardedOptic, OpticNode};
+use crate::domain::{
+    AliasMode, AmbiguousAlias, PointerBuilder, TargetDomain, Val, parse_rfc6901_array_index,
+};
+
+/// Single-pointer override spliced into a desired tree or projection for an active drift ignore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverrideAction {
+    /// Insert or replace the value at the pointer.
+    Set(Val),
+    /// Remove the mapping entry at the pointer.
+    Remove,
+}
 
 /// Result of resolving literal mapping segments against a [`Val`] under an [`OwnershipOptic`]'s
 /// aliasing mode.
@@ -66,6 +80,53 @@ impl ValidatedDesired {
     /// `runtimePaths` holes while halting on guarded/hole protojson alias collisions.
     pub fn put(&self, live: &Val) -> Result<Val, AmbiguousAlias> {
         graft::graft_tree(&self.optic.root, &self.tree, live, self.optic.alias_mode)
+    }
+
+    /// Grafts this validated desired tree with active drift-ignore `overrides` spliced into a
+    /// cloned copy of the raw desired tree (preserving missing-parent `runtimePaths` hole seeds),
+    /// pruning any emptied unowned routing ancestor that is also absent from `live`.
+    pub fn put_with_overrides(
+        &self,
+        live: &Val,
+        overrides: &[(Vec<String>, OverrideAction)],
+    ) -> Result<Val, AmbiguousAlias> {
+        if overrides.is_empty() {
+            return self.put(live);
+        }
+        let mut effective = self.tree.clone();
+        for (segments, action) in overrides {
+            splice_override(&mut effective, segments, action, self.optic.alias_mode);
+        }
+        let mut grafted =
+            graft::graft_tree(&self.optic.root, &effective, live, self.optic.alias_mode)?;
+        prune_absent_empty_routing(
+            &self.optic.root,
+            &mut grafted,
+            Some(live),
+            self.optic.alias_mode,
+        );
+        Ok(grafted)
+    }
+
+    /// Returns a cloned copy of [`Self::projection`] with canonical-key `overrides` applied,
+    /// pruning any emptied unowned routing ancestor that is absent from `live_projection`.
+    #[must_use]
+    pub fn project_with_overrides(
+        &self,
+        live_projection: &Val,
+        overrides: &[(Vec<String>, OverrideAction)],
+    ) -> Val {
+        let mut effective = self.projection.clone();
+        for (segments, action) in overrides {
+            splice_override(&mut effective, segments, action, AliasMode::None);
+        }
+        prune_absent_empty_routing(
+            &self.optic.root,
+            &mut effective,
+            Some(live_projection),
+            AliasMode::None,
+        );
+        effective
     }
 
     /// Grafts this validated desired tree during `reset`, dropping only colliding live branches
@@ -155,6 +216,309 @@ impl OwnershipOptic {
             }
         }
         PathLookup::Found(current)
+    }
+
+    /// Validates that canonical `segments` address a spliceable strict guarded location whose
+    /// `desired_projection` and `live_projection` match `expected_desired` and `expected_live`,
+    /// returning the corresponding [`OverrideAction`] while the waiver remains active.
+    ///
+    /// Prefix segments must stay aligned in container kind (`Map` vs. `Array`), except across
+    /// `OpticNode::Routing` ancestors where an absent live mapping is permitted when
+    /// `expected_live` is `None`. Array-element waivers require equal-length arrays and present
+    /// elements on both sides, and root waivers disallow removal.
+    #[must_use]
+    pub fn resolve_value_override(
+        &self,
+        desired_projection: &Val,
+        live_projection: &Val,
+        segments: &[String],
+        expected_desired: Option<&Val>,
+        expected_live: Option<&Val>,
+    ) -> Option<OverrideAction> {
+        let Some((last, prefix)) = segments.split_last() else {
+            let (Some(desired_val), Some(live_val)) = (expected_desired, expected_live) else {
+                return None;
+            };
+            return (matches!(self.root, OpticNode::Guarded(_))
+                && desired_projection == desired_val
+                && live_projection == live_val)
+                .then(|| OverrideAction::Set(live_val.clone()));
+        };
+        let mut cursor = WalkState {
+            node: WalkNode::from_optic(&self.root),
+            desired: desired_projection,
+            live: Some(live_projection),
+        };
+        for segment in prefix {
+            cursor = step_walk_prefix(&cursor, segment, self.alias_mode)?;
+        }
+        resolve_walk_leaf(
+            &cursor,
+            last,
+            expected_desired,
+            expected_live,
+            self.alias_mode,
+        )
+    }
+}
+
+struct WalkState<'a> {
+    node: WalkNode<'a>,
+    desired: &'a Val,
+    live: Option<&'a Val>,
+}
+
+enum WalkNode<'a> {
+    Routing(&'a BTreeMap<String, OpticNode>),
+    Guarded(&'a GuardedOptic),
+}
+
+impl<'a> WalkNode<'a> {
+    const fn from_optic(node: &'a OpticNode) -> Self {
+        match node {
+            OpticNode::Routing(children) => Self::Routing(children),
+            OpticNode::Guarded(guarded) => Self::Guarded(guarded),
+        }
+    }
+}
+
+fn step_walk_prefix<'a>(
+    state: &WalkState<'a>,
+    segment: &str,
+    mode: AliasMode,
+) -> Option<WalkState<'a>> {
+    match state.node {
+        WalkNode::Routing(children) => {
+            if mode.storage_key(segment).as_ref() != segment {
+                return None;
+            }
+            let child_node = children.get(segment)?;
+            let Val::Map(desired_fields) = state.desired else {
+                return None;
+            };
+            let next_live = match state.live {
+                None => None,
+                Some(Val::Map(live_fields)) => live_fields.get(segment),
+                Some(_) => return None,
+            };
+            Some(WalkState {
+                node: WalkNode::from_optic(child_node),
+                desired: desired_fields.get(segment)?,
+                live: next_live,
+            })
+        }
+        WalkNode::Guarded(guarded) => {
+            let live_val = state.live?;
+            let (next_guarded, next_desired, next_live) = match (guarded, state.desired, live_val) {
+                (
+                    GuardedOptic::Map(_) | GuardedOptic::Opaque,
+                    Val::Map(desired_fields),
+                    Val::Map(live_fields),
+                ) => {
+                    if mode.storage_key(segment).as_ref() != segment {
+                        return None;
+                    }
+                    let next = match guarded {
+                        GuardedOptic::Map(children) => match children.get(segment) {
+                            Some(GuardedChild::RuntimeHole) => return None,
+                            Some(GuardedChild::Subtree(subtree)) => subtree,
+                            None => &GuardedOptic::Opaque,
+                        },
+                        GuardedOptic::Opaque => &GuardedOptic::Opaque,
+                        GuardedOptic::Array(_) => return None,
+                    };
+                    (
+                        next,
+                        desired_fields.get(segment)?,
+                        live_fields.get(segment)?,
+                    )
+                }
+                (
+                    GuardedOptic::Array(_) | GuardedOptic::Opaque,
+                    Val::Array(desired_items),
+                    Val::Array(live_items),
+                ) => {
+                    if desired_items.len() != live_items.len() {
+                        return None;
+                    }
+                    let index = parse_rfc6901_array_index(segment)?;
+                    let next = match guarded {
+                        GuardedOptic::Array(element) => element.as_ref(),
+                        GuardedOptic::Opaque => &GuardedOptic::Opaque,
+                        GuardedOptic::Map(_) => return None,
+                    };
+                    (next, desired_items.get(index)?, live_items.get(index)?)
+                }
+                _ => return None,
+            };
+            Some(WalkState {
+                node: WalkNode::Guarded(next_guarded),
+                desired: next_desired,
+                live: Some(next_live),
+            })
+        }
+    }
+}
+
+fn resolve_walk_leaf(
+    state: &WalkState<'_>,
+    last: &str,
+    expected_desired: Option<&Val>,
+    expected_live: Option<&Val>,
+    mode: AliasMode,
+) -> Option<OverrideAction> {
+    match state.node {
+        WalkNode::Routing(children) => {
+            if mode.storage_key(last).as_ref() != last
+                || !matches!(children.get(last), Some(OpticNode::Guarded(_)))
+            {
+                return None;
+            }
+            let Val::Map(desired_fields) = state.desired else {
+                return None;
+            };
+            let actual_live = match state.live {
+                None => None,
+                Some(Val::Map(live_fields)) => live_fields.get(last),
+                Some(_) => return None,
+            };
+            match_map_leaf(
+                desired_fields.get(last),
+                actual_live,
+                expected_desired,
+                expected_live,
+            )
+        }
+        WalkNode::Guarded(guarded) => {
+            let live_val = state.live?;
+            match (guarded, state.desired, live_val) {
+                (
+                    GuardedOptic::Map(_) | GuardedOptic::Opaque,
+                    Val::Map(desired_fields),
+                    Val::Map(live_fields),
+                ) => {
+                    if mode.storage_key(last).as_ref() != last {
+                        return None;
+                    }
+                    if let GuardedOptic::Map(children) = guarded
+                        && matches!(children.get(last), Some(GuardedChild::RuntimeHole))
+                    {
+                        return None;
+                    }
+                    match_map_leaf(
+                        desired_fields.get(last),
+                        live_fields.get(last),
+                        expected_desired,
+                        expected_live,
+                    )
+                }
+                (
+                    GuardedOptic::Opaque | GuardedOptic::Array(_),
+                    Val::Array(desired_items),
+                    Val::Array(live_items),
+                ) => {
+                    if desired_items.len() != live_items.len() {
+                        return None;
+                    }
+                    let index = parse_rfc6901_array_index(last)?;
+                    let actual_desired = desired_items.get(index)?;
+                    let actual_live = live_items.get(index)?;
+                    (expected_desired == Some(actual_desired) && expected_live == Some(actual_live))
+                        .then(|| OverrideAction::Set(actual_live.clone()))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+fn match_map_leaf(
+    actual_desired: Option<&Val>,
+    actual_live: Option<&Val>,
+    expected_desired: Option<&Val>,
+    expected_live: Option<&Val>,
+) -> Option<OverrideAction> {
+    if actual_desired != expected_desired || actual_live != expected_live {
+        return None;
+    }
+    Some(expected_live.map_or(OverrideAction::Remove, |value| {
+        OverrideAction::Set(value.clone())
+    }))
+}
+
+fn prune_absent_empty_routing(
+    node: &OpticNode,
+    tree: &mut Val,
+    live: Option<&Val>,
+    mode: AliasMode,
+) {
+    let (OpticNode::Routing(children), Val::Map(tree_entries)) = (node, tree) else {
+        return;
+    };
+    let live_entries = match live {
+        Some(Val::Map(entries)) => Some(entries),
+        _ => None,
+    };
+    for (storage_key, child_node) in children {
+        if !matches!(child_node, OpticNode::Routing(_)) {
+            continue;
+        }
+        let Some(tree_key) = lookup_key_name(mode, tree_entries, storage_key).map(str::to_owned)
+        else {
+            continue;
+        };
+        let live_child =
+            live_entries.and_then(|entries| match lookup_entry(mode, entries, storage_key) {
+                EntryMatch::Unique(value) => Some(value),
+                EntryMatch::Absent | EntryMatch::Ambiguous { .. } => None,
+            });
+        if let Some(child_tree) = tree_entries.get_mut(&tree_key) {
+            prune_absent_empty_routing(child_node, child_tree, live_child, mode);
+            if live_child.is_none() && matches!(child_tree, Val::Map(map) if map.is_empty()) {
+                tree_entries.remove(&tree_key);
+            }
+        }
+    }
+}
+
+fn splice_override(node: &mut Val, segments: &[String], action: &OverrideAction, mode: AliasMode) {
+    let Some((head, tail)) = segments.split_first() else {
+        if let OverrideAction::Set(value) = action {
+            *node = value.clone();
+        }
+        return;
+    };
+    match node {
+        Val::Map(entries) => {
+            let storage_key = mode.storage_key(head);
+            let existing_key =
+                lookup_key_name(mode, entries, storage_key.as_ref()).map(str::to_owned);
+            if tail.is_empty() {
+                match action {
+                    OverrideAction::Set(value) => {
+                        let target_key = existing_key.unwrap_or_else(|| storage_key.into_owned());
+                        entries.insert(target_key, value.clone());
+                    }
+                    OverrideAction::Remove => {
+                        if let Some(key) = existing_key {
+                            entries.remove(&key);
+                        }
+                    }
+                }
+            } else if let Some(key) = existing_key
+                && let Some(child) = entries.get_mut(&key)
+            {
+                splice_override(child, tail, action, mode);
+            }
+        }
+        Val::Array(items) => {
+            if let Some(index) = parse_rfc6901_array_index(head)
+                && let Some(slot) = items.get_mut(index)
+            {
+                splice_override(slot, tail, action, mode);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1228,5 +1592,71 @@ mod tests {
                 pointer: "/userSettings".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn resolve_value_override_rejects_mismatched_containers_and_unremovable_slots() {
+        let optic = test_optic(&[""], &["/hole"], AliasMode::None);
+        let one = Val::Int(IntVal::from_i64(1));
+        let two = Val::Int(IntVal::from_i64(2));
+        let missing_parent = optic.resolve_value_override(
+            &map_of(Vec::new()),
+            &map_of(vec![("a", map_of(vec![("b", one.clone())]))]),
+            &["a".to_owned(), "b".to_owned()],
+            None,
+            Some(&one),
+        );
+        let kind_mismatch = optic.resolve_value_override(
+            &map_of(vec![("items", map_of(vec![("0", one.clone())]))]),
+            &map_of(vec![("items", Val::Array(vec![one.clone(), two.clone()]))]),
+            &["items".to_owned(), "1".to_owned()],
+            None,
+            Some(&two),
+        );
+        let array_remove = optic.resolve_value_override(
+            &map_of(vec![("items", Val::Array(vec![one.clone(), two.clone()]))]),
+            &map_of(vec![("items", Val::Array(vec![one.clone(), two.clone()]))]),
+            &["items".to_owned(), "1".to_owned()],
+            Some(&two),
+            None,
+        );
+        let length_mismatch = optic.resolve_value_override(
+            &map_of(vec![("items", Val::Array(vec![one.clone()]))]),
+            &map_of(vec![("items", Val::Array(vec![two.clone(), one.clone()]))]),
+            &["items".to_owned(), "0".to_owned()],
+            Some(&one),
+            Some(&two),
+        );
+
+        assert_eq!(missing_parent, None);
+        assert_eq!(kind_mismatch, None);
+        assert_eq!(array_remove, None);
+        assert_eq!(length_mismatch, None);
+    }
+
+    #[test]
+    fn overrides_prune_absent_empty_routing_ancestors_and_keep_present_ones() {
+        let optic = test_optic(&["/a/b"], &[], AliasMode::None);
+        let validated = optic
+            .validate(map_of(vec![(
+                "a",
+                map_of(vec![("b", Val::Bool(true)), ("skeleton", Val::Bool(false))]),
+            )]))
+            .unwrap();
+        let overrides = vec![(vec!["a".to_owned(), "b".to_owned()], OverrideAction::Remove)];
+        let absent_live = map_of(vec![("keep", Val::Bool(true))]);
+        let present_empty_live = map_of(vec![("a", map_of(Vec::new())), ("keep", Val::Bool(true))]);
+
+        let projected_absent = validated.project_with_overrides(&map_of(Vec::new()), &overrides);
+        let grafted_absent = validated
+            .put_with_overrides(&absent_live, &overrides)
+            .unwrap();
+        let grafted_present = validated
+            .put_with_overrides(&present_empty_live, &overrides)
+            .unwrap();
+
+        assert_eq!(projected_absent, map_of(Vec::new()));
+        assert_eq!(grafted_absent, absent_live);
+        assert_eq!(grafted_present, present_empty_live);
     }
 }

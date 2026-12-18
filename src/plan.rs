@@ -20,21 +20,45 @@ pub use self::model::{
 pub use self::reconcile::Conflict;
 pub use self::reconcile::{BaseObservation, ConflictEntry};
 
-use crate::analysis::{BaselineIndex, Policy};
+use crate::analysis::BaselineIndex;
+use crate::domain::Diagnostic;
 
 use self::active::evaluate_active_targets;
+use self::model::DriftPolicy;
 use self::orphan::evaluate_orphans;
 
+/// Policy governing how [`plan_reconciliation`] treats drift, keeping `ignore` options scoped to
+/// the `Ignore` variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanPolicy<'a> {
+    /// Converge pending changes and halt on drift (`status`, `diff`, `check`, `apply`).
+    Converge,
+    /// Clear active ignores and discard drift with `0600` backups (`reset`).
+    Force,
+    /// Record or clear host-local pinned drift ignores without writing target files (`ignore`).
+    Ignore {
+        /// Remove matching (or all) stored ignores instead of adding new ones.
+        clear: bool,
+        /// Optional RFC 6901 pointer filters (empty matches every conflict or stored ignore).
+        pointers: &'a [String],
+    },
+}
+
 /// Evaluates selected active manifest targets and retired baselines into a pure semantic [`Plan`].
-#[must_use]
 pub fn plan_reconciliation(
-    policy: Policy,
+    policy: PlanPolicy<'_>,
     index: &BaselineIndex,
     inputs: ReconcileInputs<'_>,
-) -> Plan {
-    let mut items = evaluate_active_targets(policy, inputs.active, index);
-    items.extend(evaluate_orphans(policy, inputs.orphans));
-    Plan { items }
+) -> Result<Plan, Vec<Diagnostic>> {
+    let mut items = evaluate_active_targets(policy, inputs.active, index)?;
+    match policy {
+        PlanPolicy::Converge => {
+            items.extend(evaluate_orphans(DriftPolicy::Converge, inputs.orphans));
+        }
+        PlanPolicy::Force => items.extend(evaluate_orphans(DriftPolicy::Force, inputs.orphans)),
+        PlanPolicy::Ignore { .. } => {}
+    }
+    Ok(Plan { items })
 }
 
 #[cfg(test)]
@@ -100,6 +124,7 @@ mod tests {
             format: ConfigFormat::Json,
             domain: whole_domain(),
             base_projection: projection,
+            ignores: Vec::new(),
         }
     }
 
@@ -115,6 +140,7 @@ mod tests {
             format: ConfigFormat::Json,
             domain: whole_domain(),
             base_projection: doc.clone(),
+            ignores: Vec::new(),
         };
         let index = BaselineIndex::new(&manifest, [baseline]).unwrap();
         let file = &manifest.files()[0];
@@ -123,7 +149,7 @@ mod tests {
             .unwrap();
 
         let plan = plan_reconciliation(
-            Policy::Converge,
+            PlanPolicy::Converge,
             &index,
             ReconcileInputs {
                 active: vec![ActiveTargetInput {
@@ -136,7 +162,8 @@ mod tests {
                 }],
                 orphans: Vec::new(),
             },
-        );
+        )
+        .unwrap();
         let PlanAction::Baseline(ref change) = plan.items[0].action else {
             panic!("expected Baseline action");
         };
@@ -165,6 +192,7 @@ mod tests {
             format: ConfigFormat::Json,
             domain: whole_domain(),
             base_projection: doc_a.clone(),
+            ignores: Vec::new(),
         };
         let index = BaselineIndex::new(&manifest, [baseline_a]).unwrap();
         let file_a = &manifest.files()[0];
@@ -177,7 +205,7 @@ mod tests {
             .unwrap();
 
         let executed = plan_reconciliation(
-            Policy::Converge,
+            PlanPolicy::Converge,
             &index,
             ReconcileInputs {
                 active: vec![
@@ -201,6 +229,7 @@ mod tests {
                 orphans: Vec::new(),
             },
         )
+        .unwrap()
         .into_executed_not_run(ExecutionMode::Execute);
         let keys: Vec<&str> = executed
             .unapplied_drift_keys()
@@ -222,6 +251,7 @@ mod tests {
             format: ConfigFormat::Json,
             domain: whole_domain(),
             base_projection: empty.clone(),
+            ignores: Vec::new(),
         };
         let index = BaselineIndex::new(&manifest, [baseline]).unwrap();
         let file = &manifest.files()[0];
@@ -230,7 +260,7 @@ mod tests {
             .unwrap();
 
         let clean_executed = plan_reconciliation(
-            Policy::Converge,
+            PlanPolicy::Converge,
             &index,
             ReconcileInputs {
                 active: vec![ActiveTargetInput {
@@ -244,6 +274,7 @@ mod tests {
                 orphans: Vec::new(),
             },
         )
+        .unwrap()
         .into_executed_committed(ExecutionMode::Execute);
 
         assert_eq!(clean_executed.summary().verdict, Verdict::Clean);
@@ -280,7 +311,7 @@ mod tests {
         };
 
         let executed = plan_reconciliation(
-            Policy::Converge,
+            PlanPolicy::Converge,
             &index,
             ReconcileInputs {
                 active: vec![
@@ -306,6 +337,7 @@ mod tests {
                 }],
             },
         )
+        .unwrap()
         .into_executed_not_run(ExecutionMode::Execute);
         let keys: Vec<&str> = executed
             .unapplied_drift_keys()

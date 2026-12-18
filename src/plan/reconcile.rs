@@ -63,7 +63,6 @@ pub enum ConflictEntry {
 
 impl ConflictEntry {
     /// Returns the canonical RFC 6901 pointer of this conflict entry.
-    #[cfg(test)]
     #[must_use]
     pub const fn pointer(&self) -> &str {
         match self {
@@ -185,6 +184,14 @@ pub(super) fn values_semantically_equal(
         return expected == live;
     }
     values_equal_at(expected, live, set_paths, &PointerBuilder::root())
+}
+
+// `None` signals non-arrays or arrays holding nulls/containers, distinct from an empty `Some(&[])`.
+pub(super) fn as_scalar_array(value: &Val) -> Option<&[Val]> {
+    let Val::Array(items) = value else {
+        return None;
+    };
+    items.iter().all(Val::is_set_scalar).then_some(items)
 }
 
 fn collect_val(
@@ -634,14 +641,6 @@ fn collect_unique_matching(items: &[Val], mut keep: impl FnMut(&Val) -> bool) ->
         }
     }
     matched
-}
-
-// `None` signals non-arrays or arrays holding nulls/containers, distinct from an empty `Some(&[])`.
-fn as_scalar_array(value: &Val) -> Option<&[Val]> {
-    let Val::Array(items) = value else {
-        return None;
-    };
-    items.iter().all(Val::is_set_scalar).then_some(items)
 }
 
 #[cfg(test)]

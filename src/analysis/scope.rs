@@ -17,6 +17,8 @@ pub enum Policy {
     Converge,
     /// Also discard drift, backing it up first (`reset`).
     Force,
+    /// Record or clear host-local drift ignores in existing compatible baselines (`ignore`).
+    Ignore,
 }
 
 /// Persisted baselines partitioned into those owned by an active entry and retired orphans.
@@ -151,10 +153,11 @@ impl ResolvedScope {
 
 /// Resolves `scope` under `policy`.
 ///
-/// Partial-file orphans are ineligible for a selective `Force` run: their live files are no
-/// longer owned, so a targeted reset must not touch them. Every selector must match at least
-/// one eligible entry, and a selective run must not write a `stateKey` that an unselected
-/// baseline still owns.
+/// Partial-file orphans are ineligible for a selective `Force` run, and all retired orphans plus
+/// targets lacking a matching baseline (same `format` and `aliasMode`) are ineligible under
+/// `Ignore` (which also requires explicit selectors). Every selector must match at least one
+/// eligible entry; `Converge` and `Force` reject selective runs that would write a `stateKey`
+/// owned by an unselected baseline, whereas `Ignore` updates existing baseline records in place.
 pub fn resolve_scope(
     manifest: &Manifest,
     index: &BaselineIndex,
@@ -162,20 +165,33 @@ pub fn resolve_scope(
     policy: Policy,
 ) -> Result<ResolvedScope, Vec<Diagnostic>> {
     let Scope::Selected(selectors) = scope else {
+        if policy == Policy::Ignore {
+            return Err(vec![Diagnostic::new(
+                DiagnosticCode::Usage,
+                DiagnosticSubject::Invocation,
+                "ignore requires explicit target selectors (`-k`, `-g`, or `PATH`)",
+            )]);
+        }
         return Ok(ResolvedScope(ScopeSelection::All));
     };
-    let partial_orphans_eligible = policy == Policy::Converge;
     let (eligible_orphans, ineligible_orphans): (Vec<&BaselineRecord>, Vec<&BaselineRecord>) =
-        index
-            .orphans()
-            .iter()
-            .partition(|record| partial_orphans_eligible || record.domain.is_whole_file());
+        index.orphans().iter().partition(|record| match policy {
+            Policy::Converge => true,
+            Policy::Force => record.domain.is_whole_file(),
+            Policy::Ignore => false,
+        });
 
     let mut diagnostics: Vec<Diagnostic> = selectors
         .as_slice()
         .iter()
         .filter_map(|selector| {
-            unmatched_selector(selector, manifest, &eligible_orphans, &ineligible_orphans)
+            unmatched_selector(
+                selector,
+                manifest,
+                &eligible_orphans,
+                &ineligible_orphans,
+                policy,
+            )
         })
         .collect();
     let resolved = ResolvedScope(ScopeSelection::Selected {
@@ -195,7 +211,11 @@ pub fn resolve_scope(
             .map(|record| record.state_key.clone())
             .collect(),
     });
-    diagnostics.extend(unselected_key_overwrites(manifest, index, &resolved));
+    if policy == Policy::Ignore {
+        diagnostics.extend(ineligible_ignore_targets(manifest, index, &resolved));
+    } else {
+        diagnostics.extend(unselected_key_overwrites(manifest, index, &resolved));
+    }
     if diagnostics.is_empty() {
         Ok(resolved)
     } else {
@@ -227,6 +247,7 @@ fn unmatched_selector(
     manifest: &Manifest,
     eligible_orphans: &[&BaselineRecord],
     ineligible_orphans: &[&BaselineRecord],
+    policy: Policy,
 ) -> Option<Diagnostic> {
     let matches_record = |record: &&BaselineRecord| {
         selector.matches_target(&record.rel_path, &record.state_key, record.group.as_ref())
@@ -241,13 +262,16 @@ fn unmatched_selector(
     let subject = DiagnosticSubject::Selector(selector.clone());
     let label = selector.display_label();
     Some(if ineligible_orphans.iter().any(matches_record) {
-        Diagnostic::new(
-            DiagnosticCode::SelectorIneligible,
-            subject,
+        let message = if policy == Policy::Ignore {
+            format!(
+                "selector {label} matches only retired orphan baselines, which cannot be ignored"
+            )
+        } else {
             format!(
                 "selector {label} matches only partial-file orphan baselines, whose live files are no longer owned and are ineligible under force policy"
-            ),
-        )
+            )
+        };
+        Diagnostic::new(DiagnosticCode::SelectorIneligible, subject, message)
     } else {
         Diagnostic::new(
             DiagnosticCode::SelectorUnmatched,
@@ -255,6 +279,52 @@ fn unmatched_selector(
             format!("selector {label} matches no manifest entry or retired baseline"),
         )
     })
+}
+
+fn ineligible_ignore_targets(
+    manifest: &Manifest,
+    index: &BaselineIndex,
+    resolved: &ResolvedScope,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for file in manifest.files() {
+        if !resolved.selects_active(file) {
+            continue;
+        }
+        let path = file.rel_path.as_str();
+        let subject = DiagnosticSubject::Target {
+            path: file.rel_path.clone(),
+        };
+        let Some(record) = index.active(&file.rel_path) else {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticCode::SelectorIneligible,
+                subject,
+                format!("cannot ignore `{path}`: target has no existing baseline"),
+            ));
+            continue;
+        };
+        if !record.matches_codec(file.format, file.domain.alias_mode()) {
+            let message = if record.format == file.format {
+                format!(
+                    "cannot ignore `{path}`: baseline aliasMode `{}` does not match manifest aliasMode `{}`",
+                    record.domain.alias_mode().as_str(),
+                    file.domain.alias_mode().as_str()
+                )
+            } else {
+                format!(
+                    "cannot ignore `{path}`: baseline format `{}` does not match manifest format `{}`",
+                    record.format.as_str(),
+                    file.format.as_str()
+                )
+            };
+            diagnostics.push(Diagnostic::new(
+                DiagnosticCode::SelectorIneligible,
+                subject,
+                message,
+            ));
+        }
+    }
+    diagnostics
 }
 
 fn unselected_key_overwrites(
@@ -334,6 +404,7 @@ mod tests {
             )
             .unwrap(),
             base_projection: Val::Map(BTreeMap::new()),
+            ignores: Vec::new(),
         }
     }
 

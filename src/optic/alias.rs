@@ -71,6 +71,24 @@ pub(super) fn check_subtree_collisions(
     }
 }
 
+/// Returns the existing map key matching canonical `storage_key`, preferring the canonical spelling
+/// over its `snake_case` alias when `mode == AliasMode::Protojson`.
+pub(super) fn lookup_key_name<'entry, V>(
+    mode: AliasMode,
+    entries: &'entry BTreeMap<String, V>,
+    storage_key: &str,
+) -> Option<&'entry str> {
+    if let Some((canonical_key, _)) = entries.get_key_value(storage_key) {
+        return Some(canonical_key.as_str());
+    }
+    if mode == AliasMode::Protojson {
+        return protojson_camel_to_snake(storage_key)
+            .and_then(|candidate| entries.get_key_value(&candidate))
+            .map(|(snake_key, _)| snake_key.as_str());
+    }
+    None
+}
+
 /// Looks up canonical `storage_key` in `entries`, using `O(log n)` bidirectional equivalence when active.
 pub(super) fn lookup_entry<'entry, V>(
     mode: AliasMode,

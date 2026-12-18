@@ -210,6 +210,17 @@ fn dispatch(subcommand: CliSubcommand, run_env: &RunEnv<'_>) -> ExitCode {
                 run_env,
             )
         }
+        CliSubcommand::Ignore(args) => dispatch_reconcile(
+            Verb::Ignore,
+            ReconcileMode::Ignore {
+                dry_run: args.dry_run,
+                clear: args.clear,
+                pointers: args.pointers,
+            },
+            &args.host,
+            args.selectors,
+            run_env,
+        ),
         CliSubcommand::Info { host } => {
             match engine::discover(&host.to_host_args(), run_env.env, run_env.cancel) {
                 Ok(discovery) => emit_discovery(&discovery, run_env.format, run_env.verbosity),
@@ -247,10 +258,18 @@ fn dispatch_reconcile(
     };
     match engine::reconcile(&request, run_env.env, run_env.cancel) {
         Ok(outcome) => {
-            let keys = outcome.unapplied_drift_keys();
-            let next_steps = build_next_steps(&outcome.remediation_command, host, &keys)
-                .into_iter()
-                .collect::<Vec<_>>();
+            let next_steps = if verb == Verb::Ignore {
+                Vec::new()
+            } else {
+                let reset_keys = outcome.unapplied_drift_keys();
+                let ignore_keys = outcome.unapplied_ignore_keys();
+                build_next_steps(
+                    &outcome.remediation_command,
+                    host,
+                    &reset_keys,
+                    &ignore_keys,
+                )
+            };
             emit_reconcile(
                 &ReconcileView {
                     verb,

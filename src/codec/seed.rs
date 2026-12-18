@@ -159,8 +159,14 @@ impl<'de> Visitor<'de> for ValVisitor<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct ZeroLeakStringSeed<'budget> {
+pub(super) struct ZeroLeakStringSeed<'budget> {
     seed_reason: &'budget Cell<Option<&'static str>>,
+}
+
+impl<'budget> ZeroLeakStringSeed<'budget> {
+    pub(super) const fn new(seed_reason: &'budget Cell<Option<&'static str>>) -> Self {
+        Self { seed_reason }
+    }
 }
 
 impl<'de> DeserializeSeed<'de> for ZeroLeakStringSeed<'_> {

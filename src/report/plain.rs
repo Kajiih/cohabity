@@ -5,18 +5,19 @@ use std::fmt::Write as _;
 
 use crate::analysis::{Discovery, DiscoveryOutcome, HostState, Validation};
 use crate::diff::PatchOp;
-use crate::domain::{Diagnostic, GroupName, Val};
+use crate::domain::{Diagnostic, DriftIgnore, DriftIgnoreKind, GroupName, Val};
 use crate::plan::{
     BaseObservation, BaselineActionSummary, Change, Condition, ConflictEntry, Drift, DropReason,
     EntryResult, ExecutedAction, ExecutedItem, ExecutedPlan, Verdict,
 };
 
-use super::{FailureView, NextStep, ReconcileView, Verb, Verbosity};
+use super::{FailureView, NextStep, NextStepAction, ReconcileView, Verb, Verbosity};
 
 const PREVIEW_CHAR_LIMIT: usize = 88;
 const TRUNCATION_SUFFIX: &str = "...";
 const LIST_SEPARATOR: &str = ", ";
 const ROOT_POINTER_LABEL: &str = "<root>";
+const ABSENT_VALUE_LABEL: &str = "<absent>";
 const PREFIX_ORPHAN: &str = "orphan ";
 const SUFFIX_BACKUP_0600: &str = " (0600 backup)";
 
@@ -26,6 +27,7 @@ pub fn render_reconcile(view: &ReconcileView<'_>, verbosity: Verbosity) -> Strin
     match view.verb {
         Verb::Check => render_check(view, verbosity),
         Verb::Diff => render_diff(view, verbosity),
+        Verb::Ignore => render_ignore(view, verbosity),
         Verb::Status | Verb::Apply | Verb::Reset => render_standard(view, verbosity),
     }
 }
@@ -160,12 +162,22 @@ fn render_diff(view: &ReconcileView<'_>, verbosity: Verbosity) -> String {
 
     for executed in &view.executed.items {
         let path = executed.target.path.as_str();
+        let has_ignores = !executed.active_ignores.is_empty();
+        let mut printed_header = false;
         match &executed.condition {
             Condition::Drifted(drift) => {
-                append_blocked_drift(&mut out, path, drift, executed.target.retired);
+                append_blocked_drift(
+                    &mut out,
+                    path,
+                    drift,
+                    executed.target.retired,
+                    executed.active_ignores.len(),
+                );
+                printed_header = true;
             }
             Condition::Pending(change) if !executed.action.is_target() && show_all => {
                 let _ = writeln!(out, "{path}: {}", pending_change_noun(change));
+                printed_header = true;
             }
             Condition::Pending(change) if show_pending && executed.action.is_target() => {
                 let _ = writeln!(out, "{path}: {}", pending_change_noun(change));
@@ -174,15 +186,65 @@ fn render_diff(view: &ReconcileView<'_>, verbosity: Verbosity) -> String {
                         append_patch_line(&mut out, patch_op);
                     }
                 }
+                printed_header = true;
             }
             Condition::Converged if show_all => {
-                append_converged_item(&mut out, path, &executed.action, false);
+                append_converged_item(
+                    &mut out,
+                    path,
+                    &executed.action,
+                    false,
+                    executed.active_ignores.len(),
+                );
+                printed_header = true;
             }
             Condition::Converged | Condition::Pending(_) => {}
+        }
+        if show_pending && has_ignores {
+            if !printed_header {
+                let count = executed.active_ignores.len();
+                let _ = writeln!(out, "{path}: {} ({count} ignored)", Verdict::Clean.as_str());
+            }
+            append_active_ignore_lines(&mut out, &executed.active_ignores);
         }
     }
 
     append_next_steps(&mut out, view.next_steps);
+    out
+}
+
+fn render_ignore(view: &ReconcileView<'_>, verbosity: Verbosity) -> String {
+    if verbosity == Verbosity::Quiet {
+        return String::new();
+    }
+    let mut out = String::new();
+    for executed in &view.executed.items {
+        let path = executed.target.path.as_str();
+        let applied = matches!(executed.result, EntryResult::Applied);
+        let active = executed.active_ignores.len();
+        let stored = executed.stored_ignore_count;
+        let changed = matches!(executed.action, ExecutedAction::Baseline(_));
+        let converged = matches!(executed.condition, Condition::Converged);
+        let count_note = if active == stored {
+            format!("{active} ignored")
+        } else {
+            format!("{stored} stored")
+        };
+        let summary = match (changed, applied, stored, converged) {
+            (true, true, 0, _) => "ignores cleared".to_owned(),
+            (true, true, _, _) => format!("ignores updated ({count_note})"),
+            (true, false, 0, _) => "pending ignore clear".to_owned(),
+            (true, false, _, _) => format!("pending ignore update ({count_note})"),
+            (false, _, 0, true) => "clean".to_owned(),
+            (false, _, _, true) => format!("clean ({count_note})"),
+            (false, _, 0, false) => "unchanged".to_owned(),
+            (false, _, _, false) => format!("unchanged ({count_note})"),
+        };
+        let _ = writeln!(out, "{path}: {summary}");
+        if let Condition::Drifted(drift) = &executed.condition {
+            append_drift_detail(&mut out, drift, executed.target.retired);
+        }
+    }
     out
 }
 
@@ -193,7 +255,10 @@ fn render_standard(view: &ReconcileView<'_>, verbosity: Verbosity) -> String {
     for executed in &view.executed.items {
         let should_render = match verbosity {
             Verbosity::Verbose => true,
-            Verbosity::Normal => !matches!(executed.condition, Condition::Converged),
+            Verbosity::Normal => {
+                !matches!(executed.condition, Condition::Converged)
+                    || !executed.active_ignores.is_empty()
+            }
             Verbosity::Quiet => {
                 matches!(executed.condition, Condition::Drifted(_))
                     && !matches!(executed.result, EntryResult::Applied)
@@ -268,26 +333,48 @@ fn append_partial_summary(out: &mut String, partial: &ExecutedPlan) {
 fn append_executed_item(out: &mut String, executed: &ExecutedItem) {
     let path = executed.target.path.as_str();
     let applied = matches!(executed.result, EntryResult::Applied);
+    let ignore_count = executed.active_ignores.len();
     match &executed.condition {
-        Condition::Converged => append_converged_item(out, path, &executed.action, applied),
-        Condition::Pending(change) => append_pending_item(out, path, change, applied),
+        Condition::Converged => {
+            append_converged_item(out, path, &executed.action, applied, ignore_count);
+        }
+        Condition::Pending(change) => {
+            append_pending_item(
+                out,
+                path,
+                change,
+                applied,
+                executed.action.needs_backup(),
+                ignore_count,
+            );
+        }
         Condition::Drifted(drift) => append_drifted_item(out, executed, drift, applied),
     }
 }
 
-fn append_converged_item(out: &mut String, path: &str, action: &ExecutedAction, applied: bool) {
-    match action {
-        ExecutedAction::Baseline(summary) => {
-            let _ = writeln!(
-                out,
-                "{path}: {} ({})",
-                Verdict::Clean.as_str(),
-                baseline_summary_label(summary, applied)
-            );
-        }
-        ExecutedAction::None | ExecutedAction::Target { .. } | ExecutedAction::Blocked => {
-            let _ = writeln!(out, "{path}: {}", Verdict::Clean.as_str());
-        }
+fn append_converged_item(
+    out: &mut String,
+    path: &str,
+    action: &ExecutedAction,
+    applied: bool,
+    ignore_count: usize,
+) {
+    let mut notes = Vec::new();
+    if let ExecutedAction::Baseline(summary) = action {
+        notes.push(Cow::Borrowed(baseline_summary_label(summary, applied)));
+    }
+    if ignore_count > 0 {
+        notes.push(Cow::Owned(format!("{ignore_count} ignored")));
+    }
+    if notes.is_empty() {
+        let _ = writeln!(out, "{path}: {}", Verdict::Clean.as_str());
+    } else {
+        let _ = writeln!(
+            out,
+            "{path}: {} ({})",
+            Verdict::Clean.as_str(),
+            notes.join(LIST_SEPARATOR)
+        );
     }
 }
 
@@ -302,26 +389,44 @@ const fn baseline_summary_label(summary: &BaselineActionSummary, applied: bool) 
     }
 }
 
-fn append_pending_item(out: &mut String, path: &str, change: &Change, applied: bool) {
+fn append_pending_item(
+    out: &mut String,
+    path: &str,
+    change: &Change,
+    applied: bool,
+    backup: bool,
+    ignore_count: usize,
+) {
+    let mut suffix = String::new();
+    if backup {
+        suffix.push_str(SUFFIX_BACKUP_0600);
+    }
+    if ignore_count > 0 {
+        let _ = write!(suffix, " ({ignore_count} ignored)");
+    }
     if !applied {
-        let _ = writeln!(out, "{path}: pending ({})", pending_change_noun(change));
+        let _ = writeln!(
+            out,
+            "{path}: pending ({}){suffix}",
+            pending_change_noun(change)
+        );
         return;
     }
     match change {
         Change::Create => {
-            let _ = writeln!(out, "{path}: created");
+            let _ = writeln!(out, "{path}: created{suffix}");
         }
         Change::Update(_) => {
-            let _ = writeln!(out, "{path}: updated");
+            let _ = writeln!(out, "{path}: updated{suffix}");
         }
         Change::RetireSymlink => {
-            let _ = writeln!(out, "{path}: retired symlink");
+            let _ = writeln!(out, "{path}: retired symlink{suffix}");
         }
         Change::Chmod { to, .. } => {
-            let _ = writeln!(out, "{path}: chmod ({})", to.format_octal());
+            let _ = writeln!(out, "{path}: chmod ({}){suffix}", to.format_octal());
         }
         Change::Unlink => {
-            let _ = writeln!(out, "{path}: removed whole-file orphan");
+            let _ = writeln!(out, "{path}: removed whole-file orphan{suffix}");
         }
         Change::DropBaseline(DropReason::PartialOrphan) => {
             let _ = writeln!(out, "{path}: retired partial orphan (kept live file)");
@@ -365,18 +470,80 @@ fn append_drifted_item(out: &mut String, executed: &ExecutedItem, drift: &Drift,
         }
         return;
     }
-    append_blocked_drift(out, path, drift, executed.target.retired);
+    append_blocked_drift(
+        out,
+        path,
+        drift,
+        executed.target.retired,
+        executed.active_ignores.len(),
+    );
 }
 
-fn append_blocked_drift(out: &mut String, path: &str, drift: &Drift, retired: bool) {
+fn append_blocked_drift(
+    out: &mut String,
+    path: &str,
+    drift: &Drift,
+    retired: bool,
+    ignore_count: usize,
+) {
     let prefix = if retired { PREFIX_ORPHAN } else { "" };
-    let _ = writeln!(out, "{path}: {prefix}{}", Verdict::Drift.as_str());
+    if ignore_count > 0 {
+        let _ = writeln!(
+            out,
+            "{path}: {prefix}{} ({ignore_count} ignored)",
+            Verdict::Drift.as_str()
+        );
+    } else {
+        let _ = writeln!(out, "{path}: {prefix}{}", Verdict::Drift.as_str());
+    }
     append_drift_detail(out, drift, retired);
 }
 
+fn append_active_ignore_lines(out: &mut String, ignores: &[DriftIgnore]) {
+    for ignore in ignores {
+        let location = display_pointer(ignore.pointer());
+        match ignore.kind() {
+            DriftIgnoreKind::SetAdd(value) => {
+                let _ = writeln!(out, "  ignored {location}: + {}", format_full(value));
+            }
+            DriftIgnoreKind::SetRemove(value) => {
+                let _ = writeln!(out, "  ignored {location}: - {}", format_full(value));
+            }
+            DriftIgnoreKind::Value { desired, live } => {
+                let live_text = live
+                    .as_ref()
+                    .map_or_else(|| ABSENT_VALUE_LABEL.to_owned(), format_full);
+                let desired_text = desired
+                    .as_ref()
+                    .map_or_else(|| ABSENT_VALUE_LABEL.to_owned(), format_full);
+                let _ = writeln!(
+                    out,
+                    "  ignored {location}: {live_text} (desired {desired_text})"
+                );
+            }
+        }
+    }
+}
+
 fn append_next_steps(out: &mut String, next_steps: &[NextStep]) {
-    for step in next_steps {
-        let _ = writeln!(out, "\nRun `{}` to reset drifted targets.", step.command);
+    for (index, step) in next_steps.iter().enumerate() {
+        let leading = if index == 0 { "\n" } else { "" };
+        match step.action {
+            NextStepAction::Reset => {
+                let _ = writeln!(
+                    out,
+                    "{leading}Run `{}` to reset drifted targets.",
+                    step.command
+                );
+            }
+            NextStepAction::Ignore => {
+                let _ = writeln!(
+                    out,
+                    "{leading}Run `{}` to ignore current drift on this host.",
+                    step.command
+                );
+            }
+        }
     }
 }
 
@@ -723,6 +890,9 @@ mod tests {
             condition,
             action,
             result,
+            active_ignores: Vec::new(),
+            stored_ignore_count: 0,
+            ignore_eligible: false,
         }
     }
 
@@ -786,7 +956,7 @@ mod tests {
             EntryResult::NotAttempted,
         );
         let steps = [NextStep {
-            action: "reset",
+            action: NextStepAction::Reset,
             argv: vec!["cohabity", "reset", "-k", "app"]
                 .into_iter()
                 .map(str::to_owned)
@@ -1149,5 +1319,54 @@ mod tests {
         );
         assert!(rendered.contains("  - /allow: missing \"write:/tmp/x\"\n"));
         assert!(rendered.contains(&format!("  + /allow: extra \"{long_extra}\"\n")));
+    }
+
+    #[test]
+    fn plain_renders_unchanged_and_stored_ignore_counts_and_pending_backup_suffix() {
+        let broken = make_item(
+            "broken.json",
+            "broken",
+            Condition::Drifted(Drift::ParseError("invalid".to_owned())),
+            ExecutedAction::None,
+            EntryResult::NotAttempted,
+        );
+        let mut partial_clear = make_item(
+            "partial.json",
+            "partial",
+            Condition::Drifted(Drift::ParseError("invalid".to_owned())),
+            ExecutedAction::Baseline(BaselineActionSummary::Upsert),
+            EntryResult::Applied,
+        );
+        partial_clear.stored_ignore_count = 1;
+        let pending_backup = make_item(
+            "reset.json",
+            "reset",
+            Condition::Pending(Change::Update(Patch::default())),
+            ExecutedAction::Target {
+                kind: TargetOpKind::ReplaceRegular,
+                backup: true,
+                baseline: None,
+            },
+            EntryResult::Applied,
+        );
+
+        let ignore_text = render(
+            Verb::Ignore,
+            ExecutionMode::Execute,
+            vec![broken, partial_clear],
+            &[],
+            Verbosity::Normal,
+        );
+        let reset_text = render(
+            Verb::Reset,
+            ExecutionMode::Execute,
+            vec![pending_backup],
+            &[],
+            Verbosity::Normal,
+        );
+
+        assert!(ignore_text.contains("broken.json: unchanged\n"));
+        assert!(ignore_text.contains("partial.json: ignores updated (1 stored)\n"));
+        assert!(reset_text.contains("reset.json: updated (0600 backup)\n"));
     }
 }

@@ -9,11 +9,11 @@ use std::process::Command;
 use serde_json::{Value as JsonValue, json};
 
 use self::support::{
-    BACKUP_SUFFIX, CMD_APPLY, CMD_CHECK, CMD_DIFF, CMD_INFO, CMD_RESET, CMD_STATUS, CMD_VALIDATE,
-    COHABITY_BIN, FLAG_ALL, FLAG_DRY_RUN, FLAG_FORMAT, FORMAT_JSON, FileIdentity, Harness,
-    NIX_PREFIX, REASON_PARSE_ERROR, dir_mode, file_identity, has_temp_prefix, overwrite_desired,
-    read_json, run_contended_flock_sigint, run_parallel_applies, set_past_mtime, setup_ab_pair,
-    write_manifest_at,
+    AllowFixture, BACKUP_SUFFIX, CMD_APPLY, CMD_CHECK, CMD_DIFF, CMD_IGNORE, CMD_INFO, CMD_RESET,
+    CMD_STATUS, CMD_VALIDATE, COHABITY_BIN, FLAG_ALL, FLAG_DRY_RUN, FLAG_FORMAT, FORMAT_JSON,
+    FileIdentity, Harness, NIX_PREFIX, REASON_PARSE_ERROR, dir_mode, file_identity,
+    has_temp_prefix, overwrite_desired, read_json, run_contended_flock_sigint,
+    run_parallel_applies, set_past_mtime, setup_ab_pair, write_manifest_at,
 };
 
 #[test]
@@ -3128,6 +3128,693 @@ fn set_paths_retired_orphan_unlinks_when_reordered_and_halts_on_extra() {
     assert!(!harness.home_path("old.json").exists());
 }
 
+#[test]
+fn ignore_pins_set_entries_loudly_and_shows_untruncated_diff() {
+    let fixture = AllowFixture::seeded(r#"{"allow":["a","b"],"theme":"dark"}"#);
+    let long_temp = format!("exec:{}", "t".repeat(110));
+    fixture.harness.write_home_file(
+        "cfg.json",
+        &json!({"allow": ["a", &long_temp], "theme": "dark"}).to_string(),
+    );
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+
+    let status = fixture.harness.run(&[CMD_STATUS]);
+    let check = fixture.harness.run(&[CMD_CHECK]);
+    let diff = fixture.harness.run(&[CMD_DIFF]);
+    let quiet_diff = fixture.harness.run(&[CMD_DIFF, "-q"]);
+    let diff_lines: Vec<&str> = diff.stdout.lines().collect();
+    let expected_add = format!("  ignored /allow: + \"{long_temp}\"");
+    assert_eq!(status.stdout, "cfg.json: clean (2 ignored)\n");
+    assert_eq!(check.stdout, "");
+    assert_eq!(
+        diff_lines,
+        vec![
+            "cfg.json: clean (2 ignored)",
+            expected_add.as_str(),
+            "  ignored /allow: - \"b\"",
+        ]
+    );
+    assert_eq!(quiet_diff.stdout, "");
+}
+
+#[test]
+fn ignore_only_diff_and_check_exit_zero_and_root_pointer_works() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cfg.json", r#"["a"]"#);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "setPaths": [""],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_home_file("cfg.json", r#"["a","temp"]"#);
+    harness.must_run(&[CMD_IGNORE, "-k", "cfg", "-p", ""]);
+    let diff = harness.run(&[CMD_DIFF]);
+    let check = harness.run(&[CMD_CHECK]);
+    let unmatched = harness.run(&[CMD_IGNORE, "-k", "cfg", "-p", "", FLAG_FORMAT, FORMAT_JSON]);
+
+    assert_eq!(diff.exit_code, 0);
+    assert_eq!(check.exit_code, 0);
+    assert_eq!(unmatched.exit_code, 2);
+}
+
+#[test]
+fn ignore_auto_retires_when_promoted_without_rewriting_target() {
+    let fixture = AllowFixture::seeded(r#"{"allow":["a","b"],"theme":"dark"}"#);
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a","temp"],"theme":"dark"}"#);
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+
+    overwrite_desired(&fixture.desired, r#"{"allow":["a","temp"],"theme":"dark"}"#);
+    let target = fixture.harness.home_path("cfg.json");
+    let before = set_past_mtime(&target);
+    let retired = fixture.harness.run(&[CMD_APPLY]);
+    let after = file_identity(&target);
+    let baseline = read_json(&fixture.harness.state_path("baselines/cfg.json"));
+
+    assert_eq!(retired.exit_code, 0);
+    assert_eq!(retired.stdout, "All 1 target clean.\n");
+    assert_eq!(after.mtime, before.mtime);
+    assert_eq!(baseline["ignores"], json!([]));
+}
+
+#[test]
+fn ignore_update_keeps_desired_base_and_reports_active_ignores_json() {
+    let fixture = AllowFixture::seeded(r#"{"allow":["a","b"],"theme":"dark"}"#);
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a","temp"],"theme":"dark"}"#);
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+
+    overwrite_desired(
+        &fixture.desired,
+        r#"{"allow":["a","b","c"],"theme":"light"}"#,
+    );
+    let updated = fixture.harness.run(&[CMD_APPLY]);
+    let written = read_json(&fixture.harness.home_path("cfg.json"));
+    let baseline = read_json(&fixture.harness.state_path("baselines/cfg.json"));
+    let status_json: JsonValue = serde_json::from_str(
+        &fixture
+            .harness
+            .run(&[CMD_STATUS, FLAG_FORMAT, FORMAT_JSON])
+            .stdout,
+    )
+    .unwrap();
+
+    assert_eq!(updated.stdout, "cfg.json: updated (2 ignored)\n");
+    assert_eq!(
+        written,
+        json!({"allow": ["a", "c", "temp"], "theme": "light"})
+    );
+    assert_eq!(baseline["base"]["allow"], json!(["a", "b", "c"]));
+    assert_eq!(
+        status_json["entries"][0]["active_ignores"],
+        json!([
+            {"kind": "set_add", "pointer": "/allow", "value": "temp"},
+            {"kind": "set_remove", "pointer": "/allow", "value": "b"},
+        ])
+    );
+}
+
+#[test]
+fn ignore_new_extra_still_halts_and_preserves_base_during_pending_update() {
+    let fixture = AllowFixture::seeded(r#"{"allow":["a"],"theme":"dark"}"#);
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a","temp"],"theme":"dark"}"#);
+    overwrite_desired(&fixture.desired, r#"{"allow":["a"],"theme":"light"}"#);
+    let check_json: JsonValue = serde_json::from_str(
+        &fixture
+            .harness
+            .run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON])
+            .stdout,
+    )
+    .unwrap();
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+    let baseline_after_ignore = read_json(&fixture.harness.state_path("baselines/cfg.json"));
+
+    fixture.harness.write_home_file(
+        "cfg.json",
+        r#"{"allow":["a","temp","sneaky"],"theme":"dark"}"#,
+    );
+    let halted = fixture.harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let halted_json: JsonValue = serde_json::from_str(&halted.stdout).unwrap();
+
+    assert_eq!(check_json["next_steps"][1]["action"], "ignore");
+    assert_eq!(baseline_after_ignore["base"]["theme"], "dark");
+    assert_eq!(halted.exit_code, 1);
+    assert_eq!(
+        halted_json["entries"][0]["condition"]["drift"]["conflicts"][0]["extra"],
+        json!(["sneaky"])
+    );
+}
+
+#[test]
+fn ignore_value_pin_survives_sibling_update_and_invalidates_on_change() {
+    let harness = Harness::new();
+    let desired = harness.write_desired(
+        "cfg.json",
+        r#"{"userSettings":{"allow":["a"],"themeMode":"dark","items":[{"name":"v1"}],"hole":"seed"}}"#,
+    );
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "aliasMode": "protojson",
+            "guardedPaths": ["/userSettings"],
+            "runtimePaths": ["/userSettings/hole"],
+            "setPaths": ["/userSettings/allow"],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_home_file(
+        "cfg.json",
+        r#"{"user_settings":{"allow":["a","temp"],"theme_mode":"light","items":[{"name":"local"}],"hole":"live-secret"}}"#,
+    );
+    harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+
+    overwrite_desired(
+        &desired,
+        r#"{"userSettings":{"allow":["a"],"themeMode":"dark","fontSize":14,"items":[{"name":"v1"}],"hole":"seed"}}"#,
+    );
+    let sibling_apply = harness.run(&[CMD_APPLY]);
+    let after_sibling = read_json(&harness.home_path("cfg.json"));
+
+    overwrite_desired(
+        &desired,
+        r#"{"userSettings":{"allow":["a"],"themeMode":"solarized","fontSize":14,"items":[{"name":"v1"}],"hole":"seed"}}"#,
+    );
+    let invalidated = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let parsed: JsonValue = serde_json::from_str(&invalidated.stdout).unwrap();
+
+    assert_eq!(sibling_apply.exit_code, 0);
+    assert_eq!(
+        after_sibling["userSettings"],
+        json!({"allow": ["a", "temp"], "fontSize": 14, "hole": "live-secret", "items": [{"name": "local"}], "themeMode": "light"})
+    );
+    assert_eq!(invalidated.exit_code, 1);
+    assert_eq!(
+        parsed["entries"][0]["condition"]["drift"]["conflicts"][0]["pointer"],
+        "/userSettings/themeMode"
+    );
+}
+
+#[test]
+fn ignore_pointer_filter_clear_and_dry_run_preserve_unselected_entries() {
+    let fixture = AllowFixture::seeded(r#"{"allow":["a"],"theme":"dark"}"#);
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a","temp"],"theme":"light"}"#);
+
+    fixture
+        .harness
+        .must_run(&[CMD_IGNORE, FLAG_DRY_RUN, "-k", "cfg"]);
+    let after_dry = fixture.harness.run(&[CMD_CHECK]);
+    fixture
+        .harness
+        .must_run(&[CMD_IGNORE, "-k", "cfg", "-p", "/theme"]);
+    let partial_json: JsonValue = serde_json::from_str(
+        &fixture
+            .harness
+            .run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON])
+            .stdout,
+    )
+    .unwrap();
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+    fixture
+        .harness
+        .must_run(&[CMD_IGNORE, "--clear", "-k", "cfg", "-p", "/theme"]);
+    let after_clear_json: JsonValue = serde_json::from_str(
+        &fixture
+            .harness
+            .run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON])
+            .stdout,
+    )
+    .unwrap();
+
+    assert_eq!(after_dry.exit_code, 1);
+    assert_eq!(
+        partial_json["entries"][0]["condition"]["drift"]["conflicts"][0]["pointer"],
+        "/allow"
+    );
+    assert_eq!(
+        after_clear_json["entries"][0]["condition"]["drift"]["conflicts"][0]["pointer"],
+        "/theme"
+    );
+    assert_eq!(
+        after_clear_json["entries"][0]["active_ignores"],
+        json!([{"kind": "set_add", "pointer": "/allow", "value": "temp"}])
+    );
+}
+
+#[test]
+fn ignore_reset_writes_0600_backup_and_restores_desired() {
+    let fixture = AllowFixture::seeded(r#"{"allow":["a"],"theme":"dark"}"#);
+    let drifted_body = r#"{"allow":["a","temp"],"theme":"light"}"#;
+    fixture.harness.write_home_file("cfg.json", drifted_body);
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+    fixture.harness.must_run(&[CMD_RESET, "-k", "cfg"]);
+    let backup = fixture
+        .harness
+        .home_path(&format!("cfg.json{BACKUP_SUFFIX}"));
+    let backup_body = fs::read_to_string(&backup).unwrap();
+    let backup_mode = file_identity(&backup).mode;
+    let restored = read_json(&fixture.harness.home_path("cfg.json"));
+    let baseline = read_json(&fixture.harness.state_path("baselines/cfg.json"));
+
+    assert_eq!(backup_mode, 0o600);
+    assert_eq!(backup_body, drifted_body);
+    assert_eq!(restored, json!({"allow": ["a"], "theme": "dark"}));
+    assert_eq!(baseline["ignores"], json!([]));
+}
+
+#[test]
+fn ignore_rejects_missing_baseline_unmatched_pointer_null_item_and_parse_error() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cfg.json", r#"{"allow":["a"]}"#);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "setPaths": ["/allow"],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.write_home_file("cfg.json", r#"{"allow":["a","x"]}"#);
+    let no_baseline = harness.run(&[CMD_IGNORE, "-k", "cfg", FLAG_FORMAT, FORMAT_JSON]);
+    harness.must_run(&[CMD_RESET, "-k", "cfg"]);
+    let unmatched = harness.run(&[
+        CMD_IGNORE,
+        "-k",
+        "cfg",
+        "-p",
+        "/nope",
+        FLAG_FORMAT,
+        FORMAT_JSON,
+    ]);
+    harness.write_home_file("cfg.json", r#"{"allow":["a",null]}"#);
+    let live_null = harness.run(&[CMD_IGNORE, "-k", "cfg", FLAG_FORMAT, FORMAT_JSON]);
+    harness.write_home_file("cfg.json", "{broken");
+    let parse_error = harness.run(&[CMD_IGNORE, "-k", "cfg", FLAG_FORMAT, FORMAT_JSON]);
+    let code_of = |output: &support::CommandResult| {
+        let parsed: JsonValue = serde_json::from_str(&output.stdout).unwrap();
+        (
+            output.exit_code,
+            parsed["diagnostics"][0]["code"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    };
+
+    assert_eq!(code_of(&no_baseline), (2, "selector_ineligible".to_owned()));
+    assert_eq!(code_of(&unmatched), (2, "selector_unmatched".to_owned()));
+    assert_eq!(code_of(&live_null), (2, "selector_ineligible".to_owned()));
+    assert_eq!(code_of(&parse_error), (2, "selector_ineligible".to_owned()));
+}
+
+#[test]
+fn ignore_reset_clears_stale_ignore_without_backup() {
+    let fixture = AllowFixture::seeded(r#"{"allow":["a"],"theme":"dark"}"#);
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a","temp"],"theme":"dark"}"#);
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a"],"theme":"dark"}"#);
+    fixture.harness.must_run(&[CMD_RESET, "-k", "cfg"]);
+    let backup = fixture
+        .harness
+        .home_path(&format!("cfg.json{BACKUP_SUFFIX}"));
+    let baseline = read_json(&fixture.harness.state_path("baselines/cfg.json"));
+
+    assert!(!backup.exists());
+    assert_eq!(baseline["ignores"], json!([]));
+}
+
+#[test]
+fn ignore_rejects_codec_mismatch_non_mapping_and_ambiguous_alias() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cfg.json", r#"{"userSettings":{"themeMode":"dark"}}"#);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "guardedPaths": ["/userSettings"],
+            "aliasMode": "protojson",
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_home_file("cfg.json", "42");
+    let non_mapping = harness.run(&[CMD_IGNORE, "-k", "cfg"]);
+    harness.write_home_file(
+        "cfg.json",
+        r#"{"userSettings":{"themeMode":"dark","theme_mode":"light"}}"#,
+    );
+    let ambiguous = harness.run(&[CMD_IGNORE, "-k", "cfg"]);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "guardedPaths": ["/userSettings"],
+            "aliasMode": "none",
+            "desiredSourcePath": desired,
+        }]
+    }));
+    let alias_mismatch = harness.run(&[CMD_IGNORE, "-k", "cfg"]);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "guardedPaths": ["/userSettings"],
+            "aliasMode": "protojson",
+            "format": "jsonc",
+            "desiredSourcePath": desired,
+        }]
+    }));
+    let format_mismatch = harness.run(&[CMD_IGNORE, "-k", "cfg"]);
+
+    assert_eq!(non_mapping.exit_code, 2);
+    assert_eq!(ambiguous.exit_code, 2);
+    assert_eq!(alias_mismatch.exit_code, 2);
+    assert_eq!(format_mismatch.exit_code, 2);
+}
+
+#[test]
+fn ignore_partial_clear_on_broken_file_keeps_other_and_full_clear_preserves_bytes() {
+    let fixture = AllowFixture::seeded(r#"{"allow":["a"],"theme":"dark"}"#);
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a","temp"],"theme":"light"}"#);
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+    fixture.harness.write_home_file("cfg.json", "{broken");
+    let partial_clear = fixture
+        .harness
+        .run(&[CMD_IGNORE, "--clear", "-k", "cfg", "-p", "/theme"]);
+    let full_clear = fixture.harness.run(&[CMD_IGNORE, "--clear", "-k", "cfg"]);
+    let baseline_cleared = read_json(&fixture.harness.state_path("baselines/cfg.json"));
+    let broken_body = fs::read_to_string(fixture.harness.home_path("cfg.json")).unwrap();
+
+    assert!(
+        partial_clear
+            .stdout
+            .contains("cfg.json: ignores updated (1 stored)\n")
+    );
+    assert_eq!(full_clear.exit_code, 0);
+    assert_eq!(baseline_cleared["ignores"], json!([]));
+    assert_eq!(broken_body, "{broken");
+}
+
+#[test]
+fn ignore_rejects_retired_orphan_and_orphan_apply_disregards_waiver() {
+    let fixture = AllowFixture::seeded(r#"{"allow":["a"],"theme":"dark"}"#);
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a","temp"],"theme":"dark"}"#);
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+    fixture
+        .harness
+        .write_manifest(&json!({"version": 2, "files": []}));
+    let orphan_ignore = fixture
+        .harness
+        .run(&[CMD_IGNORE, "-k", "cfg", FLAG_FORMAT, FORMAT_JSON]);
+    let orphan_apply = fixture.harness.run(&[CMD_APPLY]);
+
+    assert_eq!(orphan_ignore.exit_code, 2);
+    assert!(orphan_ignore.stdout.contains("selector_ineligible"));
+    assert_eq!(orphan_apply.exit_code, 1);
+    assert!(fixture.harness.home_path("cfg.json").exists());
+}
+
+#[test]
+fn ignore_array_unaligned_shift_replaces_active_child_and_pins_desired() {
+    let fixture = AllowFixture::seeded(r#"{"allow":["a"],"arr":[1,2,3,4]}"#);
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a"],"arr":[9,2,3,4]}"#);
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a"],"arr":[9,3,4,2]}"#);
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+    let status = fixture.harness.run(&[CMD_CHECK]);
+    let baseline = read_json(&fixture.harness.state_path("baselines/cfg.json"));
+
+    assert_eq!(status.exit_code, 0);
+    assert_eq!(
+        baseline["ignores"],
+        json!([
+            {"kind": "value", "pointer": "/arr", "desired": [1, 2, 3, 4], "live": [9, 3, 4, 2]},
+        ])
+    );
+}
+
+#[test]
+fn ignore_map_parent_deletion_supersedes_child_ignore_cleanly() {
+    let fixture = AllowFixture::seeded(r#"{"allow":["a"],"parent":{"child":1}}"#);
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a"],"parent":{"child":2}}"#);
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"allow":["a"]}"#);
+    fixture.harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+    let status = fixture.harness.run(&[CMD_CHECK]);
+    let baseline = read_json(&fixture.harness.state_path("baselines/cfg.json"));
+
+    assert_eq!(status.exit_code, 0);
+    assert_eq!(
+        baseline["ignores"],
+        json!([
+            {"kind": "value", "pointer": "/parent", "desired": {"child": 1}},
+        ])
+    );
+}
+
+#[test]
+fn ignore_rejects_widened_routing_to_guarded_absent_parent_and_omits_next_step() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cfg.json", r#"{"a":{"b":1}}"#);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "guardedPaths": ["/a/b"],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "guardedPaths": ["/a"],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.write_home_file("cfg.json", "{}");
+    let check = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let check_json: JsonValue = serde_json::from_str(&check.stdout).unwrap();
+    let ignored = harness.run(&[CMD_IGNORE, "-k", "cfg", FLAG_FORMAT, FORMAT_JSON]);
+    let ignored_json: JsonValue = serde_json::from_str(&ignored.stdout).unwrap();
+    let baseline = read_json(&harness.state_path("baselines/cfg.json"));
+
+    let actions: Vec<&str> = check_json["next_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["action"].as_str().unwrap())
+        .collect();
+
+    assert_eq!(actions, vec!["reset"]);
+    assert_eq!(ignored.exit_code, 2);
+    assert_eq!(
+        ignored_json["diagnostics"][0]["code"],
+        "selector_ineligible"
+    );
+    assert_eq!(baseline["ignores"], json!([]));
+}
+
+#[test]
+fn ignore_set_path_does_not_alias_live_array_element() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cfg.json", r#"{"arr":{"0":["a"]}}"#);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "guardedPaths": [""],
+            "setPaths": ["/arr/0"],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_home_file("cfg.json", r#"{"arr":{"0":["a","x"]}}"#);
+    harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+    harness.write_home_file("cfg.json", r#"{"arr":[["a","x"]]}"#);
+    let check = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let check_json: JsonValue = serde_json::from_str(&check.stdout).unwrap();
+    let entry = &check_json["entries"][0];
+
+    assert_eq!(check.exit_code, 1);
+    assert!(entry.get("active_ignores").is_none());
+    assert_eq!(
+        entry["condition"]["drift"]["conflicts"][0]["pointer"],
+        "/arr"
+    );
+    assert_eq!(
+        entry["condition"]["drift"]["conflicts"][0]["desired"],
+        json!({"0": ["a"]})
+    );
+}
+
+#[test]
+fn ignore_deleted_multi_segment_guarded_leaf_is_zero_write_when_routing_absent() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cfg.json", r#"{"a":{"b":1,"skeleton":true},"x":1}"#);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "guardedPaths": ["/a/b", "/x"],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_home_file("cfg.json", r#"{"keep":true,"x":1}"#);
+    harness.must_run(&[CMD_IGNORE, "-k", "cfg"]);
+    let diff = harness.run(&[CMD_DIFF]);
+
+    overwrite_desired(&desired, r#"{"a":{"b":1,"skeleton":true},"x":2}"#);
+    harness.must_run(&[CMD_APPLY]);
+    let on_disk = read_json(&harness.home_path("cfg.json"));
+
+    assert_eq!(diff.exit_code, 0);
+    assert_eq!(on_disk, json!({"keep": true, "x": 2}));
+}
+
+#[test]
+fn ignore_rejects_top_level_empty_key_and_omits_from_next_steps() {
+    let fixture = AllowFixture::seeded(r#"{"":1,"allow":["a"]}"#);
+    fixture
+        .harness
+        .write_home_file("cfg.json", r#"{"":2,"allow":["a"]}"#);
+    let check = fixture.harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let check_json: JsonValue = serde_json::from_str(&check.stdout).unwrap();
+    let ignored = fixture
+        .harness
+        .run(&[CMD_IGNORE, "-k", "cfg", FLAG_FORMAT, FORMAT_JSON]);
+    let ignored_json: JsonValue = serde_json::from_str(&ignored.stdout).unwrap();
+    let actions: Vec<&str> = check_json["next_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["action"].as_str().unwrap())
+        .collect();
+
+    assert_eq!(check.exit_code, 1);
+    assert_eq!(actions, vec!["reset"]);
+    assert_eq!(ignored.exit_code, 2);
+    assert_eq!(
+        ignored_json["diagnostics"][0]["code"],
+        "selector_ineligible"
+    );
+}
+
+#[test]
+fn ignore_updates_renamed_state_key_in_place_without_scope_collision() {
+    let harness = Harness::new();
+    let desired_a = harness.write_desired("a.json", r#"{"k":1}"#);
+    let desired_b = harness.write_desired("b.json", r#"{"m":1}"#);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            {"relPath": "a.json", "stateKey": "alpha", "desiredSourcePath": desired_a},
+            {"relPath": "b.json", "stateKey": "beta", "desiredSourcePath": desired_b},
+        ]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [
+            {"relPath": "a.json", "stateKey": "beta", "desiredSourcePath": desired_a},
+            {"relPath": "b.json", "stateKey": "gamma", "desiredSourcePath": desired_b},
+        ]
+    }));
+    harness.write_home_file("a.json", r#"{"k":2}"#);
+    let ignored = harness.run(&[CMD_IGNORE, "-k", "beta"]);
+    let alpha_baseline = read_json(&harness.state_path("baselines/alpha.json"));
+    let beta_baseline = read_json(&harness.state_path("baselines/beta.json"));
+
+    assert_eq!(ignored.exit_code, 0);
+    assert_eq!(alpha_baseline["state_key"], "alpha");
+    assert_eq!(alpha_baseline["ignores"].as_array().unwrap().len(), 1);
+    assert_eq!(beta_baseline["rel_path"], "b.json");
+}
+
+#[test]
+fn ignore_handles_protojson_snake_pointer_escaped_pointer_live_invalidation_and_revert() {
+    let harness = Harness::new();
+    let desired = harness.write_desired(
+        "cfg.json",
+        r#"{"allow":["a"],"themeMode":"dark","a/b~c":null}"#,
+    );
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "aliasMode": "protojson",
+            "setPaths": ["/allow"],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_home_file("cfg.json", r#"{"allow":["a","temp"],"theme_mode":"light"}"#);
+    harness.must_run(&[
+        CMD_IGNORE,
+        "-k",
+        "cfg",
+        "-p",
+        "/theme_mode",
+        "-p",
+        "/a~1b~0c",
+    ]);
+    let after_partial = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    harness.must_run(&[CMD_IGNORE, "-k", "cfg", "-p", "/allow"]);
+
+    harness.write_home_file("cfg.json", r#"{"allow":["a"],"theme_mode":"light"}"#);
+    harness.must_run(&[CMD_APPLY]);
+    let after_revert = read_json(&harness.state_path("baselines/cfg.json"));
+
+    harness.write_home_file("cfg.json", r#"{"allow":["a"],"theme_mode":"nord"}"#);
+    let after_live_change = harness.run(&[CMD_CHECK]);
+
+    assert_eq!(after_partial.exit_code, 1);
+    assert_eq!(after_revert["ignores"].as_array().unwrap().len(), 2);
+    assert_eq!(after_live_change.exit_code, 1);
+}
+
 #[cfg(test)]
 mod support {
     use std::ffi::OsString;
@@ -3149,6 +3836,7 @@ mod support {
     pub const CMD_CHECK: &str = "check";
     pub const CMD_APPLY: &str = "apply";
     pub const CMD_RESET: &str = "reset";
+    pub const CMD_IGNORE: &str = "ignore";
     pub const CMD_INFO: &str = "info";
     pub const CMD_VALIDATE: &str = "validate";
     pub const FLAG_DRY_RUN: &str = "--dry-run";
@@ -3176,6 +3864,29 @@ mod support {
     impl CommandResult {
         pub fn contains_text(&self, needle: &str) -> bool {
             self.stdout.contains(needle) || self.stderr.contains(needle)
+        }
+    }
+
+    pub struct AllowFixture {
+        pub harness: Harness,
+        pub desired: PathBuf,
+    }
+
+    impl AllowFixture {
+        pub fn seeded(initial_desired: &str) -> Self {
+            let harness = Harness::new();
+            let desired = harness.write_desired("cfg.json", initial_desired);
+            harness.write_manifest(&json!({
+                "version": 2,
+                "files": [{
+                    "relPath": "cfg.json",
+                    "stateKey": "cfg",
+                    "setPaths": ["/allow"],
+                    "desiredSourcePath": desired,
+                }]
+            }));
+            harness.must_run(&[CMD_APPLY]);
+            Self { harness, desired }
         }
     }
 
