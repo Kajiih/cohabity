@@ -464,7 +464,7 @@ fn optic_domain_widening_converges_absent_or_matching_keys_and_halts_on_collisio
     assert_eq!(
         colliding_json["entries"][0]["condition"]["drift"]["conflicts"],
         json!([
-            { "pointer": "/c", "base_covered": false, "desired": 4, "live": 99 }
+            { "kind": "value", "pointer": "/c", "base_covered": false, "desired": 4, "live": 99 }
         ])
     );
 }
@@ -491,7 +491,7 @@ fn optic_cold_adoption_halts_on_existing_empty_guarded_container() {
     assert_eq!(
         halted_json["entries"][0]["condition"]["drift"]["conflicts"],
         json!([
-            { "pointer": "/u/a", "base_covered": false, "desired": 1 }
+            { "kind": "value", "pointer": "/u/a", "base_covered": false, "desired": 1 }
         ])
     );
 }
@@ -608,8 +608,8 @@ fn optic_mixed_promoted_edit_and_first_time_partial_adoption_converge_while_null
     assert_eq!(
         collided_json["entries"][0]["condition"]["drift"]["conflicts"],
         json!([
-            { "pointer": "/fooBar", "base_covered": false, "desired": true, "live": false },
-            { "pointer": "/nullKey", "base_covered": false, "desired": "x", "live": null }
+            { "kind": "value", "pointer": "/fooBar", "base_covered": false, "desired": true, "live": false },
+            { "kind": "value", "pointer": "/nullKey", "base_covered": false, "desired": "x", "live": null }
         ])
     );
 }
@@ -651,7 +651,7 @@ fn optic_removed_array_wildcard_hole_preserves_sibling_base_and_halts_on_present
     assert_eq!(
         drifted_json["entries"][0]["condition"]["drift"]["conflicts"],
         json!([
-            { "pointer": "/p/0/sel", "base_covered": false, "desired": false, "live": true }
+            { "kind": "value", "pointer": "/p/0/sel", "base_covered": false, "desired": false, "live": true }
         ])
     );
 }
@@ -2929,6 +2929,202 @@ fn next_steps_replays_cleanly_for_optional_removed_and_case_differing_whole_orph
         json!({"v": 1})
     );
     assert_eq!(read_json(&harness.home_path("app.json")), json!({"v": 2}));
+    assert!(!harness.home_path("old.json").exists());
+}
+
+#[test]
+fn set_paths_order_only_diff_is_zero_write_and_sibling_write_restores_desired_order() {
+    let harness = Harness::new();
+    let desired = harness.write_desired(
+        "cfg.json",
+        r#"{"userSettings":{"allowList":["alpha","beta"],"themeMode":"dark"}}"#,
+    );
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "aliasMode": "protojson",
+            "guardedPaths": ["/userSettings"],
+            "runtimePaths": ["/userSettings/localHost"],
+            "setPaths": ["/userSettings/allowList"],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.write_home_file(
+        "cfg.json",
+        r#"{"sibling":"keep","user_settings":{"allow_list":["beta","alpha","beta"],"local_host":"box","theme_mode":"dark"}}"#,
+    );
+    let target = harness.home_path("cfg.json");
+    fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+    let before = set_past_mtime(&target);
+
+    let seed = harness.run(&[CMD_APPLY]);
+    let after_seed = file_identity(&target);
+    overwrite_desired(
+        &desired,
+        r#"{"userSettings":{"allowList":["alpha","beta"],"themeMode":"light"}}"#,
+    );
+    let update = harness.run(&[CMD_APPLY]);
+    let written = read_json(&target);
+
+    assert_eq!(seed.exit_code, 0);
+    assert_eq!(after_seed, before);
+    assert_eq!(update.exit_code, 0);
+    assert_eq!(
+        written,
+        json!({
+            "sibling": "keep",
+            "userSettings": {
+                "allowList": ["alpha", "beta"],
+                "localHost": "box",
+                "themeMode": "light",
+            }
+        })
+    );
+}
+
+#[test]
+fn set_paths_three_way_merges_and_halts_with_untruncated_set_conflict() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cfg.json", r#"{"allow":["a","b"],"ask":["x","y"]}"#);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "setPaths": ["/allow"],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_home_file("cfg.json", r#"{"allow":["b","a"],"ask":["x","y"]}"#);
+    overwrite_desired(&desired, r#"{"allow":["a","c"],"ask":["x","y"]}"#);
+    harness.must_run(&[CMD_APPLY]);
+    let merged_disk: JsonValue =
+        serde_json::from_str(&fs::read_to_string(harness.home_path("cfg.json")).unwrap()).unwrap();
+
+    let long_grant = format!("exec:{}", "k".repeat(120));
+    harness.write_home_file(
+        "cfg.json",
+        &json!({"allow": ["a", &long_grant, &long_grant], "ask": ["x", "y"]}).to_string(),
+    );
+    let plain_drift = harness.run(&[CMD_CHECK]);
+    let json_drift = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let parsed: JsonValue = serde_json::from_str(&json_drift.stdout).unwrap();
+
+    assert_eq!(merged_disk["allow"], json!(["a", "c"]));
+    assert_eq!(plain_drift.exit_code, 1);
+    assert!(
+        plain_drift
+            .stdout
+            .contains(&format!("  + /allow: extra \"{long_grant}\"\n"))
+    );
+    assert_eq!(
+        parsed["entries"][0]["condition"]["drift"]["conflicts"],
+        json!([{
+            "kind": "set",
+            "pointer": "/allow",
+            "base_covered": true,
+            "missing": ["c"],
+            "extra": [long_grant],
+        }])
+    );
+}
+
+#[test]
+fn set_paths_validate_reports_duplicate_and_null_pointers() {
+    let harness = Harness::new();
+    let bad_desired = harness.write_desired("bad.json", r#"{"allow":[1,1.0,null]}"#);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "setPaths": ["/allow"],
+            "desiredSourcePath": bad_desired,
+        }]
+    }));
+    let invalid = harness
+        .cmd(&[CMD_VALIDATE, FLAG_FORMAT, FORMAT_JSON])
+        .home_env()
+        .no_state_dir()
+        .run();
+    let parsed_invalid: JsonValue = serde_json::from_str(&invalid.stdout).unwrap();
+    let summary: Vec<(&str, &str)> = parsed_invalid["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["code"].as_str().unwrap(),
+                entry["pointer"].as_str().unwrap(),
+            )
+        })
+        .collect();
+
+    assert_eq!(invalid.exit_code, 2);
+    assert_eq!(
+        summary,
+        vec![("desired_i2", "/allow/1"), ("desired_i2", "/allow/2")]
+    );
+}
+
+#[test]
+fn set_paths_aligned_null_live_reports_value_conflict_at_set_pointer() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("cfg.json", r#"{"allow":["a","b"]}"#);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "cfg.json",
+            "stateKey": "cfg",
+            "setPaths": ["/allow"],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.write_home_file("cfg.json", r#"{"allow":["a",null]}"#);
+    let live_null = harness.run(&[CMD_CHECK, FLAG_FORMAT, FORMAT_JSON]);
+    let parsed: JsonValue = serde_json::from_str(&live_null.stdout).unwrap();
+
+    assert_eq!(live_null.exit_code, 1);
+    assert_eq!(
+        parsed["entries"][0]["condition"]["drift"]["conflicts"],
+        json!([{
+            "kind": "value",
+            "pointer": "/allow",
+            "base_covered": false,
+            "desired": ["a", "b"],
+            "live": ["a", null],
+        }])
+    );
+}
+
+#[test]
+fn set_paths_retired_orphan_unlinks_when_reordered_and_halts_on_extra() {
+    let harness = Harness::new();
+    let desired = harness.write_desired("old.json", r#"{"allow":["a","b"]}"#);
+    harness.write_manifest(&json!({
+        "version": 2,
+        "files": [{
+            "relPath": "old.json",
+            "stateKey": "old",
+            "setPaths": ["/allow"],
+            "desiredSourcePath": desired,
+        }]
+    }));
+    harness.must_run(&[CMD_APPLY]);
+    harness.write_manifest(&json!({"version": 2, "files": []}));
+    harness.write_home_file("old.json", r#"{"allow":["b","a","extra"]}"#);
+    let drifted = harness.run(&[CMD_APPLY]);
+    let kept_when_drifted = harness.home_path("old.json").exists();
+
+    harness.write_home_file("old.json", r#"{"allow":["b","a","a"]}"#);
+    let unlinked = harness.run(&[CMD_APPLY]);
+
+    assert_eq!(drifted.exit_code, 1);
+    assert!(kept_when_drifted);
+    assert_eq!(unlinked.exit_code, 0);
     assert!(!harness.home_path("old.json").exists());
 }
 

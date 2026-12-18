@@ -219,6 +219,17 @@ pub enum Val {
     Map(BTreeMap<String, Self>),
 }
 
+impl Val {
+    /// Returns `true` when this value is a non-null scalar permitted inside a `setPaths` array.
+    #[must_use]
+    pub const fn is_set_scalar(&self) -> bool {
+        matches!(
+            self,
+            Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::String(_) | Self::Datetime(_)
+        )
+    }
+}
+
 #[cfg(test)]
 impl Val {
     /// Computes maximum nesting depth (`1` for scalars, `1 + max(children)` for containers).

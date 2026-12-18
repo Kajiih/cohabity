@@ -33,7 +33,7 @@ pub use self::path::{
     ResolvedTargetLocation, RetireSymlinkPrefix, Scope, StateDirSpec, StateKey, TargetSelector,
 };
 pub use self::pointer::{
-    AliasMode, AmbiguousAlias, GuardedPath, PointerBuilder, RuntimePath, RuntimeSegment,
-    TargetDomain, protojson_camel_to_snake, protojson_canonical_key,
+    AliasMode, AmbiguousAlias, GuardedPath, PointerBuilder, RuntimePath, RuntimeSegment, SetPath,
+    TargetDomain, format_pointer_label, protojson_camel_to_snake, protojson_canonical_key,
 };
 pub use self::value::{FiniteF64, IntRepr, IntVal, Temporal, TemporalKind, Val};

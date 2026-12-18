@@ -70,7 +70,8 @@ fn classify_orphan(
         AliasMode::Protojson => optic.project(&record.base_projection).ok(),
     };
 
-    match reconcile_orphan(canonical_base.as_ref(), &live_projection) {
+    let set_paths = record.domain.canonical_set_pointers();
+    match reconcile_orphan(canonical_base.as_ref(), &live_projection, &set_paths) {
         Ok(()) => ClassifiedOutcome {
             condition: Condition::Pending(Change::Unlink),
             action: PlanAction::Target {
@@ -120,7 +121,13 @@ mod tests {
     }
 
     fn whole_domain() -> TargetDomain {
-        TargetDomain::new(vec![GuardedPath::root()], Vec::new(), AliasMode::None).unwrap()
+        TargetDomain::new(
+            vec![GuardedPath::root()],
+            Vec::new(),
+            Vec::new(),
+            AliasMode::None,
+        )
+        .unwrap()
     }
 
     fn baseline_record(
@@ -157,6 +164,7 @@ mod tests {
     fn partial_orphan_drops_metadata_only_as_housekeeping() {
         let partial_domain = TargetDomain::new(
             vec![GuardedPath::parse("/userSettings").unwrap()],
+            Vec::new(),
             Vec::new(),
             AliasMode::None,
         )

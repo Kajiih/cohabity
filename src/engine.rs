@@ -1421,7 +1421,13 @@ mod tests {
     use crate::store::FileToken;
 
     fn whole_domain() -> TargetDomain {
-        TargetDomain::new(vec![GuardedPath::root()], Vec::new(), AliasMode::None).unwrap()
+        TargetDomain::new(
+            vec![GuardedPath::root()],
+            Vec::new(),
+            Vec::new(),
+            AliasMode::None,
+        )
+        .unwrap()
     }
 
     fn sample_record(path: &str, key: &str) -> BaselineRecord {

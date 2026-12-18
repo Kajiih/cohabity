@@ -62,7 +62,13 @@ mod tests {
     }
 
     fn whole_domain() -> TargetDomain {
-        TargetDomain::new(vec![GuardedPath::root()], Vec::new(), AliasMode::None).unwrap()
+        TargetDomain::new(
+            vec![GuardedPath::root()],
+            Vec::new(),
+            Vec::new(),
+            AliasMode::None,
+        )
+        .unwrap()
     }
 
     fn manifest_file(rel: &str, key: &str, desired: &str, create_if_missing: bool) -> ManifestFile {

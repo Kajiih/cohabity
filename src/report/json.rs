@@ -503,30 +503,59 @@ impl<'a> JsonDrift<'a> {
 }
 
 #[derive(Serialize)]
-struct JsonConflictEntry<'a> {
-    pointer: &'a str,
-    base_covered: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    base: Option<JsonVal<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    desired: Option<JsonVal<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    live: Option<JsonVal<'a>>,
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum JsonConflictEntry<'a> {
+    Value {
+        pointer: &'a str,
+        base_covered: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        base: Option<JsonVal<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        desired: Option<JsonVal<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        live: Option<JsonVal<'a>>,
+    },
+    Set {
+        pointer: &'a str,
+        base_covered: bool,
+        missing: Vec<JsonVal<'a>>,
+        extra: Vec<JsonVal<'a>>,
+    },
 }
 
 impl<'a> JsonConflictEntry<'a> {
     fn from_entry(entry: &'a ConflictEntry) -> Self {
-        let (base_covered, base) = match &entry.base {
-            BaseObservation::Uncovered => (false, None),
-            BaseObservation::Absent => (true, None),
-            BaseObservation::Present(value) => (true, Some(JsonVal(value))),
-        };
-        Self {
-            pointer: &entry.pointer,
-            base_covered,
-            base,
-            desired: entry.desired.as_ref().map(JsonVal),
-            live: entry.live.as_ref().map(JsonVal),
+        match entry {
+            ConflictEntry::Value {
+                pointer,
+                base,
+                desired,
+                live,
+            } => {
+                let (base_covered, base) = match base {
+                    BaseObservation::Uncovered => (false, None),
+                    BaseObservation::Absent => (true, None),
+                    BaseObservation::Present(value) => (true, Some(JsonVal(value))),
+                };
+                Self::Value {
+                    pointer,
+                    base_covered,
+                    base,
+                    desired: desired.as_ref().map(JsonVal),
+                    live: live.as_ref().map(JsonVal),
+                }
+            }
+            ConflictEntry::Set {
+                pointer,
+                base_covered,
+                missing,
+                extra,
+            } => Self::Set {
+                pointer,
+                base_covered: *base_covered,
+                missing: missing.iter().map(JsonVal).collect(),
+                extra: extra.iter().map(JsonVal).collect(),
+            },
         }
     }
 }
@@ -856,23 +885,29 @@ mod tests {
     #[test]
     fn conflict_omits_absent_sides_preserves_literal_null_and_per_entry_base_covered() {
         let conflict = Conflict::from_entries(vec![
-            ConflictEntry {
+            ConflictEntry::Value {
                 pointer: "/absent".to_owned(),
                 base: BaseObservation::Absent,
                 desired: Some(Val::Bool(true)),
                 live: Some(Val::Bool(false)),
             },
-            ConflictEntry {
+            ConflictEntry::Value {
                 pointer: "/nullable".to_owned(),
                 base: BaseObservation::Uncovered,
                 desired: Some(Val::Null),
                 live: None,
             },
-            ConflictEntry {
+            ConflictEntry::Value {
                 pointer: "/presentNull".to_owned(),
                 base: BaseObservation::Present(Val::Null),
                 desired: Some(Val::Bool(true)),
                 live: Some(Val::Bool(false)),
+            },
+            ConflictEntry::Set {
+                pointer: "/allow".to_owned(),
+                base_covered: true,
+                missing: vec![Val::String("a".to_owned())],
+                extra: vec![Val::String("x".to_owned())],
             },
         ]);
         let executed = ExecutedPlan {
@@ -928,9 +963,10 @@ mod tests {
             serde_json::json!({
                 "kind": "structural",
                 "conflicts": [
-                    { "pointer": "/absent", "base_covered": true, "desired": true, "live": false },
-                    { "pointer": "/nullable", "base_covered": false, "desired": null },
-                    { "pointer": "/presentNull", "base_covered": true, "base": null, "desired": true, "live": false },
+                    { "kind": "value", "pointer": "/absent", "base_covered": true, "desired": true, "live": false },
+                    { "kind": "value", "pointer": "/nullable", "base_covered": false, "desired": null },
+                    { "kind": "value", "pointer": "/presentNull", "base_covered": true, "base": null, "desired": true, "live": false },
+                    { "kind": "set", "pointer": "/allow", "base_covered": true, "missing": ["a"], "extra": ["x"] },
                 ],
             })
         );

@@ -410,12 +410,52 @@ fn append_drift_detail(out: &mut String, drift: &Drift, retired: bool) {
 }
 
 fn append_conflict_line(out: &mut String, entry: &ConflictEntry, retired: bool) {
-    let pointer = display_pointer(&entry.pointer);
-    let base = match &entry.base {
+    match entry {
+        ConflictEntry::Value {
+            pointer,
+            base,
+            desired,
+            live,
+        } => {
+            append_value_conflict_line(
+                out,
+                pointer,
+                base,
+                desired.as_ref(),
+                live.as_ref(),
+                retired,
+            );
+        }
+        ConflictEntry::Set {
+            pointer,
+            base_covered: _,
+            missing,
+            extra,
+        } => {
+            let location = display_pointer(pointer);
+            for item in missing {
+                let _ = writeln!(out, "  - {location}: missing {}", format_full(item));
+            }
+            for item in extra {
+                let _ = writeln!(out, "  + {location}: extra {}", format_full(item));
+            }
+        }
+    }
+}
+
+fn append_value_conflict_line(
+    out: &mut String,
+    pointer: &str,
+    base_obs: &BaseObservation,
+    desired: Option<&Val>,
+    live: Option<&Val>,
+    retired: bool,
+) {
+    let pointer = display_pointer(pointer);
+    let base = match base_obs {
         BaseObservation::Present(value) => Some(value),
         BaseObservation::Absent | BaseObservation::Uncovered => None,
     };
-    let (desired, live) = (entry.desired.as_ref(), entry.live.as_ref());
     let marker = match (base, desired, live) {
         (None, None, Some(_)) => '+',
         (Some(_), _, None) | (_, Some(_), None) => '-',
@@ -434,7 +474,7 @@ fn append_conflict_line(out: &mut String, entry: &ConflictEntry, retired: bool) 
         sides.push(format!("live {}", format_preview(live_val)));
     }
     let mut notes = Vec::new();
-    if entry.base == BaseObservation::Absent && desired.is_some() {
+    if *base_obs == BaseObservation::Absent && desired.is_some() {
         notes.push("absent in base");
     }
     if !retired && base.is_some() && desired.is_none() {
@@ -515,7 +555,13 @@ fn escape_control_chars(text: &str) -> Cow<'_, str> {
 }
 
 fn format_preview(value: &Val) -> String {
-    let mut preview = BoundedPreview::new(PREVIEW_CHAR_LIMIT);
+    let mut preview = BoundedPreview::new(Some(PREVIEW_CHAR_LIMIT));
+    write_preview_val(&mut preview, value);
+    preview.finish()
+}
+
+fn format_full(value: &Val) -> String {
+    let mut preview = BoundedPreview::new(None);
     write_preview_val(&mut preview, value);
     preview.finish()
 }
@@ -525,17 +571,19 @@ struct BoundedPreview {
     char_count: usize,
     cut_offset: usize,
     prefix_limit: usize,
-    max_chars: usize,
+    max_chars: Option<usize>,
     truncated: bool,
 }
 
 impl BoundedPreview {
-    fn new(max_chars: usize) -> Self {
+    fn new(max_chars: Option<usize>) -> Self {
         Self {
-            buffer: String::with_capacity(max_chars),
+            buffer: max_chars.map_or_else(String::new, String::with_capacity),
             char_count: 0,
             cut_offset: 0,
-            prefix_limit: max_chars.saturating_sub(TRUNCATION_SUFFIX.len()),
+            prefix_limit: max_chars.map_or(usize::MAX, |limit| {
+                limit.saturating_sub(TRUNCATION_SUFFIX.len())
+            }),
             max_chars,
             truncated: false,
         }
@@ -558,7 +606,7 @@ impl BoundedPreview {
         if self.truncated {
             return;
         }
-        if self.char_count == self.max_chars {
+        if self.max_chars.is_some_and(|limit| self.char_count == limit) {
             self.truncated = true;
             return;
         }
@@ -724,7 +772,7 @@ mod tests {
             create_action(),
             EntryResult::NotAttempted,
         );
-        let conflict = Conflict::from_entries(vec![ConflictEntry {
+        let conflict = Conflict::from_entries(vec![ConflictEntry::Value {
             pointer: "/theme".to_owned(),
             base: BaseObservation::Present(Val::String("base".to_owned())),
             desired: Some(Val::String("dark".to_owned())),
@@ -819,7 +867,7 @@ mod tests {
 
     #[test]
     fn reset_dry_run_displays_conflict_details_while_applied_reset_uses_past_tense() {
-        let conflict = Conflict::from_entries(vec![ConflictEntry {
+        let conflict = Conflict::from_entries(vec![ConflictEntry::Value {
             pointer: "/k".to_owned(),
             base: BaseObservation::Uncovered,
             desired: Some(Val::Bool(true)),
@@ -943,7 +991,7 @@ mod tests {
 
     #[test]
     fn plain_marks_absent_in_base_and_diff_verbose_shows_baseline_housekeeping() {
-        let conflict = Conflict::from_entries(vec![ConflictEntry {
+        let conflict = Conflict::from_entries(vec![ConflictEntry::Value {
             pointer: "/sub".to_owned(),
             base: BaseObservation::Absent,
             desired: Some(Val::Map(std::collections::BTreeMap::new())),
@@ -996,7 +1044,7 @@ mod tests {
             )),
             EntryResult::NotAttempted,
         );
-        let conflict = Conflict::from_entries(vec![ConflictEntry {
+        let conflict = Conflict::from_entries(vec![ConflictEntry::Value {
             pointer: "/added".to_owned(),
             base: BaseObservation::Absent,
             desired: Some(Val::Bool(true)),
@@ -1040,7 +1088,7 @@ mod tests {
             "widen.json",
             "widen",
             Condition::Drifted(Drift::Structural(Conflict::from_entries(vec![
-                ConflictEntry {
+                ConflictEntry::Value {
                     pointer: "/newKey".to_owned(),
                     base: BaseObservation::Uncovered,
                     desired: Some(Val::Bool(true)),
@@ -1072,5 +1120,34 @@ mod tests {
             rendered
                 .contains("  ! non-mapping ancestor at /u: expected a mapping container on disk\n")
         );
+    }
+
+    #[test]
+    fn plain_renders_set_conflict_members_without_truncation() {
+        let long_extra = format!("read:{}", "a".repeat(120));
+        let item = make_item(
+            "cfg.json",
+            "cfg",
+            Condition::Drifted(Drift::Structural(Conflict::from_entries(vec![
+                ConflictEntry::Set {
+                    pointer: "/allow".to_owned(),
+                    base_covered: true,
+                    missing: vec![Val::String("write:/tmp/x".to_owned())],
+                    extra: vec![Val::String(long_extra.clone())],
+                },
+            ]))),
+            ExecutedAction::Blocked,
+            EntryResult::NotAttempted,
+        );
+
+        let rendered = render(
+            Verb::Check,
+            ExecutionMode::Inspect,
+            vec![item],
+            &[],
+            Verbosity::Normal,
+        );
+        assert!(rendered.contains("  - /allow: missing \"write:/tmp/x\"\n"));
+        assert!(rendered.contains(&format!("  + /allow: extra \"{long_extra}\"\n")));
     }
 }

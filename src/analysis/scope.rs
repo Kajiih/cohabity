@@ -329,6 +329,7 @@ mod tests {
             domain: TargetDomain::new(
                 vec![GuardedPath::parse(guarded).unwrap()],
                 Vec::new(),
+                Vec::new(),
                 AliasMode::None,
             )
             .unwrap(),

@@ -9,8 +9,8 @@ use std::path::Path;
 use crate::domain::{
     AliasMode, BackupSuffix, ConfigFormat, DesiredSourcePath, Diagnostic, DiagnosticCode,
     DiagnosticSubject, FileMode, GroupName, GuardedPath, ManifestFile, ManifestSettings,
-    PointerBuilder, RelPath, RemediationArgv, RetireSymlinkPrefix, RuntimePath, StateDirSpec,
-    StateKey, TargetDomain, Val,
+    PointerBuilder, RelPath, RemediationArgv, RetireSymlinkPrefix, RuntimePath, SetPath,
+    StateDirSpec, StateKey, TargetDomain, Val, ValidationError,
 };
 
 use super::{json, map_optional_string, map_require_string_array, map_required_string};
@@ -34,6 +34,7 @@ const FIELD_CREATE_IF_MISSING: &str = "createIfMissing";
 const FIELD_ALIAS_MODE: &str = "aliasMode";
 const FIELD_GUARDED_PATHS: &str = "guardedPaths";
 const FIELD_RUNTIME_PATHS: &str = "runtimePaths";
+const FIELD_SET_PATHS: &str = "setPaths";
 /// Manifest entry field holding the immutable desired source file path (`desiredSourcePath`).
 pub const FIELD_DESIRED_SOURCE_PATH: &str = "desiredSourcePath";
 const ALLOWED_ROOT_FIELDS: &[&str] = &[
@@ -54,6 +55,7 @@ const ALLOWED_FILE_FIELDS: &[&str] = &[
     FIELD_ALIAS_MODE,
     FIELD_GUARDED_PATHS,
     FIELD_RUNTIME_PATHS,
+    FIELD_SET_PATHS,
     FIELD_DESIRED_SOURCE_PATH,
 ];
 
@@ -476,12 +478,27 @@ fn parse_file_domain(
         field(FIELD_GUARDED_PATHS),
     );
     let runtime_paths = issues.record(
-        parse_runtime_paths(entries.get(FIELD_RUNTIME_PATHS), context),
+        parse_optional_path_array(
+            entries.get(FIELD_RUNTIME_PATHS),
+            FIELD_RUNTIME_PATHS,
+            context,
+            RuntimePath::parse,
+        ),
         field(FIELD_RUNTIME_PATHS),
     );
-    let (guarded, runtime, mode) = (guarded_paths?, runtime_paths?, alias_mode?);
+    let set_paths = issues.record(
+        parse_optional_path_array(
+            entries.get(FIELD_SET_PATHS),
+            FIELD_SET_PATHS,
+            context,
+            SetPath::parse,
+        ),
+        field(FIELD_SET_PATHS),
+    );
+    let (guarded, runtime, set, mode) = (guarded_paths?, runtime_paths?, set_paths?, alias_mode?);
     issues.record(
-        TargetDomain::new(guarded, runtime, mode).map_err(|error| format!("{context}: {error}")),
+        TargetDomain::new(guarded, runtime, set, mode)
+            .map_err(|error| format!("{context}: {error}")),
         Location {
             subject: subject.clone(),
             pointer: Some(entry_pointer.as_str().to_owned()),
@@ -490,27 +507,28 @@ fn parse_file_domain(
 }
 
 fn parse_guarded_paths(raw: Option<&Val>, context: &str) -> Result<Vec<GuardedPath>, String> {
-    let Some(raw_value) = raw else {
+    if raw.is_none() {
         return Ok(vec![GuardedPath::root()]);
-    };
-    let parsed: Vec<GuardedPath> =
-        map_require_string_array(raw_value, &format!("{context}.{FIELD_GUARDED_PATHS}"))?
-            .into_iter()
-            .map(|text| GuardedPath::parse(text).map_err(|error| format!("{context}: {error}")))
-            .collect::<Result<_, _>>()?;
+    }
+    let parsed = parse_optional_path_array(raw, FIELD_GUARDED_PATHS, context, GuardedPath::parse)?;
     if parsed.is_empty() {
         return Err(format!("{context}: `guardedPaths` must not be empty"));
     }
     Ok(parsed)
 }
 
-fn parse_runtime_paths(raw: Option<&Val>, context: &str) -> Result<Vec<RuntimePath>, String> {
+fn parse_optional_path_array<T>(
+    raw: Option<&Val>,
+    field: &str,
+    context: &str,
+    parse: fn(&str) -> Result<T, ValidationError>,
+) -> Result<Vec<T>, String> {
     let Some(raw_value) = raw else {
         return Ok(Vec::new());
     };
-    map_require_string_array(raw_value, &format!("{context}.{FIELD_RUNTIME_PATHS}"))?
+    map_require_string_array(raw_value, &format!("{context}.{field}"))?
         .into_iter()
-        .map(|text| RuntimePath::parse(text).map_err(|error| format!("{context}: {error}")))
+        .map(|text| parse(text).map_err(|error| format!("{context}: {error}")))
         .collect()
 }
 
@@ -608,5 +626,31 @@ mod tests {
         let draft = parse_manifest_draft(raw);
 
         assert_eq!(draft.diagnostics[0].pointer.as_deref(), Some("/a~1b~0c"));
+    }
+
+    #[test]
+    fn parses_optional_set_paths_and_rejects_invalid_entries() {
+        let valid = r#"{"version": 2, "files": [{"relPath": "a.json", "stateKey": "k1", "guardedPaths": ["/g"], "setPaths": ["/g/allow"], "desiredSourcePath": "/d.json"}]}"#;
+        let wildcard = r#"{"version": 2, "files": [{"relPath": "a.json", "stateKey": "k1", "setPaths": ["/g/*/allow"], "desiredSourcePath": "/d.json"}]}"#;
+        let wrong_type = r#"{"version": 2, "files": [{"relPath": "a.json", "stateKey": "k1", "setPaths": "/g/allow", "desiredSourcePath": "/d.json"}]}"#;
+
+        let valid_parts = parse_manifest_draft(valid).into_parts();
+        assert_eq!(valid_parts.diagnostics, Vec::new());
+        assert_eq!(
+            valid_parts.files[0].file.domain.set_paths(),
+            &[SetPath::parse("/g/allow").unwrap()]
+        );
+        assert_eq!(
+            parse_manifest_draft(wildcard).diagnostics[0]
+                .pointer
+                .as_deref(),
+            Some("/files/0/setPaths")
+        );
+        assert_eq!(
+            parse_manifest_draft(wrong_type).diagnostics[0]
+                .pointer
+                .as_deref(),
+            Some("/files/0/setPaths")
+        );
     }
 }

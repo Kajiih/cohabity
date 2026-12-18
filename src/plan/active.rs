@@ -8,7 +8,7 @@ use super::model::{
     ActiveLiveState, ActiveTargetInput, BaselineAction, Change, ClassifiedOutcome, Condition,
     Drift, LiveProjection, PlanAction, PlanItem, TargetAction, TargetId, project_live_doc,
 };
-use super::reconcile::reconcile_active;
+use super::reconcile::{reconcile_active, values_semantically_equal};
 
 /// Evaluates selected active manifest entries into command-free semantic [`PlanItem`]s.
 pub(super) fn evaluate_active_targets(
@@ -111,12 +111,18 @@ fn evaluate_regular(
         }
     };
 
-    if live_projection == *desired_projection {
+    let set_paths = file.domain.canonical_set_pointers();
+    if values_semantically_equal(desired_projection, &live_projection, &set_paths) {
         return converged_regular_outcome(file, desired_projection, existing_baseline, mode);
     }
 
     let base_coverage = build_base_coverage(existing_baseline, file, optic);
-    match reconcile_active(&base_coverage, desired_projection, &live_projection) {
+    match reconcile_active(
+        &base_coverage,
+        desired_projection,
+        &live_projection,
+        &set_paths,
+    ) {
         Ok(patch) => {
             let grafted = match validated.put(&live_tree) {
                 Ok(tree) => tree,
@@ -288,7 +294,7 @@ mod tests {
     use crate::analysis::Manifest;
     use crate::domain::{
         AliasMode, ConfigFormat, DesiredSourcePath, FileMode, FiniteF64, GroupName, GuardedPath,
-        IntVal, ManifestSettings, RelPath, RuntimePath, StateKey, TargetDomain,
+        IntVal, ManifestSettings, RelPath, RuntimePath, SetPath, StateKey, TargetDomain,
     };
     use crate::plan::{Plan, ReconcileInputs, Verdict, plan_reconciliation};
 
@@ -306,6 +312,15 @@ mod tests {
     }
 
     fn make_domain(guarded: &[&str], runtime: &[&str], mode: AliasMode) -> TargetDomain {
+        make_domain_with_sets(guarded, runtime, &[], mode)
+    }
+
+    fn make_domain_with_sets(
+        guarded: &[&str],
+        runtime: &[&str],
+        sets: &[&str],
+        mode: AliasMode,
+    ) -> TargetDomain {
         TargetDomain::new(
             guarded
                 .iter()
@@ -314,6 +329,9 @@ mod tests {
             runtime
                 .iter()
                 .map(|raw| RuntimePath::parse(raw).unwrap())
+                .collect(),
+            sets.iter()
+                .map(|raw| SetPath::parse(raw).unwrap())
                 .collect(),
             mode,
         )
@@ -699,5 +717,120 @@ mod tests {
                 ("u", map_of(vec![("b", Val::Int(IntVal::from_i64(2)))])),
             ])
         );
+    }
+
+    #[test]
+    fn set_path_order_only_diff_writes_zero_bytes_and_sibling_write_reorders_to_desired() {
+        let domain = make_domain_with_sets(&[""], &[], &["/allow"], AliasMode::None);
+        let manifest = manifest_with_entry(CONFIG_PATH, "0600", true, domain.clone(), None);
+        let base_doc = map_of(vec![
+            (
+                "allow",
+                Val::Array(vec![
+                    Val::String("a".to_owned()),
+                    Val::String("b".to_owned()),
+                ]),
+            ),
+            ("theme", Val::String("dark".to_owned())),
+        ]);
+        let baseline = BaselineRecord {
+            rel_path: RelPath::parse(CONFIG_PATH).unwrap(),
+            state_key: StateKey::parse(APP_KEY).unwrap(),
+            group: None,
+            format: ConfigFormat::Json,
+            domain,
+            base_projection: base_doc.clone(),
+        };
+        let reordered_live = ActiveLiveState::Regular {
+            mode: ObservedMode::from_raw(0o600),
+            doc: Ok(map_of(vec![
+                (
+                    "allow",
+                    Val::Array(vec![
+                        Val::String("b".to_owned()),
+                        Val::String("a".to_owned()),
+                        Val::String("a".to_owned()),
+                    ]),
+                ),
+                ("theme", Val::String("dark".to_owned())),
+            ])),
+        };
+        let sibling_desired = map_of(vec![
+            (
+                "allow",
+                Val::Array(vec![
+                    Val::String("a".to_owned()),
+                    Val::String("b".to_owned()),
+                ]),
+            ),
+            ("theme", Val::String("light".to_owned())),
+        ]);
+
+        let order_only = plan_single(
+            &manifest,
+            Policy::Converge,
+            base_doc,
+            reordered_live.clone(),
+            vec![baseline.clone()],
+        );
+        let with_sibling = plan_single(
+            &manifest,
+            Policy::Converge,
+            sibling_desired.clone(),
+            reordered_live,
+            vec![baseline],
+        );
+
+        assert_eq!(order_only.items[0].action, PlanAction::None);
+        assert!(matches!(
+            with_sibling.items[0].action,
+            PlanAction::Target {
+                op: TargetAction::ReplaceRegular { ref tree, backup: false, .. },
+                ..
+            } if *tree == sibling_desired
+        ));
+    }
+
+    #[test]
+    fn set_path_upstream_reorder_updates_baseline_only_without_target_write() {
+        let domain = make_domain_with_sets(&[""], &[], &["/allow"], AliasMode::None);
+        let manifest = manifest_with_entry(CONFIG_PATH, "0600", true, domain.clone(), None);
+        let initial = map_of(vec![(
+            "allow",
+            Val::Array(vec![
+                Val::String("a".to_owned()),
+                Val::String("b".to_owned()),
+            ]),
+        )]);
+        let reordered = map_of(vec![(
+            "allow",
+            Val::Array(vec![
+                Val::String("b".to_owned()),
+                Val::String("a".to_owned()),
+            ]),
+        )]);
+        let baseline = BaselineRecord {
+            rel_path: RelPath::parse(CONFIG_PATH).unwrap(),
+            state_key: StateKey::parse(APP_KEY).unwrap(),
+            group: None,
+            format: ConfigFormat::Json,
+            domain,
+            base_projection: initial.clone(),
+        };
+
+        let plan = plan_single(
+            &manifest,
+            Policy::Converge,
+            reordered,
+            ActiveLiveState::Regular {
+                mode: ObservedMode::from_raw(0o600),
+                doc: Ok(initial),
+            },
+            vec![baseline],
+        );
+
+        assert_eq!(plan.summary().verdict, Verdict::Housekeeping);
+        assert_eq!(plan.items[0].condition, Condition::Converged);
+        assert!(matches!(plan.items[0].action, PlanAction::Baseline(_)));
     }
 }

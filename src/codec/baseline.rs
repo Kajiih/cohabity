@@ -7,8 +7,8 @@ use serde::Serialize;
 use serde::ser::{SerializeMap as _, SerializeSeq as _, Serializer};
 
 use crate::domain::{
-    AliasMode, BaselineRecord, ConfigFormat, GroupName, GuardedPath, RelPath, RuntimePath,
-    StateKey, TargetDomain, TemporalKind, Val,
+    AliasMode, BaselineRecord, ConfigFormat, GroupName, GuardedPath, RelPath, RuntimePath, SetPath,
+    StateKey, TargetDomain, TemporalKind, Val, ValidationError,
 };
 
 use super::seed::serialize_int;
@@ -39,6 +39,7 @@ const KEY_BASE: &str = "base";
 const KEY_ALIAS_MODE: &str = "alias_mode";
 const KEY_GUARDED_PATHS: &str = "guarded_paths";
 const KEY_RUNTIME_PATHS: &str = "runtime_paths";
+const KEY_SET_PATHS: &str = "set_paths";
 const SENTINEL_MARKER_KEY: &str = "$cohabity";
 const SENTINEL_DATETIME_TAG: &str = "datetime";
 const SENTINEL_KIND_KEY: &str = "kind";
@@ -83,8 +84,9 @@ pub fn encode_baseline(record: BaselineRecordRef<'_>) -> Result<Vec<u8>, CodecEr
         base: BaselineVal(record.base_projection),
         domain: BaselineDomain {
             alias_mode: record.domain.alias_mode().as_str(),
-            guarded_paths: WireGuardedPaths(record.domain.guarded_paths()),
-            runtime_paths: WireRuntimePaths(record.domain.runtime_paths()),
+            guarded_paths: WirePaths(record.domain.guarded_paths()),
+            runtime_paths: WirePaths(record.domain.runtime_paths()),
+            set_paths: WirePaths(record.domain.set_paths()),
         },
         format: record.format.as_str(),
         group: record.group.map(GroupName::as_str),
@@ -195,29 +197,18 @@ struct BaselineEnvelope<'record> {
 #[derive(Serialize)]
 struct BaselineDomain<'record> {
     alias_mode: &'static str,
-    guarded_paths: WireGuardedPaths<'record>,
-    runtime_paths: WireRuntimePaths<'record>,
+    guarded_paths: WirePaths<'record, GuardedPath>,
+    runtime_paths: WirePaths<'record, RuntimePath>,
+    set_paths: WirePaths<'record, SetPath>,
 }
 
-struct WireGuardedPaths<'record>(&'record [GuardedPath]);
+struct WirePaths<'record, T>(&'record [T]);
 
-impl Serialize for WireGuardedPaths<'_> {
+impl<T: WirePath> Serialize for WirePaths<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for path in self.0 {
-            seq.serialize_element(&path.as_wire_string())?;
-        }
-        seq.end()
-    }
-}
-
-struct WireRuntimePaths<'record>(&'record [RuntimePath]);
-
-impl Serialize for WireRuntimePaths<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for path in self.0 {
-            seq.serialize_element(&path.as_wire_string())?;
+            seq.serialize_element(&path.wire_string())?;
         }
         seq.end()
     }
@@ -290,7 +281,12 @@ fn decode_domain(
     };
     reject_unknown_keys(
         entries,
-        &[KEY_ALIAS_MODE, KEY_GUARDED_PATHS, KEY_RUNTIME_PATHS],
+        &[
+            KEY_ALIAS_MODE,
+            KEY_GUARDED_PATHS,
+            KEY_RUNTIME_PATHS,
+            KEY_SET_PATHS,
+        ],
         expected_key,
     )?;
 
@@ -298,33 +294,54 @@ fn decode_domain(
         map_required_string(entries, KEY_ALIAS_MODE, context).map_err(CodecError::Baseline)?;
     let alias_mode = AliasMode::parse(alias_mode_text)
         .map_err(|error| CodecError::Baseline(format!("{context}: {error}")))?;
-    let guarded_raw = entries.get(KEY_GUARDED_PATHS).ok_or_else(|| {
-        CodecError::Baseline(format!("{context} missing array `{KEY_GUARDED_PATHS}`"))
-    })?;
     let guarded_paths =
-        map_require_string_array(guarded_raw, &format!("{context}.{KEY_GUARDED_PATHS}"))
-            .map_err(CodecError::Baseline)?
-            .into_iter()
-            .map(|text| {
-                GuardedPath::parse(text)
-                    .map_err(|error| CodecError::Baseline(format!("{context}: {error}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-    let runtime_raw = entries.get(KEY_RUNTIME_PATHS).ok_or_else(|| {
-        CodecError::Baseline(format!("{context} missing array `{KEY_RUNTIME_PATHS}`"))
-    })?;
+        decode_required_paths(entries, KEY_GUARDED_PATHS, context, GuardedPath::parse)?;
     let runtime_paths =
-        map_require_string_array(runtime_raw, &format!("{context}.{KEY_RUNTIME_PATHS}"))
-            .map_err(CodecError::Baseline)?
-            .into_iter()
-            .map(|text| {
-                RuntimePath::parse(text)
-                    .map_err(|error| CodecError::Baseline(format!("{context}: {error}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        decode_required_paths(entries, KEY_RUNTIME_PATHS, context, RuntimePath::parse)?;
+    let set_paths = decode_required_paths(entries, KEY_SET_PATHS, context, SetPath::parse)?;
 
-    TargetDomain::new(guarded_paths, runtime_paths, alias_mode)
+    TargetDomain::new(guarded_paths, runtime_paths, set_paths, alias_mode)
         .map_err(|error| CodecError::Baseline(format!("{context}: {error}")))
+}
+
+fn decode_required_paths<T>(
+    entries: &BTreeMap<String, Val>,
+    field: &str,
+    context: &str,
+    parse: fn(&str) -> Result<T, ValidationError>,
+) -> Result<Vec<T>, CodecError> {
+    let raw = entries
+        .get(field)
+        .ok_or_else(|| CodecError::Baseline(format!("{context} missing array `{field}`")))?;
+    map_require_string_array(raw, &format!("{context}.{field}"))
+        .map_err(CodecError::Baseline)?
+        .into_iter()
+        .map(|text| {
+            parse(text).map_err(|error| CodecError::Baseline(format!("{context}: {error}")))
+        })
+        .collect()
+}
+
+trait WirePath {
+    fn wire_string(&self) -> String;
+}
+
+impl WirePath for GuardedPath {
+    fn wire_string(&self) -> String {
+        self.as_wire_string()
+    }
+}
+
+impl WirePath for RuntimePath {
+    fn wire_string(&self) -> String {
+        self.as_wire_string()
+    }
+}
+
+impl WirePath for SetPath {
+    fn wire_string(&self) -> String {
+        self.as_wire_string()
+    }
 }
 
 fn reject_unknown_keys(
@@ -456,7 +473,8 @@ mod tests {
                 "2026-11-30".to_owned(),
             )),
         );
-        let domain = TargetDomain::new(vec![GuardedPath::root()], vec![], AliasMode::None).unwrap();
+        let domain =
+            TargetDomain::new(vec![GuardedPath::root()], vec![], vec![], AliasMode::None).unwrap();
         let number_record = BaselineRecord {
             rel_path: RelPath::parse("settings.json").unwrap(),
             state_key: StateKey::parse("settings").unwrap(),
@@ -502,7 +520,8 @@ mod tests {
             state_key: StateKey::parse("launcher").unwrap(),
             group: Some(GroupName::parse("launcher").unwrap()),
             format: ConfigFormat::Json,
-            domain: TargetDomain::new(vec![GuardedPath::root()], vec![], AliasMode::None).unwrap(),
+            domain: TargetDomain::new(vec![GuardedPath::root()], vec![], vec![], AliasMode::None)
+                .unwrap(),
             base_projection: Val::Map(BTreeMap::new()),
         };
 
@@ -528,7 +547,8 @@ mod tests {
             state_key: StateKey::parse("key-a").unwrap(),
             group: None,
             format: ConfigFormat::Json,
-            domain: TargetDomain::new(vec![GuardedPath::root()], vec![], AliasMode::None).unwrap(),
+            domain: TargetDomain::new(vec![GuardedPath::root()], vec![], vec![], AliasMode::None)
+                .unwrap(),
             base_projection: Val::Map(BTreeMap::new()),
         };
         let text =
@@ -549,6 +569,7 @@ mod tests {
             domain: TargetDomain::new(
                 vec![GuardedPath::root()],
                 vec![RuntimePath::parse("/profiles/*/selected").unwrap()],
+                vec![SetPath::parse("/allow").unwrap()],
                 AliasMode::Protojson,
             )
             .unwrap(),
@@ -596,7 +617,8 @@ mod tests {
             state_key: StateKey::parse("toml-cfg").unwrap(),
             group: None,
             format: ConfigFormat::Toml,
-            domain: TargetDomain::new(vec![GuardedPath::root()], vec![], AliasMode::None).unwrap(),
+            domain: TargetDomain::new(vec![GuardedPath::root()], vec![], vec![], AliasMode::None)
+                .unwrap(),
             base_projection,
         };
 
@@ -610,13 +632,13 @@ mod tests {
         let key = StateKey::parse("budget").unwrap();
         let depth_65_base = format!("{}1{}", "[".repeat(64), "]".repeat(64));
         let depth_65_json = format!(
-            r#"{{"version":2,"rel_path":"a.json","state_key":"budget","format":"json","domain":{{"alias_mode":"none","guarded_paths":[""],"runtime_paths":[]}},"base":{depth_65_base}}}"#
+            r#"{{"version":2,"rel_path":"a.json","state_key":"budget","format":"json","domain":{{"alias_mode":"none","guarded_paths":[""],"runtime_paths":[],"set_paths":[]}},"base":{depth_65_base}}}"#
         );
         let many_ones = std::iter::repeat_n("1", DECODED_BASE_MAX_NODES)
             .collect::<Vec<_>>()
             .join(",");
         let over_nodes_json = format!(
-            r#"{{"version":2,"rel_path":"a.json","state_key":"budget","format":"json","domain":{{"alias_mode":"none","guarded_paths":[""],"runtime_paths":[]}},"base":[{many_ones}]}}"#
+            r#"{{"version":2,"rel_path":"a.json","state_key":"budget","format":"json","domain":{{"alias_mode":"none","guarded_paths":[""],"runtime_paths":[],"set_paths":[]}},"base":[{many_ones}]}}"#
         );
 
         let depth_error = decode_baseline(&key, &depth_65_json).unwrap_err();
@@ -629,8 +651,8 @@ mod tests {
     #[test]
     fn rejects_temporal_sentinel_with_mismatched_kind_or_unparseable_raw() {
         let key = StateKey::parse("toml-cfg").unwrap();
-        let mismatch = r#"{"version":2,"rel_path":"c.toml","state_key":"toml-cfg","format":"toml","domain":{"guarded_paths":[""],"runtime_paths":[],"alias_mode":"none"},"base":{"t":{"$cohabity":"datetime","kind":"local_date","raw":"10:15:00"}}}"#;
-        let garbage = r#"{"version":2,"rel_path":"c.toml","state_key":"toml-cfg","format":"toml","domain":{"guarded_paths":[""],"runtime_paths":[],"alias_mode":"none"},"base":{"t":{"$cohabity":"datetime","kind":"local_date","raw":"not-a-date"}}}"#;
+        let mismatch = r#"{"version":2,"rel_path":"c.toml","state_key":"toml-cfg","format":"toml","domain":{"guarded_paths":[""],"runtime_paths":[],"set_paths":[],"alias_mode":"none"},"base":{"t":{"$cohabity":"datetime","kind":"local_date","raw":"10:15:00"}}}"#;
+        let garbage = r#"{"version":2,"rel_path":"c.toml","state_key":"toml-cfg","format":"toml","domain":{"guarded_paths":[""],"runtime_paths":[],"set_paths":[],"alias_mode":"none"},"base":{"t":{"$cohabity":"datetime","kind":"local_date","raw":"not-a-date"}}}"#;
 
         assert!(decode_baseline(&key, mismatch).is_err());
         assert!(decode_baseline(&key, garbage).is_err());
@@ -639,9 +661,29 @@ mod tests {
     #[test]
     fn prefixes_domain_pointer_errors_with_baseline_key() {
         let key = StateKey::parse("bad-dom").unwrap();
-        let raw = r#"{"version":2,"rel_path":"c.json","state_key":"bad-dom","format":"json","domain":{"guarded_paths":["relative"],"runtime_paths":[],"alias_mode":"none"},"base":{}}"#;
+        let raw = r#"{"version":2,"rel_path":"c.json","state_key":"bad-dom","format":"json","domain":{"guarded_paths":["relative"],"runtime_paths":[],"set_paths":[],"alias_mode":"none"},"base":{}}"#;
         let error = decode_baseline(&key, raw).unwrap_err().to_string();
 
         assert!(error.starts_with("baseline `bad-dom`: "));
+    }
+
+    #[test]
+    fn always_serializes_and_requires_domain_set_paths() {
+        let record = BaselineRecord {
+            rel_path: RelPath::parse("c.json").unwrap(),
+            state_key: StateKey::parse("cfg").unwrap(),
+            group: None,
+            format: ConfigFormat::Json,
+            domain: TargetDomain::new(vec![GuardedPath::root()], vec![], vec![], AliasMode::None)
+                .unwrap(),
+            base_projection: Val::Map(BTreeMap::new()),
+        };
+        let encoded =
+            String::from_utf8(encode_baseline(BaselineRecordRef::from_record(&record)).unwrap())
+                .unwrap();
+        let missing = r#"{"version":2,"rel_path":"c.json","state_key":"cfg","format":"json","domain":{"alias_mode":"none","guarded_paths":[""],"runtime_paths":[]},"base":{}}"#;
+
+        assert!(encoded.contains("\"set_paths\": []"));
+        assert!(decode_baseline(&record.state_key, missing).is_err());
     }
 }

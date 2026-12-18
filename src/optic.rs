@@ -10,9 +10,32 @@ mod trie;
 pub use self::project::{BaseCoverage, ProjectError};
 pub use self::trie::{I2Violation, OwnershipOptic};
 
-use crate::domain::{AmbiguousAlias, TargetDomain, Val};
+use self::alias::{EntryMatch, lookup_entry};
+use crate::domain::{AmbiguousAlias, PointerBuilder, TargetDomain, Val};
 
-/// Desired document proven to satisfy Invariant `I2`, with its compiled optic and projection.
+/// Result of resolving literal mapping segments against a [`Val`] under an [`OwnershipOptic`]'s
+/// aliasing mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathLookup<'a> {
+    /// Every segment resolved cleanly to this value.
+    Found(&'a Val),
+    /// A mapping segment was absent.
+    Absent {
+        /// Canonical RFC 6901 pointer to the first missing segment.
+        pointer: String,
+    },
+    /// Traversal reached a non-mapping value before consuming all segments.
+    NonMapping {
+        /// Canonical RFC 6901 pointer to the non-mapping value.
+        pointer: String,
+    },
+    /// Both `camelCase` and `snake_case` spellings exist simultaneously under `protojson` mode.
+    Ambiguous(AmbiguousAlias),
+}
+
+/// Desired document proven to satisfy the `(guardedPaths, runtimePaths, aliasMode)` portion of
+/// Invariant `I2` (`analysis::desired::analyze_desired` validates `setPaths`), with its compiled
+/// optic and projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedDesired {
     optic: OwnershipOptic,
@@ -60,8 +83,9 @@ impl OwnershipOptic {
         trie::compile_domain(domain)
     }
 
-    /// Proves Invariant `I2` (and, under protojson, alias unambiguity) for `desired`,
-    /// collecting every violation before projecting.
+    /// Proves the `(guardedPaths, runtimePaths, aliasMode)` portion of Invariant `I2` (and, under
+    /// protojson, alias unambiguity) for `desired`, collecting every violation before projecting.
+    /// Callers must validate `setPaths` separately via `analysis::desired::analyze_desired`.
     pub fn validate(self, desired: Val) -> Result<ValidatedDesired, Vec<I2Violation>> {
         let violations = trie::collect_desired_errors(&self.root, &desired, self.alias_mode);
         if !violations.is_empty() {
@@ -96,6 +120,42 @@ impl OwnershipOptic {
     pub fn uncovered_base(&self) -> BaseCoverage {
         project::uncovered_base(&self.root)
     }
+
+    /// Resolves literal mapping `segments` inside `tree` under this optic's aliasing mode.
+    #[must_use]
+    pub fn lookup_path<'a>(&self, tree: &'a Val, segments: &[String]) -> PathLookup<'a> {
+        let mut current = tree;
+        let mut pointer = PointerBuilder::root();
+        for segment in segments {
+            let Val::Map(entries) = current else {
+                return PathLookup::NonMapping {
+                    pointer: pointer.into_string(),
+                };
+            };
+            let storage_key = self.alias_mode.storage_key(segment);
+            match lookup_entry(self.alias_mode, entries, storage_key.as_ref()) {
+                EntryMatch::Absent => {
+                    return PathLookup::Absent {
+                        pointer: pointer.child(storage_key.as_ref()).into_string(),
+                    };
+                }
+                EntryMatch::Unique(value) => {
+                    pointer = pointer.child(storage_key.as_ref());
+                    current = value;
+                }
+                EntryMatch::Ambiguous {
+                    canonical, alias, ..
+                } => {
+                    return PathLookup::Ambiguous(AmbiguousAlias {
+                        pointer: pointer.into_string(),
+                        canonical: canonical.to_owned(),
+                        alias: alias.to_owned(),
+                    });
+                }
+            }
+        }
+        PathLookup::Found(current)
+    }
 }
 
 fn project_error_to_violation(error: ProjectError) -> I2Violation {
@@ -127,6 +187,7 @@ mod tests {
                 .iter()
                 .map(|raw| RuntimePath::parse(raw).unwrap())
                 .collect(),
+            Vec::new(),
             mode,
         )
         .unwrap();
@@ -660,6 +721,7 @@ mod tests {
                 GuardedPath::parse("/user_settings").unwrap(),
             ],
             Vec::new(),
+            Vec::new(),
             AliasMode::Protojson,
         );
         let optic = test_optic(&["/autoCompact"], &[], AliasMode::Protojson);
@@ -1127,5 +1189,44 @@ mod tests {
         assert_eq!(project_error.pointer, "/userSettings/nestedGroup");
         assert_eq!(put_error.pointer, project_error.pointer);
         assert_eq!(validate_errors[0].pointer, project_error.pointer);
+    }
+
+    #[test]
+    fn lookup_path_handles_protojson_aliases_non_mapping_and_ambiguity() {
+        let optic = test_optic(&["/userSettings"], &[], AliasMode::Protojson);
+        let segments = ["user_settings".to_owned(), "allow_list".to_owned()];
+        let found_tree = map_of(vec![(
+            "userSettings",
+            map_of(vec![("allowList", Val::Array(vec![Val::Bool(true)]))]),
+        )]);
+        let non_map_tree = map_of(vec![("userSettings", Val::Bool(false))]);
+        let ambiguous_tree = map_of(vec![(
+            "userSettings",
+            map_of(vec![
+                ("allowList", Val::Bool(true)),
+                ("allow_list", Val::Bool(false)),
+            ]),
+        )]);
+
+        assert_eq!(
+            optic.lookup_path(&found_tree, &segments),
+            PathLookup::Found(&Val::Array(vec![Val::Bool(true)]))
+        );
+        assert_eq!(
+            optic.lookup_path(&non_map_tree, &segments),
+            PathLookup::NonMapping {
+                pointer: "/userSettings".to_owned(),
+            }
+        );
+        assert!(matches!(
+            optic.lookup_path(&ambiguous_tree, &segments),
+            PathLookup::Ambiguous(AmbiguousAlias { ref pointer, .. }) if pointer == "/userSettings"
+        ));
+        assert_eq!(
+            optic.lookup_path(&map_of(Vec::new()), &segments),
+            PathLookup::Absent {
+                pointer: "/userSettings".to_owned(),
+            }
+        );
     }
 }

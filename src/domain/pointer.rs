@@ -1,6 +1,8 @@
 //! Validated RFC 6901 pointers, target ownership domains, and canonical pointer encoding.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use thiserror::Error;
 
@@ -130,13 +132,7 @@ impl GuardedPath {
 
     /// Parses a guarded RFC 6901 pointer, rejecting bare `"/"`, malformed escapes, and `*` wildcards.
     pub fn parse(raw: &str) -> Result<Self, ValidationError> {
-        let segments = decode_rfc6901_segments(raw)?;
-        if segments.iter().any(|segment| segment == WILDCARD_TOKEN) {
-            return Err(ValidationError::new(format!(
-                "guardedPaths pointer `{raw}` cannot contain `*` wildcards"
-            )));
-        }
-        Ok(Self { segments })
+        parse_literal_segments(raw, "guardedPaths").map(|segments| Self { segments })
     }
 
     /// Returns decoded object-key segments (`[]` for document root `""`).
@@ -149,6 +145,44 @@ impl GuardedPath {
     #[must_use]
     pub fn as_wire_string(&self) -> String {
         encode_rfc6901_segments(&self.segments)
+    }
+}
+
+/// Validated RFC 6901 pointer in `setPaths` (`""` root or `/a/b` literal object segments).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SetPath(GuardedPath);
+
+impl SetPath {
+    /// Parses a set RFC 6901 pointer, rejecting bare `"/"`, malformed escapes, and `*` wildcards.
+    pub fn parse(raw: &str) -> Result<Self, ValidationError> {
+        parse_literal_segments(raw, "setPaths").map(|segments| Self(GuardedPath { segments }))
+    }
+
+    /// Returns decoded object-key segments (`[]` for document root `""`).
+    #[must_use]
+    pub fn segments(&self) -> &[String] {
+        self.0.segments()
+    }
+
+    /// Encodes this pointer back into canonical RFC 6901 wire string form.
+    #[must_use]
+    pub fn as_wire_string(&self) -> String {
+        self.0.as_wire_string()
+    }
+
+    /// Encodes this pointer with each segment canonicalized under `alias_mode`.
+    #[must_use]
+    pub fn canonical_wire_string(&self, alias_mode: AliasMode) -> String {
+        let capacity = self
+            .segments()
+            .iter()
+            .fold(0usize, |acc, segment| acc.saturating_add(segment.len() + 1));
+        let mut out = String::with_capacity(capacity);
+        for segment in self.segments() {
+            out.push('/');
+            append_escaped_segment(&mut out, alias_mode.storage_key(segment).as_ref());
+        }
+        out
     }
 }
 
@@ -166,13 +200,6 @@ impl RuntimeSegment {
         match self {
             Self::Key(key) => key.as_str(),
             Self::Wildcard => WILDCARD_TOKEN,
-        }
-    }
-
-    fn overlaps(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Wildcard, _) | (_, Self::Wildcard) => true,
-            (Self::Key(left), Self::Key(right)) => left == right,
         }
     }
 }
@@ -223,19 +250,22 @@ impl RuntimePath {
     }
 }
 
-/// Validated ownership specification (`guardedPaths`, `runtimePaths`, and `aliasMode`).
+/// Validated ownership specification (`guardedPaths`, `runtimePaths`, `setPaths`, and `aliasMode`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetDomain {
     guarded_paths: Vec<GuardedPath>,
     runtime_paths: Vec<RuntimePath>,
+    set_paths: Vec<SetPath>,
     alias_mode: AliasMode,
 }
 
 impl TargetDomain {
-    /// Constructs a canonically ordered ownership domain enforcing `I1` and pairwise prefix disjointness.
+    /// Constructs a canonically ordered ownership domain enforcing `I1`, set-path coverage, and
+    /// pairwise prefix disjointness.
     pub fn new(
         mut guarded_paths: Vec<GuardedPath>,
         mut runtime_paths: Vec<RuntimePath>,
+        mut set_paths: Vec<SetPath>,
         alias_mode: AliasMode,
     ) -> Result<Self, ValidationError> {
         if guarded_paths.is_empty() {
@@ -243,36 +273,29 @@ impl TargetDomain {
                 "guardedPaths must contain at least one RFC 6901 pointer",
             ));
         }
-        let guarded_overlap: fn(&String, &String) -> bool = match alias_mode {
-            AliasMode::None => |left, right| left == right,
-            AliasMode::Protojson => {
-                |left, right| protojson_canonical_key(left) == protojson_canonical_key(right)
-            }
-        };
-        validate_disjoint_prefixes(
+        let sorted_guarded = validate_disjoint_key_paths(
             &guarded_paths,
             "guardedPaths",
+            alias_mode,
             GuardedPath::segments,
             GuardedPath::as_wire_string,
-            guarded_overlap,
         )?;
-        let runtime_overlap: fn(&RuntimeSegment, &RuntimeSegment) -> bool = match alias_mode {
-            AliasMode::None => RuntimeSegment::overlaps,
-            AliasMode::Protojson => segments_protojson_equivalent,
-        };
-        validate_disjoint_prefixes(
-            &runtime_paths,
-            "runtimePaths",
-            RuntimePath::segments,
-            RuntimePath::as_wire_string,
-            runtime_overlap,
+        let sorted_runtime = validate_runtime_paths(&runtime_paths, alias_mode)?;
+        let _sorted_sets = validate_disjoint_key_paths(
+            &set_paths,
+            "setPaths",
+            alias_mode,
+            SetPath::segments,
+            SetPath::as_wire_string,
         )?;
-        validate_runtime_container_consistency(&runtime_paths, alias_mode)?;
-        for runtime in &runtime_paths {
-            let matches_guarded = guarded_paths.iter().any(|guarded| {
-                is_strictly_nested_under(guarded.segments(), runtime.segments(), alias_mode)
-            });
-            if !matches_guarded {
+        validate_set_paths(&sorted_guarded, &sorted_runtime, &set_paths, alias_mode)?;
+        for runtime in &sorted_runtime {
+            if !is_covered_by_guarded(
+                &sorted_guarded,
+                runtime.segments().iter().map(SegmentRef::from_runtime),
+                alias_mode,
+                true,
+            ) {
                 return Err(ValidationError::new(format!(
                     "runtimePaths entry `{}` must be strictly nested beneath a guardedPath",
                     runtime.as_wire_string()
@@ -281,9 +304,11 @@ impl TargetDomain {
         }
         guarded_paths.sort();
         runtime_paths.sort();
+        set_paths.sort();
         Ok(Self {
             guarded_paths,
             runtime_paths,
+            set_paths,
             alias_mode,
         })
     }
@@ -298,6 +323,21 @@ impl TargetDomain {
     #[must_use]
     pub fn runtime_paths(&self) -> &[RuntimePath] {
         &self.runtime_paths
+    }
+
+    /// Returns validated unordered scalar-set paths.
+    #[must_use]
+    pub fn set_paths(&self) -> &[SetPath] {
+        &self.set_paths
+    }
+
+    /// Returns canonical RFC 6901 pointer strings for [`Self::set_paths`] under [`Self::alias_mode`].
+    #[must_use]
+    pub fn canonical_set_pointers(&self) -> BTreeSet<String> {
+        self.set_paths
+            .iter()
+            .map(|path| path.canonical_wire_string(self.alias_mode))
+            .collect()
     }
 
     /// Returns the ownership alias canonicalization mode (`AliasMode`).
@@ -359,6 +399,22 @@ impl PointerBuilder {
     pub fn into_string(self) -> String {
         self.encoded
     }
+}
+
+/// Formats a canonical RFC 6901 pointer for diagnostic messages, rendering `""` as `""`.
+#[must_use]
+pub const fn format_pointer_label(wire: &str) -> &str {
+    if wire.is_empty() { "\"\"" } else { wire }
+}
+
+fn parse_literal_segments(raw: &str, label: &str) -> Result<Vec<String>, ValidationError> {
+    let segments = decode_rfc6901_segments(raw)?;
+    if segments.iter().any(|segment| segment == WILDCARD_TOKEN) {
+        return Err(ValidationError::new(format!(
+            "{label} pointer `{raw}` cannot contain `*` wildcards"
+        )));
+    }
+    Ok(segments)
 }
 
 fn decode_rfc6901_segments(raw: &str) -> Result<Vec<String>, ValidationError> {
@@ -432,96 +488,298 @@ fn append_escaped_segment(out: &mut String, segment: &str) {
     }
 }
 
-fn is_strictly_nested_under(
-    guarded: &[String],
-    runtime: &[RuntimeSegment],
+fn validate_disjoint_key_paths<'a, P>(
+    paths: &'a [P],
+    label: &str,
     alias_mode: AliasMode,
-) -> bool {
-    guarded.len() < runtime.len()
-        && guarded
-            .iter()
-            .zip(runtime.iter())
-            .all(|(expected, segment)| match segment {
-                RuntimeSegment::Key(actual) => match alias_mode {
-                    AliasMode::None => actual == expected,
-                    AliasMode::Protojson => {
-                        protojson_canonical_key(actual) == protojson_canonical_key(expected)
-                    }
-                },
-                RuntimeSegment::Wildcard => false,
-            })
+    segments_of: fn(&P) -> &[String],
+    wire_of: fn(&P) -> String,
+) -> Result<Vec<&'a P>, ValidationError> {
+    let mut sorted: Vec<&'a P> = paths.iter().collect();
+    sorted.sort_unstable_by(|left, right| {
+        cmp_canonical_segments(
+            segments_of(left)
+                .iter()
+                .map(String::as_str)
+                .map(SegmentRef::Key),
+            segments_of(right)
+                .iter()
+                .map(String::as_str)
+                .map(SegmentRef::Key),
+            alias_mode,
+        )
+    });
+    for pair in sorted.windows(2) {
+        if let &[left, right] = pair
+            && compare_segment_paths(
+                segments_of(left)
+                    .iter()
+                    .map(String::as_str)
+                    .map(SegmentRef::Key),
+                segments_of(right)
+                    .iter()
+                    .map(String::as_str)
+                    .map(SegmentRef::Key),
+                alias_mode,
+            ) == ContainerRelation::PrefixOverlap
+        {
+            return Err(overlap_error(&wire_of(left), &wire_of(right), label));
+        }
+    }
+    Ok(sorted)
 }
 
-fn validate_disjoint_prefixes<P, T>(
-    paths: &[P],
-    label: &str,
-    segments_of: impl Fn(&P) -> &[T],
-    wire_of: impl Fn(&P) -> String,
-    segments_overlap: impl Fn(&T, &T) -> bool,
-) -> Result<(), ValidationError> {
-    for (left_index, left) in paths.iter().enumerate() {
-        let left_segments = segments_of(left);
-        for right in paths.iter().skip(left_index + 1) {
-            if left_segments
-                .iter()
-                .zip(segments_of(right).iter())
-                .all(|(left_segment, right_segment)| segments_overlap(left_segment, right_segment))
-            {
-                let left_wire = wire_of(left);
-                let right_wire = wire_of(right);
-                let left_label = format_pointer_label(&left_wire);
-                let right_label = format_pointer_label(&right_wire);
+fn validate_runtime_paths(
+    runtime_paths: &[RuntimePath],
+    alias_mode: AliasMode,
+) -> Result<Vec<&RuntimePath>, ValidationError> {
+    let mut sorted: Vec<&RuntimePath> = runtime_paths.iter().collect();
+    sorted.sort_unstable_by(|left, right| {
+        cmp_canonical_segments(
+            left.segments().iter().map(SegmentRef::from_runtime),
+            right.segments().iter().map(SegmentRef::from_runtime),
+            alias_mode,
+        )
+    });
+    for pair in sorted.windows(2) {
+        let &[left, right] = pair else {
+            continue;
+        };
+        match compare_segment_paths(
+            left.segments().iter().map(SegmentRef::from_runtime),
+            right.segments().iter().map(SegmentRef::from_runtime),
+            alias_mode,
+        ) {
+            ContainerRelation::Diverged => {}
+            ContainerRelation::PrefixOverlap => {
+                return Err(overlap_error(
+                    &left.as_wire_string(),
+                    &right.as_wire_string(),
+                    "runtimePaths",
+                ));
+            }
+            ContainerRelation::MixedWildcard => {
                 return Err(ValidationError::new(format!(
-                    "overlapping or duplicate entries `{left_label}` and `{right_label}` inside `{label}` are forbidden",
+                    "runtimePaths `{}` and `{}` cannot mix wildcard `*` and literal key at the same container",
+                    left.as_wire_string(),
+                    right.as_wire_string()
                 )));
             }
         }
     }
-    Ok(())
+    Ok(sorted)
 }
 
-fn validate_runtime_container_consistency(
-    runtime_paths: &[RuntimePath],
+fn validate_set_paths(
+    sorted_guarded: &[&GuardedPath],
+    sorted_runtime: &[&RuntimePath],
+    set_paths: &[SetPath],
     alias_mode: AliasMode,
 ) -> Result<(), ValidationError> {
-    for (left_index, left) in runtime_paths.iter().enumerate() {
-        for right in runtime_paths.iter().skip(left_index + 1) {
-            for (left_segment, right_segment) in left.segments().iter().zip(right.segments().iter())
-            {
-                match (left_segment, right_segment) {
-                    (RuntimeSegment::Wildcard, RuntimeSegment::Key(_))
-                    | (RuntimeSegment::Key(_), RuntimeSegment::Wildcard) => {
-                        return Err(ValidationError::new(format!(
-                            "runtimePaths `{}` and `{}` cannot mix wildcard `*` and literal key at the same container",
-                            left.as_wire_string(),
-                            right.as_wire_string()
-                        )));
-                    }
-                    (RuntimeSegment::Key(_), RuntimeSegment::Key(_)) => {
-                        let same_container = match alias_mode {
-                            AliasMode::None => left_segment == right_segment,
-                            AliasMode::Protojson => {
-                                segments_protojson_equivalent(left_segment, right_segment)
-                            }
-                        };
-                        if !same_container {
-                            break;
-                        }
-                    }
-                    (RuntimeSegment::Wildcard, RuntimeSegment::Wildcard) => {}
+    for set_path in set_paths {
+        let set_segments = set_path
+            .segments()
+            .iter()
+            .map(String::as_str)
+            .map(SegmentRef::Key);
+        if !is_covered_by_guarded(sorted_guarded, set_segments.clone(), alias_mode, false) {
+            let wire = set_path.as_wire_string();
+            return Err(ValidationError::new(format!(
+                "setPaths entry `{}` must be covered by a guardedPath",
+                format_pointer_label(&wire)
+            )));
+        }
+        if let Some(conflict) = find_conflicting_runtime(sorted_runtime, &set_segments, alias_mode)
+        {
+            let set_wire = set_path.as_wire_string();
+            let set_label = format_pointer_label(&set_wire);
+            return Err(match conflict.relation {
+                ContainerRelation::MixedWildcard => ValidationError::new(format!(
+                    "setPaths `{set_label}` and runtimePaths `{}` cannot mix wildcard `*` and literal key at the same container",
+                    conflict.runtime.as_wire_string()
+                )),
+                ContainerRelation::PrefixOverlap | ContainerRelation::Diverged => {
+                    ValidationError::new(format!(
+                        "setPaths entry `{set_label}` cannot overlap runtimePaths entry `{}`",
+                        conflict.runtime.as_wire_string()
+                    ))
                 }
-            }
+            });
         }
     }
     Ok(())
 }
 
-fn segments_protojson_equivalent(left: &RuntimeSegment, right: &RuntimeSegment) -> bool {
-    match (left, right) {
-        (RuntimeSegment::Wildcard, _) | (_, RuntimeSegment::Wildcard) => true,
-        (RuntimeSegment::Key(left_key), RuntimeSegment::Key(right_key)) => {
-            protojson_canonical_key(left_key) == protojson_canonical_key(right_key)
+fn overlap_error(left_wire: &str, right_wire: &str, label: &str) -> ValidationError {
+    let left_label = format_pointer_label(left_wire);
+    let right_label = format_pointer_label(right_wire);
+    ValidationError::new(format!(
+        "overlapping or duplicate entries `{left_label}` and `{right_label}` inside `{label}` are forbidden"
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum SegmentRef<'a> {
+    Key(&'a str),
+    Wildcard,
+}
+
+impl<'a> SegmentRef<'a> {
+    const fn from_runtime(segment: &'a RuntimeSegment) -> Self {
+        match segment {
+            RuntimeSegment::Key(key) => Self::Key(key.as_str()),
+            RuntimeSegment::Wildcard => Self::Wildcard,
         }
+    }
+}
+
+fn is_covered_by_guarded<'a, I>(
+    sorted_guarded: &[&GuardedPath],
+    target: I,
+    alias_mode: AliasMode,
+    strict: bool,
+) -> bool
+where
+    I: IntoIterator<Item = SegmentRef<'a>> + Clone,
+    I::IntoIter: ExactSizeIterator,
+{
+    let target_len = target.clone().into_iter().len();
+    match sorted_guarded.binary_search_by(|guarded| {
+        cmp_canonical_segments(
+            guarded
+                .segments()
+                .iter()
+                .map(String::as_str)
+                .map(SegmentRef::Key),
+            target.clone(),
+            alias_mode,
+        )
+    }) {
+        Ok(_) => !strict,
+        Err(index) => index.checked_sub(1).is_some_and(|prev| {
+            let guarded = sorted_guarded[prev].segments();
+            let depth_ok = if strict {
+                guarded.len() < target_len
+            } else {
+                guarded.len() <= target_len
+            };
+            depth_ok
+                && compare_segment_paths(
+                    guarded.iter().map(String::as_str).map(SegmentRef::Key),
+                    target,
+                    alias_mode,
+                ) == ContainerRelation::PrefixOverlap
+        }),
+    }
+}
+
+struct RuntimeConflict<'a> {
+    runtime: &'a RuntimePath,
+    relation: ContainerRelation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerRelation {
+    Diverged,
+    MixedWildcard,
+    PrefixOverlap,
+}
+
+fn find_conflicting_runtime<'a, 'b, I>(
+    sorted_runtime: &[&'a RuntimePath],
+    set_segments: &I,
+    alias_mode: AliasMode,
+) -> Option<RuntimeConflict<'a>>
+where
+    I: IntoIterator<Item = SegmentRef<'b>> + Clone,
+{
+    let position = sorted_runtime.binary_search_by(|runtime| {
+        cmp_canonical_segments(
+            runtime.segments().iter().map(SegmentRef::from_runtime),
+            set_segments.clone(),
+            alias_mode,
+        )
+    });
+    match position {
+        Ok(index) => Some(RuntimeConflict {
+            runtime: sorted_runtime[index],
+            relation: ContainerRelation::PrefixOverlap,
+        }),
+        Err(index) => {
+            let candidates = [index.checked_sub(1), Some(index)];
+            candidates
+                .into_iter()
+                .flatten()
+                .find_map(|candidate_index| {
+                    let runtime = *sorted_runtime.get(candidate_index)?;
+                    let relation = compare_segment_paths(
+                        set_segments.clone(),
+                        runtime.segments().iter().map(SegmentRef::from_runtime),
+                        alias_mode,
+                    );
+                    (relation != ContainerRelation::Diverged)
+                        .then_some(RuntimeConflict { runtime, relation })
+                })
+        }
+    }
+}
+
+fn cmp_canonical_segments<'a, 'b>(
+    left: impl IntoIterator<Item = SegmentRef<'a>>,
+    right: impl IntoIterator<Item = SegmentRef<'b>>,
+    alias_mode: AliasMode,
+) -> Ordering {
+    let mut left_iter = left.into_iter();
+    let mut right_iter = right.into_iter();
+    loop {
+        match (left_iter.next(), right_iter.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) | (Some(SegmentRef::Wildcard), Some(SegmentRef::Key(_))) => {
+                return Ordering::Less;
+            }
+            (Some(_), None) | (Some(SegmentRef::Key(_)), Some(SegmentRef::Wildcard)) => {
+                return Ordering::Greater;
+            }
+            (Some(SegmentRef::Wildcard), Some(SegmentRef::Wildcard)) => {}
+            (Some(SegmentRef::Key(left_key)), Some(SegmentRef::Key(right_key))) => {
+                let ordering = alias_mode
+                    .storage_key(left_key)
+                    .as_ref()
+                    .cmp(alias_mode.storage_key(right_key).as_ref());
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+        }
+    }
+}
+
+fn compare_segment_paths<'a, 'b>(
+    left: impl IntoIterator<Item = SegmentRef<'a>>,
+    right: impl IntoIterator<Item = SegmentRef<'b>>,
+    alias_mode: AliasMode,
+) -> ContainerRelation {
+    for (left_segment, right_segment) in left.into_iter().zip(right) {
+        match (left_segment, right_segment) {
+            (SegmentRef::Wildcard, SegmentRef::Key(_))
+            | (SegmentRef::Key(_), SegmentRef::Wildcard) => {
+                return ContainerRelation::MixedWildcard;
+            }
+            (SegmentRef::Key(left_key), SegmentRef::Key(right_key)) => {
+                if !keys_match(left_key, right_key, alias_mode) {
+                    return ContainerRelation::Diverged;
+                }
+            }
+            (SegmentRef::Wildcard, SegmentRef::Wildcard) => {}
+        }
+    }
+    ContainerRelation::PrefixOverlap
+}
+
+fn keys_match(left: &str, right: &str, alias_mode: AliasMode) -> bool {
+    match alias_mode {
+        AliasMode::None => left == right,
+        AliasMode::Protojson => protojson_canonical_key(left) == protojson_canonical_key(right),
     }
 }
 
@@ -544,10 +802,6 @@ fn protojson_snake_to_camel(snake: &str) -> Option<String> {
         }
     }
     (protojson_camel_to_snake(&camel).as_deref() == Some(snake)).then_some(camel)
-}
-
-const fn format_pointer_label(wire: &str) -> &str {
-    if wire.is_empty() { "\"\"" } else { wire }
 }
 
 #[cfg(test)]
@@ -577,7 +831,15 @@ mod tests {
     fn target_domain_accepts_nested_runtime_path() {
         let root = GuardedPath::parse("").unwrap();
         let nested_runtime = RuntimePath::parse("/state/lastSeen").unwrap();
-        assert!(TargetDomain::new(vec![root], vec![nested_runtime], AliasMode::None).is_ok());
+        assert!(
+            TargetDomain::new(
+                vec![root],
+                vec![nested_runtime],
+                Vec::new(),
+                AliasMode::None
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -590,12 +852,19 @@ mod tests {
             TargetDomain::new(
                 vec![guarded_sub.clone()],
                 vec![outside_runtime],
+                Vec::new(),
                 AliasMode::None
             )
             .is_err()
         );
         assert!(
-            TargetDomain::new(vec![guarded_sub], vec![equal_runtime], AliasMode::None).is_err()
+            TargetDomain::new(
+                vec![guarded_sub],
+                vec![equal_runtime],
+                Vec::new(),
+                AliasMode::None
+            )
+            .is_err()
         );
     }
 
@@ -611,6 +880,7 @@ mod tests {
             TargetDomain::new(
                 vec![guarded.clone()],
                 vec![selected.clone(), devices],
+                Vec::new(),
                 AliasMode::None
             )
             .is_ok()
@@ -620,11 +890,14 @@ mod tests {
             TargetDomain::new(
                 vec![guarded.clone()],
                 vec![selected, mixed_key],
+                Vec::new(),
                 AliasMode::None
             )
             .is_err()
         );
-        assert!(TargetDomain::new(vec![guarded], vec![escaping], AliasMode::None).is_err());
+        assert!(
+            TargetDomain::new(vec![guarded], vec![escaping], Vec::new(), AliasMode::None).is_err()
+        );
     }
 
     #[test]
@@ -659,12 +932,19 @@ mod tests {
             TargetDomain::new(
                 vec![guarded.clone()],
                 vec![camel.clone(), snake.clone()],
+                Vec::new(),
                 AliasMode::None
             )
             .is_ok()
         );
         assert!(
-            TargetDomain::new(vec![guarded], vec![camel, snake], AliasMode::Protojson).is_err()
+            TargetDomain::new(
+                vec![guarded],
+                vec![camel, snake],
+                Vec::new(),
+                AliasMode::Protojson
+            )
+            .is_err()
         );
     }
 
@@ -678,6 +958,7 @@ mod tests {
             TargetDomain::new(
                 vec![guarded.clone()],
                 vec![wildcard.clone(), concrete.clone()],
+                Vec::new(),
                 AliasMode::None
             )
             .is_ok()
@@ -686,6 +967,7 @@ mod tests {
             TargetDomain::new(
                 vec![guarded],
                 vec![wildcard, concrete],
+                Vec::new(),
                 AliasMode::Protojson
             )
             .is_err()
@@ -703,6 +985,7 @@ mod tests {
                 RuntimePath::parse("/z/two").unwrap(),
                 RuntimePath::parse("/a/one").unwrap(),
             ],
+            Vec::new(),
             AliasMode::None,
         )
         .unwrap();
@@ -715,6 +998,7 @@ mod tests {
                 RuntimePath::parse("/a/one").unwrap(),
                 RuntimePath::parse("/z/two").unwrap(),
             ],
+            Vec::new(),
             AliasMode::None,
         )
         .unwrap();
@@ -723,6 +1007,7 @@ mod tests {
                 GuardedPath::parse("/settings").unwrap(),
                 GuardedPath::parse("/settings/theme").unwrap(),
             ],
+            Vec::new(),
             Vec::new(),
             AliasMode::None,
         )
@@ -758,6 +1043,7 @@ mod tests {
                 GuardedPath::parse("/settings").unwrap(),
             ],
             Vec::new(),
+            Vec::new(),
             AliasMode::None,
         )
         .unwrap_err()
@@ -765,5 +1051,139 @@ mod tests {
 
         assert!(alias.to_string().contains("`<root>`"));
         assert!(overlap.contains("`\"\"`"));
+    }
+
+    #[test]
+    fn set_paths_enforces_coverage_disjointness_wildcards_and_whole_file_flag() {
+        let root_domain = TargetDomain::new(
+            vec![GuardedPath::root()],
+            Vec::new(),
+            vec![SetPath::parse("").unwrap()],
+            AliasMode::None,
+        )
+        .unwrap();
+        let outside = TargetDomain::new(
+            vec![GuardedPath::parse("/settings").unwrap()],
+            Vec::new(),
+            vec![SetPath::parse("/other").unwrap()],
+            AliasMode::None,
+        );
+        let overlap = TargetDomain::new(
+            vec![GuardedPath::root()],
+            Vec::new(),
+            vec![
+                SetPath::parse("/allowList").unwrap(),
+                SetPath::parse("/allow_list").unwrap(),
+            ],
+            AliasMode::Protojson,
+        );
+
+        assert!(root_domain.is_whole_file());
+        assert!(SetPath::parse("/items/*/tags").is_err());
+        assert!(outside.is_err());
+        assert!(overlap.is_err());
+    }
+
+    #[test]
+    fn set_paths_rejects_runtime_overlap_and_mixed_wildcard_containers() {
+        let guarded = vec![GuardedPath::root()];
+        let equal_runtime = TargetDomain::new(
+            guarded.clone(),
+            vec![RuntimePath::parse("/userSettings/allow").unwrap()],
+            vec![SetPath::parse("/userSettings/allow").unwrap()],
+            AliasMode::None,
+        );
+        let nested_in_runtime = TargetDomain::new(
+            guarded.clone(),
+            vec![RuntimePath::parse("/userSettings").unwrap()],
+            vec![SetPath::parse("/user_settings/allow").unwrap()],
+            AliasMode::Protojson,
+        );
+        let mixed_wildcard = TargetDomain::new(
+            guarded,
+            vec![RuntimePath::parse("/profiles/*/selected").unwrap()],
+            vec![SetPath::parse("/profiles/tags").unwrap()],
+            AliasMode::None,
+        );
+
+        assert!(equal_runtime.is_err());
+        assert!(nested_in_runtime.is_err());
+        assert!(mixed_wildcard.is_err());
+    }
+
+    #[test]
+    fn set_paths_allows_equal_guarded_and_rejects_prefix_overlaps() {
+        let exact = TargetDomain::new(
+            vec![GuardedPath::parse("/allow").unwrap()],
+            Vec::new(),
+            vec![SetPath::parse("/allow").unwrap()],
+            AliasMode::None,
+        );
+        let nested_sets = TargetDomain::new(
+            vec![GuardedPath::root()],
+            Vec::new(),
+            vec![
+                SetPath::parse("/a").unwrap(),
+                SetPath::parse("/a/b").unwrap(),
+            ],
+            AliasMode::None,
+        );
+        let set_prefixes_runtime = TargetDomain::new(
+            vec![GuardedPath::root()],
+            vec![RuntimePath::parse("/userSettings/local").unwrap()],
+            vec![SetPath::parse("/userSettings").unwrap()],
+            AliasMode::None,
+        );
+        let root_set_with_runtime = TargetDomain::new(
+            vec![GuardedPath::root()],
+            vec![RuntimePath::parse("/local").unwrap()],
+            vec![SetPath::parse("").unwrap()],
+            AliasMode::None,
+        );
+
+        assert!(exact.is_ok());
+        assert!(nested_sets.is_err());
+        assert!(set_prefixes_runtime.is_err());
+        assert!(root_set_with_runtime.is_err());
+    }
+
+    #[test]
+    fn sorted_domain_validation_catches_non_adjacent_wildcards_and_keeps_canonical_order() {
+        let interleaved_runtime = TargetDomain::new(
+            vec![GuardedPath::root()],
+            vec![
+                RuntimePath::parse("/a/b/x").unwrap(),
+                RuntimePath::parse("/a/*/y").unwrap(),
+                RuntimePath::parse("/a/z/w").unwrap(),
+            ],
+            Vec::new(),
+            AliasMode::None,
+        );
+        let set_hits_wildcard_container = TargetDomain::new(
+            vec![GuardedPath::root()],
+            vec![
+                RuntimePath::parse("/a/*/x").unwrap(),
+                RuntimePath::parse("/a/*/z").unwrap(),
+            ],
+            vec![SetPath::parse("/a/c").unwrap()],
+            AliasMode::None,
+        );
+        let runtime_under_wildcard_like_key = TargetDomain::new(
+            vec![
+                GuardedPath::parse("/a").unwrap(),
+                GuardedPath::parse("/b").unwrap(),
+            ],
+            vec![RuntimePath::parse("/a/*/x").unwrap()],
+            vec![SetPath::parse("/b/items").unwrap()],
+            AliasMode::None,
+        );
+        let set_canonical = SetPath::parse("/user_settings/a~1b/allow_list")
+            .unwrap()
+            .canonical_wire_string(AliasMode::Protojson);
+
+        assert!(interleaved_runtime.is_err());
+        assert!(set_hits_wildcard_container.is_err());
+        assert!(runtime_under_wildcard_like_key.is_ok());
+        assert_eq!(set_canonical, "/userSettings/a~1b/allowList");
     }
 }
