@@ -8,8 +8,8 @@ It solves the failure mode of read-only symlinks: applications that overwrite co
 
 ## Key Properties
 
-- **Shared ownership inside one file:** Declare `guardedPaths` for declarative keys and `runtimePaths` (including `*` array wildcards) for app-owned holes. Unguarded siblings (OAuth tokens, plugin registries, sessions) never enter diffs, JSON output, or baselines.
-- **Preflight fail-on-drift:** Every `check` and `apply` evaluates all targets and retired orphans before writing a single byte. Local edits halt the run (`exit 1`) until promoted upstream or explicitly discarded via `reset` (which writes a `0600` backup first).
+- **Shared ownership inside one file:** Declare `guardedPaths` for declarative keys, `runtimePaths` (including `*` array wildcards) for app-owned holes, and `setPaths` for guarded arrays reconciled as strict unordered sets of unique non-null scalars (zero writes on order-only changes; canonical `Desired` order on real writes). Unguarded siblings (OAuth tokens, plugin registries, sessions) never enter diffs, JSON output, or baselines.
+- **Preflight fail-on-drift:** Every `check` and `apply` evaluates all targets and retired orphans before writing a single byte. Local edits halt the run (`exit 1`) until promoted upstream, temporarily pinned on the host via `ignore` (surfaced loudly on `status`, `diff`, and `apply`), or explicitly discarded via `reset` (which writes a `0600` backup first).
 - **Zero-write idempotence:** Clean targets perform zero target writes, preserving inodes, mtimes, and existing formatting/comments.
 - **POSIX confinement and crash safety:** `*at`/`O_NOFOLLOW` traversal confines mutations beneath `--home`, `flock` serializes mutating runs, `(dev, ino, sha256)` compare-and-swap catches concurrent external writes, and `UID 0` targeting a non-root `--home` fails closed (`exit 2`).
 
@@ -76,13 +76,14 @@ cohabity check --manifest ./manifest.json
   ~ /userSettings/theme: desired "dark", live "light"
 
 Run `cohabity reset --manifest ./manifest.json -k app-config` to reset drifted targets.
+Run `cohabity ignore --manifest ./manifest.json -k app-config` to ignore current drift on this host.
 ```
 
 `check` exits `1` (and prints zero bytes when clean or pending); neither `/userSettings/localHostname` nor `/auth/oauthToken` appears in the diff.
 
-### 3. Promote upstream or explicitly `reset`
+### 3. Promote upstream, temporarily `ignore`, or explicitly `reset`
 
-Update `desired/app.json` to `"light"` (so `apply` converges with zero writes), or discard the local change with `reset`:
+Update `desired/app.json` to `"light"` (so `apply` converges with zero writes), temporarily pin that exact host-local change with `cohabity ignore --manifest ./manifest.json -k app-config` (it auto-retires once promoted or reverted and stays visible in `status`, `diff`, and `apply`), or discard it with `reset`:
 
 ```bash
 cohabity reset --manifest ./manifest.json -k app-config
@@ -96,15 +97,16 @@ cohabity reset --manifest ./manifest.json -k app-config
 
 ## Commands at a Glance
 
-- `cohabity status [SELECTORS...]` — Concise read-only inspection (non-clean targets by default; `-v`/`--verbose` includes clean and housekeeping rows); always exits `0` on valid config/I/O even on drift.
-- `cohabity diff [SELECTORS...]` — Sequential forward patches for pending updates and 3-way drift conflicts (`exit 0` no target writes, `exit 3` pending target writes, `exit 1` drift).
-- `cohabity check [SELECTORS...]` — Silent read-only preflight gate (`0` bytes on `exit 0`; drift conflicts + `-k <stateKey>` reset hint on `exit 1`).
-- `cohabity apply [-n|--dry-run] [SELECTORS...]` — Converge clean updates and missing targets; halts (`exit 1`) with zero writes on drift.
-- `cohabity reset [-n|--dry-run] (--all | SELECTORS...)` — Explicitly discard drift after writing a `0600` backup.
+- `cohabity status [SELECTORS...]` — Concise read-only inspection (non-clean targets and targets with active ignores by default; `-v`/`--verbose` includes clean and housekeeping rows); always exits `0` on valid config/I/O even on drift.
+- `cohabity diff [SELECTORS...]` — Sequential forward patches for pending updates, untruncated active ignores, and 3-way drift conflicts (`exit 0` no target writes, `exit 3` pending target writes, `exit 1` drift).
+- `cohabity check [SELECTORS...]` — Silent read-only preflight gate (`0` bytes on `exit 0`; drift conflicts + remediation hints on `exit 1`).
+- `cohabity apply [-n|--dry-run] [SELECTORS...]` — Converge clean updates and missing targets (still listing targets with active ignores); halts (`exit 1`) with zero writes on drift.
+- `cohabity reset [-n|--dry-run] (--all | SELECTORS...)` — Clear stored ignores, and explicitly discard drift (or apply updates carrying active ignores) after writing a `0600` backup.
+- `cohabity ignore [-n|--dry-run] [--clear] SELECTORS... [-p POINTER]...` — Record or clear host-local waivers pinned to exact drift without touching target files (no `--all`).
 - `cohabity info` — Strictly `O(1)` host discovery (`configured`, `uninitialized`, `orphaned_state`, `invalid_manifest`, `invalid_state_dir`) with zero `mkdir`, `flock`, or `readdir`.
 - `cohabity validate [--manifest <PATH>]` — Offline static validation of manifest schema, collisions, and desired sources without touching `$HOME` or `<stateDir>`.
 
-Global options (`--format plain|json`, mutually exclusive `-q`/`--quiet` and `-v`/`--verbose`) work in any position; host flags (`--home`, `--manifest`, `--state-dir`) live on host-touching subcommands (`validate` accepts only `--manifest`). Selectors work uniformly across `status`, `diff`, `check`, `apply`, and `reset` via cwd-relative exact paths or trailing-`/` descendant prefixes, `-k`/`--key <STATE_KEY>`, and `-g`/`--group <GROUP>`. Run `cohabity --help` for full flag syntax, or see [docs/spec.md](docs/spec.md#3-external-interfaces--wire-contracts) for discovery precedence, `{0, 1, 2, 3, 130}` exit-code semantics, and `--format json` (`schema_version: 2`).
+Global options (`--format plain|json`, mutually exclusive `-q`/`--quiet` and `-v`/`--verbose`) work in any position; host flags (`--home`, `--manifest`, `--state-dir`) live on host-touching subcommands (`validate` accepts only `--manifest`). Selectors work uniformly across `status`, `diff`, `check`, `apply`, `reset`, and `ignore` via cwd-relative exact paths or trailing-`/` descendant prefixes, `-k`/`--key <STATE_KEY>`, and `-g`/`--group <GROUP>`. Run `cohabity --help` for full flag syntax, or see [docs/spec.md](docs/spec.md#3-external-interfaces--wire-contracts) for discovery precedence, `{0, 1, 2, 3, 130}` exit-code semantics, and `--format json` (`schema_version: 2`).
 
 ## Platform Support & Packaging
 
@@ -118,7 +120,7 @@ Global options (`--format plain|json`, mutually exclusive `-q`/`--quiet` and `-v
 | Document | Role |
 | :--- | :--- |
 | [Core Concepts](docs/concepts.md) | Visual mental model: ownership tiers, projection/grafting, 3-way reconciliation, and lifecycle transitions. |
-| [Manifest Recipes](docs/recipes.md) | Worked configurations for `jsonc` editors, shared daemon configs, array wildcards, `protojson`, and symlink retirement. |
+| [Manifest Recipes](docs/recipes.md) | Worked configurations for `jsonc` editors, shared daemon configs, array wildcards, `protojson`, symlink retirement, and `setPaths` / `ignore`. |
 | [Workflows & Integrations](docs/workflows.md) | Daily operations, drift recovery, Nix / Home Manager activation hooks, allowlisted-Python deployment, and troubleshooting. |
 | [Interface Specification](docs/spec.md) | Single normative reference for the `v2` contract: manifest `version = 2` schema, uniform selectors, format rules, exit codes, JSON `v2` envelopes, guarantees, and acceptance criteria. |
 | [Architecture & Design](docs/design.md) | Internal Rust FCIS architecture, component DAG, POSIX threat model, and design trade-offs. |

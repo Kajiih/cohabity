@@ -10,7 +10,7 @@ For authoritative discovery precedence, uniform selectors, exit codes (`{0, 1, 2
 
 ### Inspect Without Failing (`status`) and Preview Changes (`diff`)
 
-`status` reports non-clean active targets and retired orphans without acquiring locks, creating `<stateDir>`, or returning `exit 1` on drift—making it safe in shell prompts and status dashboards. Pass `-v`/`--verbose` to include clean and housekeeping rows, or `-q`/`--quiet` to suppress clean and pending chatter while keeping unapplied drift:
+`status` reports non-clean active targets, targets carrying active `ignore` waivers, and retired orphans without acquiring locks, creating `<stateDir>`, or returning `exit 1` on drift—making it safe in shell prompts and status dashboards. Pass `-v`/`--verbose` to include clean and housekeeping rows, or `-q`/`--quiet` to suppress clean and pending chatter while keeping unapplied drift:
 
 ```bash
 cohabity status
@@ -22,9 +22,10 @@ cohabity status
   ~ /userSettings/theme: desired "dark", live "light"
 
 Run `cohabity reset -k agent-cli-config` to reset drifted targets.
+Run `cohabity ignore -k agent-cli-config` to ignore current drift on this host.
 ```
 
-`diff` shows sequential forward patches for pending updates (`live -> desired`) and 3-way drift conflicts, exiting `0` when no `--home` target writes are needed (including baseline-only housekeeping), `3` when pending target writes exist with zero drift, and `1` when drift is present (`-v` includes converged and baseline housekeeping rows; `-q` suppresses pending rows):
+`diff` shows sequential forward patches for pending updates (`live -> desired`, or `live -> effective_desired` when active ignores apply), untruncated active `ignore` waivers, and 3-way drift conflicts, exiting `0` when no `--home` target writes are needed (including active ignores only or baseline-only housekeeping), `3` when pending target writes exist with zero unignored drift, and `1` when unignored drift is present (`-v` includes converged and baseline housekeeping rows; `-q` suppresses pending and active-ignore rows):
 
 ```bash
 cohabity diff
@@ -37,23 +38,39 @@ cohabity diff
 
 ### Preflight (`check`), Preview (`apply -n`), and Converge (`apply`)
 
-- `cohabity check` runs the full read-only preflight silently (`0` bytes on `exit 0` unless `-v` is passed, whether clean or pending) and exits `1` with 3-way drift conflicts and a `-k <stateKey>` reset command on any drift, parse error, ambiguous `protojson` alias, non-mapping routing ancestor, or drifted whole-file orphan.
-- `cohabity apply --dry-run` (`-n`) prints planned non-clean actions (`pending (create)`, `pending (update)`, `pending (retire-symlink)`, `pending (chmod 0644 -> 0600)`) without locking or touching disk, and exits `1` on drift.
-- `cohabity apply` atomically stages, verifies `(dev, ino, sha256)` preconditions, and commits all clean updates—or exits `1` with zero target writes if anything drifted.
+- `cohabity check` runs the full read-only preflight silently (`0` bytes on `exit 0` unless `-v` is passed, whether clean, pending, or carrying active ignores) and exits `1` with 3-way drift conflicts and remediation commands on any unignored drift, parse error, ambiguous `protojson` alias, non-mapping routing ancestor, or drifted whole-file orphan.
+- `cohabity apply --dry-run` (`-n`) prints planned non-clean actions (`pending (create)`, `pending (update)`, `pending (retire-symlink)`, `pending (chmod 0644 -> 0600)`) and any target with active ignores without locking or touching disk, and exits `1` on unignored drift.
+- `cohabity apply` atomically stages, verifies `(dev, ino, sha256)` preconditions, and commits all clean updates (still listing targets with active ignores such as `clean (2 ignored)` and never printing `All N targets clean.` while ignores remain)—or exits `1` with zero target writes if anything drifted.
 
-All five reconciliation commands (`status`, `diff`, `check`, `apply`, `reset`) accept the same selectors by union: cwd-relative exact paths (no built-in `~` expansion; the shell expands unquoted `~`), trailing-`/` strict-descendant directory prefixes, repeatable `-k`/`--key <STATE_KEY>`, and repeatable `-g`/`--group <GROUP>`.
+All six reconciliation commands (`status`, `diff`, `check`, `apply`, `reset`, `ignore`) accept the same selectors by union: cwd-relative exact paths (no built-in `~` expansion; the shell expands unquoted `~`), trailing-`/` strict-descendant directory prefixes, repeatable `-k`/`--key <STATE_KEY>`, and repeatable `-g`/`--group <GROUP>`.
 
 ### Host Discovery (`info`) and Offline CI Validation (`validate`)
 
 - `cohabity info` probes resolved paths and host readiness (`configured`, `uninitialized`, `orphaned_state`, `invalid_manifest`, `invalid_state_dir`) in strictly `O(1)` (`lstat` + manifest read only; zero `mkdir`, `flock`, or `readdir`; `-q` silent on `exit 0`). In `--format json`, it emits the typed discovery envelope with full structured `diagnostics[]` even on `exit 2`.
 - `cohabity validate --manifest ./manifest.json` validates manifest v2 schema, cross-entry collisions, desired-file syntax, and Invariant `I2` across every entry in one pass without touching `$HOME` or `<stateDir>` (ideal for Nix/CI checks under an empty environment).
 
-### Resolving Drift (`reset` vs. Upstream Promotion)
+### Resolving Drift (Promote, `ignore`, or `reset`)
 
-When `diff`, `check`, or `apply` halts (`exit 1`), choose one of two paths:
+When `diff`, `check`, or `apply` halts (`exit 1`), choose one of three paths:
 
-1. **Keep the local change:** Update `desiredSourcePath` upstream with the diffed setting and re-run `cohabity apply`. Because `Project(Live) == Project(Desired)`, `apply` updates the baseline with zero target writes.
-2. **Discard the local change:** Preview or apply an explicit `reset`:
+1. **Keep the local change:** Update `desiredSourcePath` upstream with the diffed setting and re-run `cohabity apply`. Because `Project(Live) == Project(Desired)`, `apply` updates the baseline with zero target writes (and auto-retires any matching ignore).
+2. **Temporarily waive the exact drift on this host (`ignore`):** Record a pinned waiver in the target's private baseline file without touching the target file (no `--all` flag; explicit target selectors are required):
+
+   ```bash
+   # Preview or record pinned ignores for current structural drift on a target
+   cohabity ignore --dry-run -k agent-cli-config
+   cohabity ignore -k agent-cli-config
+
+   # Limit to one specific RFC 6901 pointer (repeatable)
+   cohabity ignore -k agent-cli-config -p /userSettings/permissions/allow
+
+   # Clear all (or specific) stored ignores without touching the target file
+   cohabity ignore --clear -k agent-cli-config
+   cohabity ignore --clear -k agent-cli-config -p /userSettings/permissions/allow
+   ```
+
+   Waivers remain sticky until promoted upstream or reverted on disk, and invalidate automatically if a pinned value changes on either side (or if its ancestor container kind or array length changes); any new unignored addition or removal in a `setPath` leaves existing pinned waivers active while still halting convergence. Both `status` and `apply` keep printing targets with active ignores (`clean (1 ignored)`), and `diff` prints them untruncated (`  ignored <pointer>: ...`).
+3. **Discard the local change (`reset`):** Preview or apply an explicit `reset` (which also clears all stored ignores on selected targets):
 
 ```bash
 # Preview which files will be backed up and restored (includes 3-way conflict details)
@@ -70,7 +87,7 @@ cohabity reset --all
 ```
 
 > [!NOTE]
-> `reset` writes raw pre-reset bytes to `<filename><backupSuffix>` (`0600`, default `.cohabity-old`) **strictly when discarding actual drift, parse errors, ambiguous aliases, or non-mapping routing ancestors** (including `0`-byte drifted files). Running `reset` on an already-clean target leaves existing backups untouched.
+> `reset` clears all stored `ignores` on selected targets and writes raw pre-reset bytes to `<filename><backupSuffix>` (`0600`, default `.cohabity-old`) **strictly when discarding actual drift** (including drift covered by active ignores), parse errors, ambiguous aliases, or non-mapping routing ancestors (including `0`-byte drifted files), or when updating a target with active ignores—clean pending upstream updates with no active ignores and already-clean targets (including those with only stale ignores) leave existing backups untouched.
 >
 > Generated `next_steps` remediation hints target `-k <stateKey>` so commands work from any working directory, including for paths starting with `-` or literal `~`. When passing a leading-dash path interactively, separate it with `--` (for example `cohabity reset -- -custom.json`).
 
@@ -156,7 +173,7 @@ sudo -u "$TARGET_USER" -H cohabity check --home "$TARGET_HOME" --manifest "$MANI
 
 | Symptom / Exit Code | Likely Cause | Resolution |
 | :--- | :--- | :--- |
-| `exit 1` with structural diff | Local edit or UI toggle changed a guarded key. | Promote the change into `desiredSourcePath`, or run `cohabity reset -k <stateKey>` (creates a `0600` backup first). |
+| `exit 1` with structural diff | Local edit or UI toggle changed a guarded key (or added/removed an item in a `setPath`). | Promote the change into `desiredSourcePath`, temporarily pin it with `cohabity ignore -k <stateKey>`, or run `cohabity reset -k <stateKey>` (creates a `0600` backup first). |
 | `exit 1` with `parse error` | Live file is truncated, malformed syntax, or invalid UTF-8 (including `0`-byte JSON, JSONC, and YAML files; an empty TOML file is a valid empty mapping). | Inspect the live file, or run `cohabity reset -k <stateKey>` to save a `0600` backup and restore `Desired`. |
 | `exit 1` with `ambiguous alias` | Under `aliasMode: "protojson"`, both `camelCase` and `snake_case` keys exist in one object. | Remove the duplicate key manually, or run `cohabity reset -k <stateKey>` to preserve unguarded siblings and restore canonical keys. |
 | `exit 1` with `non-mapping ancestor` | An unowned routing ancestor on disk holds a scalar or array instead of a mapping container. | Inspect the live file, or run `cohabity reset -k <stateKey>` to save a `0600` backup and restore the guarded subtree while preserving unguarded siblings. |
@@ -164,4 +181,6 @@ sudo -u "$TARGET_USER" -H cohabity check --home "$TARGET_HOME" --manifest "$MANI
 | `exit 2`: symlink refusal | Leaf symlink points outside `retireSymlinkPrefixes`, contains `..`, or an ancestor symlink escapes `--home`. | Add the store prefix to `retireSymlinkPrefixes` when retiring a Tier-1 store link, or replace the escaping symlink manually. |
 | `exit 2`: `UID 0` refusal | Invoked as `root` against a non-root `--home`. | Drop privileges (`sudo -u "$USER" -H cohabity ...`). |
 | `exit 2`: CAS mismatch | An app modified the target between preflight inspection and atomic commit. | Wait for the app to finish writing, inspect with `cohabity status`, and re-run `cohabity apply`. |
-| `exit 2`: lock error | `<stateDir>/lock` is a symlink/non-regular file, or the OS rejected `flock`. (Concurrent `apply`/`reset` runs wait cleanly and cancel with `exit 130` on `Ctrl-C`.) | Inspect `<stateDir>/lock` permissions/type and retry once the filesystem issue is resolved. |
+| `exit 2`: lock error | `<stateDir>/lock` is a symlink/non-regular file, or the OS rejected `flock`. (Concurrent `apply`/`reset`/`ignore` runs wait cleanly and cancel with `exit 130` on `Ctrl-C`.) | Inspect `<stateDir>/lock` permissions/type and retry once the filesystem issue is resolved. |
+| `exit 2`: `baseline` (missing `set_paths` or `ignores`) | Baseline files were created by `cohabity` `0.2.0` before those fields became required. | Delete the old baseline files once (`rm -rf <stateDir>/baselines`, since `cohabity reset` also refuses to load them) and re-run `cohabity apply` (matching targets re-seed baselines with zero writes). |
+| `exit 2`: `selector_ineligible` / `selector_unmatched` on `ignore` | Selector matches only retired orphans, target lacks a matching baseline (missing or different `format`/`aliasMode`), has non-structural drift, has a selected bare `"/"` (top-level empty-string key) conflict, a selected `"value"` conflict overlapping a `setPath` (such as a missing/non-array/non-scalar-array value or conflicting ancestor), or a selected unspliceable `"value"` conflict (such as a child conflict beneath an absent live parent after widening a `guardedPath`), or a `-p` pointer matched no exact canonical conflict (or stored ignore with `--clear`). | Run `cohabity apply` first to seed a matching baseline, fix or `reset` non-structural drift or invalid `setPath` values (note `ignore --clear` still works under non-structural drift), or verify the exact RFC 6901 pointer against `cohabity diff`. |

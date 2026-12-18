@@ -18,10 +18,11 @@ Read-only store symlinks (Tier 1) break whenever an application replaces its con
 
 ## 2. Shared Ownership: Projection and Grafting
 
-To let a declarative source and an application share one file cleanly, each manifest entry partitions the document using two disjoint sets of RFC 6901 JSON Pointers:
+To let a declarative source and an application share one file cleanly, each manifest entry partitions ownership with `guardedPaths` and `runtimePaths`, plus an optional `setPaths` list refining array comparison inside `guardedPaths`:
 
 - **`guardedPaths`** (default `[""]`): Document root or object-key subtrees owned by the declarative source (no `*` wildcards).
 - **`runtimePaths`** (default `[]`): Specific leaf keys nested strictly inside `guardedPaths` that stay owned by the live application. Supports `*` wildcards over array elements only (never a literal `"*"` object key).
+- **`setPaths`** (default `[]`, optional): Specific guarded arrays (no `*` wildcards, `""` allowed, disjoint from `runtimePaths`) compared as **strict unordered sets of unique non-null scalars**. `setPaths` does not weaken ownership: extra or missing elements still count as drift, while order-only or duplicate-only differences write zero bytes and any real write restores canonical `Desired` order.
 
 ![Projection strips runtime holes and siblings; grafting updates only guarded keys](assets/projection-grafting.svg)
 
@@ -43,7 +44,9 @@ Two-way comparison (`Live` vs. `Desired`) cannot tell whether a difference came 
 
 ![Three-way comparison separates clean updates from unacknowledged local drift](assets/three-way-reconciliation.svg)
 
-Comparisons run on parsed semantic trees rather than raw text: key order in mappings is ignored, forward update patches align arrays via Myers diffing while 3-way conflicts recurse element-by-element only on index-aligned arrays, booleans never equal numbers, whole floats equal matching integers, and clean targets write zero bytes (keeping comments and formatting intact). On mutated writes, `cohabity` emits deterministic canonical syntax for the target's format (`NG3`; see [spec.md §2.1](spec.md#21-supported-formats-semantic-equivalence-and-canonical-output) for per-format rules and `protojson` casing tolerance).
+Comparisons run on parsed semantic trees rather than raw text: key order in mappings is ignored, arrays are ordered by default unless listed in `setPaths` (which compare unique non-null scalar membership and rewrite to canonical `Desired` order only when another change triggers a write), forward update patches align arrays via Myers diffing while 3-way conflicts recurse element-by-element only on index-aligned arrays, booleans never equal numbers, whole floats equal matching integers, and clean targets write zero bytes (keeping comments and formatting intact). On mutated writes, `cohabity` emits deterministic canonical syntax for the target's format (`NG3`; see [spec.md §2.1](spec.md#21-supported-formats-semantic-equivalence-and-canonical-output) for per-format rules and `protojson` casing tolerance).
+
+When a local edit is genuinely temporary (such as a short-lived permission grant approved in a UI), `cohabity ignore` separates **temporary drift waivers** from the ownership schema: it stores a host-local waiver inside the target's private baseline file pinned to the exact ignored scalar element or `(desired, live)` pair, keeping `Project` and `Graft` pure 2-argument lenses. Active waivers are layered onto an effective desired projection while `ignore` leaves `Base` at its prior snapshot and `apply` continues persisting `Desired` (never the effective desired projection); they surface loudly on `status`, `diff`, and `apply`, stay sticky until promoted upstream or reverted on disk (or cleared via `ignore --clear` / `reset`), and immediately invalidate if container kind, array length, or either pinned side changes.
 
 ---
 

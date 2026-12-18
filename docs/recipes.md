@@ -1,6 +1,6 @@
 # Manifest Recipes
 
-These worked recipes show how to configure `manifest.json` (`version = 2`) for the five most common Tier-2 config scenarios. For the complete manifest field schema and per-format parsing/emission rules (`json`, `jsonc`, `toml`, `yaml`), see [docs/spec.md §2.1](spec.md#21-supported-formats-semantic-equivalence-and-canonical-output) and [§3.1](spec.md#31-manifest--baseline-schema-version--2).
+These worked recipes show how to configure `manifest.json` (`version = 2`) for the six most common Tier-2 config scenarios. For the complete manifest field schema and per-format parsing/emission rules (`json`, `jsonc`, `toml`, `yaml`), see [docs/spec.md §2.1](spec.md#21-supported-formats-semantic-equivalence-and-canonical-output) and [§3.1](spec.md#31-manifest--baseline-schema-version--2).
 
 | Scenario | Key Manifest Settings | Jump To |
 | :--- | :--- | :--- |
@@ -9,6 +9,7 @@ These worked recipes show how to configure `manifest.json` (`version = 2`) for t
 | Array of profiles with per-device runtime flags | `runtimePaths: ["/profiles/*/selected", ...]` | [Recipe 3](#recipe-3-array-wildcard-runtime-holes-karabinerjson) |
 | Protobuf daemon rewriting `camelCase` ↔ `snake_case` | `aliasMode: "protojson"` | [Recipe 4](#recipe-4-protojson-casing-tolerant-daemons) |
 | Migrating from Tier-1 symlinks, renaming `stateKey`, retiring targets | `retireSymlinkPrefixes: ["/nix/store/"]` | [Recipe 5](#recipe-5-migrating-from-tier-1-symlinks-renaming-statekey-and-retiring-targets) |
+| Unordered permission allowlists with temporary local waivers | `setPaths: ["/userSettings/permissions/allow", ...]` + `cohabity ignore` | [Recipe 6](#recipe-6-unordered-scalar-sets-and-temporary-waivers) |
 
 ---
 
@@ -141,4 +142,30 @@ Change `stateKey` (for example `"alacritty"` → `"alacritty-toml"`) while keepi
 Remove its entry from `files[]`:
 
 - **Partial-file target** (`guardedPaths ≠ [""]` or non-empty `runtimePaths`): `apply` drops baseline tracking and leaves the shared live file on disk.
-- **Whole-file target** (`guardedPaths: [""]`, `runtimePaths: []`): `apply` unlinks the live file only if `Live == Base`. If locally modified, `check` and `apply` halt (`exit 1`) until you explicitly run `cohabity reset -k <stateKey>` (or pass the path selector relative to your current working directory), saving a `0600` backup before unlinking.
+- **Whole-file target** (`guardedPaths: [""]`, `runtimePaths: []`): `apply` unlinks the live file only if `Live == Base` (comparing `domain.set_paths` as unordered scalar sets, and disregarding any stored `ignores`). If locally modified—even if the edit was previously ignored—`check` and `apply` halt (`exit 1`) until you explicitly run `cohabity reset -k <stateKey>` (or pass the path selector relative to your current working directory), saving a `0600` backup before unlinking.
+
+---
+
+## Recipe 6: Unordered Scalar Sets and Temporary Waivers
+
+Permission buckets and allowlists often behave as mathematical sets: your declarative source sorts entries canonically, while the application appends UI-approved grants in arbitrary order. Declare those arrays in `setPaths` and keep them strictly owned:
+
+```json
+{
+  "relPath": ".config/agent-cli/config.json",
+  "stateKey": "agent-cli-config",
+  "format": "json",
+  "mode": "0600",
+  "guardedPaths": ["/userSettings"],
+  "setPaths": [
+    "/userSettings/permissions/allow",
+    "/userSettings/permissions/ask",
+    "/userSettings/permissions/deny"
+  ],
+  "desiredSourcePath": "/etc/dotfiles/agent-cli/config.json"
+}
+```
+
+- Every entry in `setPaths` must resolve in `desiredSourcePath` to an array of unique non-null scalars (`I2`).
+- If the app reorders or duplicates already-desired entries, `apply` writes zero bytes; when another change triggers a write, `cohabity` restores canonical `Desired` order.
+- Approving a temporary extra permission in the UI still halts `check` and `apply` with untruncated `+ /userSettings/permissions/allow: extra "..."` lines. Pin that exact entry on the current host with `cohabity ignore -k agent-cli-config -p /userSettings/permissions/allow`: any *other* new entry still halts convergence, `status` and `apply` keep reporting `clean (1 ignored)`, and the waiver retires automatically once promoted upstream (or is cleared while the file reverts on `cohabity reset -k agent-cli-config`).

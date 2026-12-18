@@ -65,7 +65,7 @@
   <text x="372.6666666666667" y="369" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Desired</text>
   <text x="372.6666666666667" y="389" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">theme = nord</text>
   <text x="48" y="430" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#0f172a" text-anchor="start">Preflight halts entire batch before any write.</text>
-  <text x="48" y="450" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">Prints RFC 6901 diff + remediation hint. Promote upstream or run reset.</text>
+  <text x="48" y="450" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">Prints RFC 6901 diff + hints. Promote, ignore, or reset.</text>
   <rect x="552" y="290" width="496" height="184" rx="10" fill="#ffffff" stroke="#d97706" stroke-width="1.8"/>
   <rect x="553" y="291" width="494" height="46" rx="9" fill="#fffbeb" stroke="none" stroke-width="0"/>
   <text x="568" y="312" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#b45309" text-anchor="start">4. Explicit Reset</text>
@@ -81,6 +81,6 @@
   <rect x="882.6666666666667" y="350" width="149.33333333333334" height="52" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.1"/>
   <text x="892.6666666666667" y="369" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#64748b" text-anchor="start">Base</text>
   <text x="892.6666666666667" y="389" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">updated to P_D</text>
-  <text x="568" y="430" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#0f172a" text-anchor="start">Saves raw live bytes (0600) only on real drift.</text>
+  <text x="568" y="430" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#0f172a" text-anchor="start">Saves raw live bytes (0600) on drift or active-ignore updates.</text>
   <text x="568" y="450" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="start">Re-running reset on a clean target never overwrites an older backup.</text>
 </svg>
