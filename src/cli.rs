@@ -1,6 +1,6 @@
 //! Command-line argument parsing, `-k <stateKey>` next-step argv rendering, and EPIPE-safe dispatch.
 
-architecture_component!(Cli);
+omnicoach_arch::architecture_component!(Cli);
 
 mod args;
 mod prescan;

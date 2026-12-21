@@ -1,7 +1,7 @@
 //! Imperative use-case shell coordinating location resolution, confined POSIX storage,
 //! format codecs, static analysis, reconciliation planning, and atomic commits.
 
-architecture_component!(Engine);
+omnicoach_arch::architecture_component!(Engine);
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;

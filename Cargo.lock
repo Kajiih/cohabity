@@ -224,6 +224,7 @@ version = "0.3.0"
 dependencies = [
  "clap",
  "jsonc-parser",
+ "omnicoach-arch",
  "pretty_assertions",
  "proptest",
  "rustix",
@@ -462,6 +463,12 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
 ]
+
+[[package]]
+name = "omnicoach-arch"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbf732ca71e1858aa7d5d1ea2a2280394ebc9c29cf6208541c2371550dfb28e6"
 
 [[package]]
 name = "once_cell"

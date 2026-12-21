@@ -1,18 +1,20 @@
 [project]
 name = "cohabity"
 requires-python = ">=3.10"
+# Keep static: maturin maps `dynamic = ["license"]` to legacy `License:` instead of PEP 639 `License-Expression:`.
+license = "MIT"
+license-files = ["LICENSE"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Rust",
 ]
-dynamic = ["description", "keywords", "license", "readme", "urls", "version"]
+dynamic = ["description", "keywords", "readme", "urls", "version"]
 
 [project.scripts]
 cohabity = "cohabity._cli:main"
@@ -25,7 +27,6 @@ build-backend = "maturin"
 bindings = "pyo3"
 include = [
     { path = "Cargo.lock", format = "sdist" },
-    { path = "LICENSE", format = "sdist" },
     { path = "README.md", format = "sdist" },
     { path = "clippy.toml", format = "sdist" },
 ]

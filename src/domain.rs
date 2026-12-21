@@ -1,6 +1,6 @@
 //! Pure, serialization-free domain values, pointers, paths, manifests, and diagnostics.
 
-architecture_component!(Domain);
+omnicoach_arch::architecture_component!(Domain);
 
 use thiserror::Error;
 

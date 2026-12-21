@@ -39,11 +39,13 @@ class SuiteConfig:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class WheelArchive:
-    """Extracted entry inventory and WHEEL metadata of the built wheel archive."""
+    """Extracted entry inventory and core metadata of the built wheel archive."""
 
     entries: frozenset[str]
     script_entries: tuple[str, ...]
+    license_entries: frozenset[str]
     wheel_metadata: str
+    metadata: str
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -193,18 +195,39 @@ def wheel_artifact(suite_config: SuiteConfig) -> pathlib.Path:
 
 @pytest.fixture(scope="session")
 def wheel_archive(wheel_artifact: pathlib.Path) -> WheelArchive:
-    """Return the built wheel archive's normalized entry inventory and WHEEL metadata."""
+    """Return the built wheel archive's normalized entry inventory and core metadata."""
     with zipfile.ZipFile(wheel_artifact) as archive:
         entries = frozenset(archive.namelist())
         wheel_files = [entry for entry in entries if entry.endswith(".dist-info/WHEEL")]
         wheel_metadata = (
             archive.read(wheel_files[0]).decode("utf-8") if len(wheel_files) == 1 else ""
         )
+        metadata_files = [
+            entry for entry in entries if entry.endswith(".dist-info/METADATA")
+        ]
+        dist_info = (
+            metadata_files[0].removesuffix("/METADATA")
+            if len(metadata_files) == 1
+            else ""
+        )
+        metadata = archive.read(metadata_files[0]).decode("utf-8") if dist_info else ""
     scripts = tuple(sorted(entry for entry in entries if ".data/scripts/" in entry))
+    license_prefix = f"{dist_info}/licenses/"
+    licenses = (
+        frozenset(
+            entry.removeprefix(license_prefix)
+            for entry in entries
+            if entry.startswith(license_prefix) and not entry.endswith("/")
+        )
+        if dist_info
+        else frozenset()
+    )
     return WheelArchive(
         entries=entries,
         script_entries=scripts,
+        license_entries=licenses,
         wheel_metadata=wheel_metadata,
+        metadata=metadata,
     )
 
 

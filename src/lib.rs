@@ -4,19 +4,10 @@
 #[macro_use]
 extern crate pretty_assertions;
 
-/// Declares the [`crate::architecture::ArchitectureComponent`] that the enclosing root module belongs to.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! architecture_component {
-    ($component:ident) => {
-        const _ARCHITECTURE_COMPONENT: $crate::architecture::ArchitectureComponent =
-            $crate::architecture::ArchitectureComponent::$component;
-    };
-}
-
 mod analysis;
 #[doc(hidden)]
 pub mod architecture;
+#[doc(hidden)]
 pub mod cli;
 mod codec;
 mod diff;

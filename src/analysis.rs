@@ -6,7 +6,7 @@
 //! ([`runtime_collisions`]), selection scope ([`resolve_scope`]), and the offline validation pass
 //! that combines them ([`validate`]).
 
-architecture_component!(Analysis);
+omnicoach_arch::architecture_component!(Analysis);
 
 mod desired;
 mod discovery;

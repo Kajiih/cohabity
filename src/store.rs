@@ -1,6 +1,6 @@
 //! Capability-split POSIX storage (`ReadOnlyStore` vs. `LockedTxnStore`) with `*at` confinement.
 
-architecture_component!(Store);
+omnicoach_arch::architecture_component!(Store);
 
 mod baselines;
 mod confinement;

@@ -1,6 +1,6 @@
 //! Format syntax adapters, schema validators, and canonical structured encoders.
 
-architecture_component!(Codec);
+omnicoach_arch::architecture_component!(Codec);
 
 mod baseline;
 mod json;

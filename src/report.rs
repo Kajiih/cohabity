@@ -1,7 +1,7 @@
 //! Plain-text, structured JSON (`schema_version: 2`), EPIPE-preserving stream reporting, and
 //! centralized process exit-code policies.
 
-architecture_component!(Report);
+omnicoach_arch::architecture_component!(Report);
 
 mod io;
 mod json;

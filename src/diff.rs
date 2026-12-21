@@ -1,7 +1,7 @@
 //! Pure 2-way structural Myers tree diffing for sequential forward patches (`live -> desired`)
 //! and index-aligned array comparison.
 
-architecture_component!(Diff);
+omnicoach_arch::architecture_component!(Diff);
 
 use std::collections::{BTreeMap, BTreeSet};
 

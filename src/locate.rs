@@ -4,7 +4,7 @@
 //! the process environment into an [`EnvSnapshot`], pass command-line overrides as [`HostArgs`],
 //! and receive [`Resolved`] values that remember where each path came from.
 
-architecture_component!(Locate);
+omnicoach_arch::architecture_component!(Locate);
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

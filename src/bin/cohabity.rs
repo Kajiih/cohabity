@@ -1,6 +1,6 @@
 //! Standalone `cohabity` command-line binary.
 
-cohabity::architecture_component!(Bin);
+omnicoach_arch::architecture_component!(cohabity::Bin);
 
 use std::process::ExitCode;
 use std::sync::Arc;

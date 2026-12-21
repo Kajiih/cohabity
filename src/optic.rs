@@ -1,6 +1,6 @@
 //! Compiled bidirectional ownership optic enforcing `I2` validation and `I3` projection/grafting.
 
-architecture_component!(Optic);
+omnicoach_arch::architecture_component!(Optic);
 
 mod alias;
 mod graft;

@@ -1,7 +1,7 @@
 //! Pure semantic 3-way reconciliation planner operating on pre-validated inputs without OS I/O
 //! or format codecs.
 
-architecture_component!(Plan);
+omnicoach_arch::architecture_component!(Plan);
 
 mod active;
 mod model;
