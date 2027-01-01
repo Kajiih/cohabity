@@ -8,8 +8,8 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
-    "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Rust",
@@ -33,3 +33,12 @@ include = [
 manifest-path = "crates/cohabity-py/Cargo.toml"
 module-name = "cohabity._cohabity"
 python-source = "crates/cohabity-py/python"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.uv]
+managed = false

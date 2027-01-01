@@ -63,10 +63,7 @@ CLOSED_PIPE_CASES = (
 def wheel_cli_outcomes(installed_venv: Venv) -> dict[tuple[str, ...], Outcome]:
     """Run each `CLI_CASES` invocation once per installed-wheel session."""
     executable = str(installed_venv.executable("cohabity"))
-    return {
-        tuple(case.args): installed_venv.run([executable, *case.args])
-        for case in CLI_CASES
-    }
+    return {tuple(case.args): installed_venv.run([executable, *case.args]) for case in CLI_CASES}
 
 
 @pytest.fixture(scope="session")
@@ -428,7 +425,7 @@ def _wait_for_lock_chmod(lock_path: pathlib.Path, proc: subprocess.Popen[str]) -
             )
         if time.monotonic() >= deadline:
             raise TimeoutError(f"timed out waiting for lock chmod on {lock_path}")
-        time.sleep(0.01)  # omni:ignore [sleep-in-tests] -- polling external child lock fchmod before blocking flock wait
+        time.sleep(0.01)  # omni:ignore [sleep-in-tests] -- poll child lock chmod before flock wait
 
 
 def _normalize_json_paths(payload: str, case_dir: pathlib.Path) -> object:
@@ -490,7 +487,10 @@ def _run_reconciliation_lifecycle(
     clean_env = _isolated_subprocess_env(venv.env)
     outcomes: dict[str, subprocess.CompletedProcess[str]] = {}
     order = (
-        ("validate", [*executable, "validate", "--manifest", str(manifest_path), "--format", "json"]),
+        (
+            "validate",
+            [*executable, "validate", "--manifest", str(manifest_path), "--format", "json"],
+        ),
         ("info", [*executable, "info", *host_flags, "--format", "json"]),
         ("diff", [*executable, "diff", *host_flags]),
         ("apply", [*executable, "apply", *host_flags]),

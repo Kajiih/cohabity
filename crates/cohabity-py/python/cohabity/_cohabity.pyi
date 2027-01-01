@@ -2,7 +2,6 @@
 
 from collections.abc import Sequence
 
-
 def run_cli(args: Sequence[str]) -> int:
     """Run the `cohabity` CLI with `args` (`args[0]` is the executable name, matching `sys.argv`).
 
@@ -10,4 +9,3 @@ def run_cli(args: Sequence[str]) -> int:
     late `KeyboardInterrupt` after exit, while propagating non-`KeyboardInterrupt` signal
     exceptions.
     """
-    ...

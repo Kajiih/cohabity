@@ -23,6 +23,39 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-x86_64-unknown-linux
 [package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-aarch64-unknown-linux-musl.tar.gz"
 
+[lib]
+name = "cohabity"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cohabity"
+path = "src/bin/cohabity.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+jsonc-parser = "0.34"
+omnicoach-arch = "0.0.1"
+rustix = { version = "1.1", features = ["fs", "process"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde-saphyr = "2.2"
+sha2 = "0.11"
+shlex = "2.0"
+signal-hook = { version = "0.4", default-features = false }
+similar = "3.2"
+thiserror = "2.0"
+toml = "1.2"
+toml_datetime = { version = "1.1", features = ["serde"] }
+toml_parser = "1.1"
+
+[dev-dependencies]
+pretty_assertions = "1.4"
+proptest = "1.12"
+tempfile = "3.27"
+
+[lints]
+workspace = true
+
 [workspace]
 resolver = "3"
 members = [".", "crates/cohabity-py"]
@@ -34,7 +67,7 @@ edition = "2024"
 description = "Lets your dotfiles and apps share JSON, JSONC, TOML, and YAML config files without silent overwrites"
 repository = "https://github.com/Kajiih/cohabity"
 license = "MIT"
-keywords = ["dotfiles", "config", "nix", "home-manager", "drift"]
+keywords = ["config", "dotfiles", "drift", "home-manager", "nix"]
 categories = ["command-line-utilities", "config"]
 
 [workspace.lints.clippy]
@@ -63,39 +96,6 @@ unused_qualifications = "deny"
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
 private_intra_doc_links = "deny"
-
-[lib]
-name = "cohabity"
-path = "src/lib.rs"
-
-[[bin]]
-name = "cohabity"
-path = "src/bin/cohabity.rs"
-
-[dependencies]
-clap = { version = "4.6", features = ["derive"] }
-jsonc-parser = "0.34"
-omnicoach-arch = "0.0.1"
-rustix = { version = "1.1", features = ["fs", "process"] }
-serde = { version = "1.0", features = ["derive"] }
-serde-saphyr = "2.2"
-serde_json = "1.0"
-sha2 = "0.11"
-shlex = "2.0"
-signal-hook = { version = "0.4", default-features = false }
-similar = "3.2"
-thiserror = "2.0"
-toml = "1.2"
-toml_datetime = { version = "1.1", features = ["serde"] }
-toml_parser = "1.1"
-
-[dev-dependencies]
-pretty_assertions = "1.4"
-proptest = "1.12"
-tempfile = "3.27"
-
-[lints]
-workspace = true
 
 [profile.release]
 # Preserve Mach-O linker ad-hoc LC_CODE_SIGNATURE on Apple Silicon binaries and cdylib wheels;
